@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "id": "universalfairkit.telemetry.v1",
+  "sample_interval_seconds_default": 1,
+  "sample_csv": {
+    "columns": [
+      "elapsed_s",
+      "process_rss_mib",
+      "process_cpu_percent",
+      "system_ram_used_mib",
+      "system_ram_total_mib",
+      "gpu_sample_age_s",
+      "gpu_vendor",
+      "gpu_model",
+      "gpu_util_percent",
+      "vram_used_mib",
+      "vram_total_mib",
+      "gpu_metric_source"
+    ],
+    "units": {
+      "elapsed_s": "s",
+      "process_rss_mib": "MiB (1048576 bytes)",
+      "process_cpu_percent": "% of one logical CPU; may exceed 100",
+      "system_ram_used_mib": "MiB (physical total minus available)",
+      "system_ram_total_mib": "MiB",
+      "gpu_sample_age_s": "s",
+      "gpu_util_percent": "%",
+      "vram_used_mib": "MiB (1048576 bytes)",
+      "vram_total_mib": "MiB (1048576 bytes)"
+    },
+    "null_encoding": "Empty CSV cell; no proxy, estimate, or cross-adapter aggregation",
+    "clock": "Monotonic elapsed time",
+    "fps": "Derived only from per-frame times in the configured frame capture CSV"
+  },
+  "frame_time_inputs": {
+    "accepted_columns": ["frame_time_ms", "MsBetweenPresents", "msBetweenPresents", "FrameTime", "frametime"],
+    "unit": "ms",
+    "fps_formula": "1000 / arithmetic_mean(frame_time_ms)",
+    "percentile_method": "nearest rank"
+  }
+}

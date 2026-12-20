@@ -1,0 +1,12 @@
+/target/
+/artifacts/
+.orch/
+logs/
+out/
+failed_runs/
+zips/
+cache/
+saves/
+results/
+gamelogs/
+studio-logs/

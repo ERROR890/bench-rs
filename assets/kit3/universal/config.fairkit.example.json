@@ -1,0 +1,125 @@
+{
+  "output_profile": "fairkit",
+  "results_dir": "results",
+  "zips_dir": "zips",
+  "kit": "2026-12-12-fair-universal",
+  "fair_test": true,
+  "fair_kit_root": "..",
+  "kitDate": "2026-12-12",
+  "ray_tracing_switch": "larp-ini",
+  "memory_interval_seconds": 5,
+  "zip_limit_mb": 20,
+  "early_stop": true,
+  "stand_in_pad": true,
+  "queue_file": "",
+  "queue_resume": true,
+  "suite": {
+    "build": "example-build",
+    "console": "series-s",
+    "prefixes": []
+  },
+  "presentmon": "",
+  "game_log_dirs": ["../game-logs"],
+  "runs": [
+    {
+      "tag": "prologue-warm",
+      "enabled": true,
+      "cwd": "..",
+      "platform_commands": {
+        "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "..\\builds\\example\\play.ps1"],
+        "linux": ["./example-build", "--benchmark"]
+      },
+      "duration_seconds": 180,
+      "world_timeout_seconds": 1200,
+      "screenshot_interval_seconds": 30,
+      "gpu_vendor": "auto",
+      "gpu_index": 0,
+      "console": "series-s",
+      "ray_tracing": "on (high)",
+      "save_source": "../saves/prologue",
+      "save_target": "results/example-build-ss/data_prologue",
+      "package_dir": "../builds/example",
+      "input_events": []
+    },
+    {
+      "tag": "openworld-warm",
+      "enabled": true,
+      "cwd": "..",
+      "platform_commands": {
+        "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "..\\builds\\example\\play.ps1"],
+        "linux": ["./example-build", "--benchmark"]
+      },
+      "duration_seconds": 180,
+      "world_timeout_seconds": 1200,
+      "screenshot_interval_seconds": 30,
+      "gpu_vendor": "auto",
+      "gpu_index": 0,
+      "console": "series-s",
+      "ray_tracing": "on (high)",
+      "save_source": "../saves/openworld",
+      "save_target": "results/example-build-ss/data_openworld",
+      "package_dir": "../builds/example",
+      "input_events": []
+    },
+    {
+      "tag": "prologue",
+      "enabled": true,
+      "cwd": "..",
+      "platform_commands": {
+        "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "..\\builds\\example\\play.ps1"],
+        "linux": ["./example-build", "--benchmark"]
+      },
+      "duration_seconds": 300,
+      "world_timeout_seconds": 1200,
+      "screenshot_interval_seconds": 10,
+      "gpu_vendor": "auto",
+      "gpu_index": 0,
+      "console": "series-s",
+      "ray_tracing": "on (high)",
+      "save_source": "../saves/prologue",
+      "save_target": "results/example-build-ss/data_prologue",
+      "package_dir": "../builds/example",
+      "input_events": []
+    },
+    {
+      "tag": "openworld",
+      "enabled": true,
+      "cwd": "..",
+      "platform_commands": {
+        "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "..\\builds\\example\\play.ps1"],
+        "linux": ["./example-build", "--benchmark"]
+      },
+      "duration_seconds": 300,
+      "world_timeout_seconds": 1200,
+      "screenshot_interval_seconds": 10,
+      "gpu_vendor": "auto",
+      "gpu_index": 0,
+      "console": "series-s",
+      "ray_tracing": "on (high)",
+      "save_source": "../saves/openworld",
+      "save_target": "results/example-build-ss/data_openworld",
+      "package_dir": "../builds/example",
+      "input_events": []
+    },
+    {
+      "tag": "openworld-rtoff",
+      "enabled": true,
+      "cwd": "..",
+      "platform_commands": {
+        "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "..\\builds\\example\\play.ps1"],
+        "linux": ["./example-build", "--benchmark"]
+      },
+      "duration_seconds": 300,
+      "world_timeout_seconds": 1200,
+      "screenshot_interval_seconds": 30,
+      "gpu_vendor": "auto",
+      "gpu_index": 0,
+      "console": "series-s",
+      "ray_tracing": "lowest (this build has no off switch)",
+      "save_source": "../saves/openworld",
+      "save_target": "results/example-build-ss/data_openworld",
+      "package_dir": "../builds/example",
+      "input_events": []
+    }
+  ]
+}

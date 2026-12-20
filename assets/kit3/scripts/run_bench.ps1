@@ -1,0 +1,323 @@
+# One build on one console, the actiVIty fair test (since 11 Dec 2026; fair\fair.ps1 says what it is):
+# the game's own Series S or Series X settings (60 fps for every build), every build-side shortcut off.
+# Passes (as before): 180 s warm-up on each save, then 300 s measured on each save with a screenshot every 10 s,
+# then 300 s more in the open world with ray tracing at its lowest (openworld-rtoff). Fresh save copy each pass.
+# A pass that crashes is not given up: short probe runs (120 s) find the fair switch the build can't take, that
+# switch gets the build's own default back (written down in fair.json: the actiVIty team takes points off for it)
+# and the pass runs again. If the build can't take the console settings themselves, it runs on its own settings,
+# also written down. If it crashes on its own defaults too, that crash is the result.
+# At the end: site.json (frame times, memory, ray tracing), fair.json (did the console values hold, shortcuts
+# found, what was restored, picture detail), contact sheets.
+param(
+    [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Play, [string]$Proc = 'victory',
+    [string]$DataEnv = 'BENCH_DATA_DIR', [int]$WorldTimeout = 2400, [string]$Preload, [switch]$Mandatory,
+    [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s', [string]$Rt = 'none',
+    [string[]]$Restore = @(), [string]$RestoreWhy = 'found on an earlier run',   # switches already known to fail: their default from the start
+    [switch]$WipeShaderCache   # opt-in: clear the driver shader caches before pass 0 (locked files are skipped, never abort)
+)
+. (Join-Path $PSScriptRoot '..\config.ps1')
+. (Join-Path $PSScriptRoot 'rt_profiles.ps1')
+. (Join-Path $Kit 'fair\fair.ps1')
+$out = Join-Path $Kit "results\$Name"
+$b = Join-Path $PSScriptRoot 'bench.ps1'
+$build = $Name -replace '-s[sx](-[^-]+)?$', ''   # a re-run's suffix too (vodka-ss-055, shadder-ss-2)
+$info = Get-Content (Join-Path $BuildsDir "build-info\$build.json") -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+$prefixes = @($info.prefixes | Where-Object { $_ })
+if (-not $prefixes.Count) {
+    $prefixes = @(if ("$($info.envPrefix)") { "$($info.envPrefix)" } elseif ($info.family -eq 'victory') { 'VICTORY' } else { 'LARP' })
+    'NOTE: this build was set up by an older kit: run "1 - Setup.cmd" again so it gets the read-back.'
+}
+$logDir = Join-Path $Kit "gamelogs\$(if ($info -and $info.launcher -and $info.launcher -ne 'auto') { $info.launcher } else { $build })"
+$srcPro = Join-Path $Kit 'saves\prologue'; $srcOw = Join-Path $Kit 'saves\openworld'; $srcCity = Join-Path $Kit 'saves\city'
+$rtOn = Get-RtSetup $Rt 'on'; $rtOff = Get-RtSetup $Rt 'off'
+$rtLowIni = [ordered]@{ bvh_quality = 'low'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'; rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'off' }
+$restored = [System.Collections.Generic.List[string]]::new()
+$restores = [System.Collections.Generic.List[object]]::new()
+$script:own = $false
+$script:deviceRemovedHits = 0
+$script:failFast = $false
+foreach ($r in $Restore) { if ($r) { $restored.Add($r); $restores.Add([ordered]@{ switch = $r; pass = 'all'; why = $RestoreWhy }) } }
+function Pre {
+    if ($Preload) {
+        "$(Get-Date -Format HH:mm:ss) preload"
+        $preRes = Invoke-HiddenProcess -FilePath 'powershell' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $Preload) -TimeoutMs 0
+        if ($preRes) {
+            @(($preRes.StdOut -split "`r?`n"); ($preRes.StdErr -split "`r?`n")) | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { Write-Output $_ }
+        }
+    }
+}
+# Opt-in (-WipeShaderCache): clear the driver shader caches so pass 0 compiles cold, as the old FairBench kit did
+# on its first pass (later passes kept the warmed cache). Best-effort only: every file is tried with its own
+# Remove-Item -ErrorAction SilentlyContinue, a locked file warns and counts as skipped and never aborts the run;
+# the cache directories themselves stay. Only known shader-cache folders under LOCALAPPDATA are touched.
+function Clear-ShaderCaches {
+    $cleared = 0; $skipped = 0
+    $base = $env:LOCALAPPDATA
+    if (-not $base) { "$(Get-Date -Format HH:mm:ss) shader cache wipe skipped: LOCALAPPDATA is empty"; return }
+    $targets = @(
+        (Join-Path $base 'NVIDIA\DXCache'), (Join-Path $base 'NVIDIA\GLCache'),
+        (Join-Path $base 'AMD\DxCache'), (Join-Path $base 'AMD\DxcCache'), (Join-Path $base 'AMD\GLCache'),   # DxcCache: AMD's D3D12 cache on current drivers
+        (Join-Path $base 'D3DSCache')
+    )
+    foreach ($t in $targets) {
+        if (-not (Test-Path -LiteralPath $t -PathType Container -ErrorAction SilentlyContinue)) { "$(Get-Date -Format HH:mm:ss) shader cache wipe: $t (not present, nothing to clear)"; continue }
+        foreach ($f in @(Get-ChildItem -LiteralPath $t -Recurse -Force -File -ErrorAction SilentlyContinue)) {
+            try { if ($f.IsReadOnly) { $f.IsReadOnly = $false } } catch { }
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $f.FullName -ErrorAction SilentlyContinue) {
+                $skipped++
+                Write-Warning "shader cache wipe: could not delete $($f.FullName); skipped"
+            } else { $cleared++ }
+        }
+    }
+    "$(Get-Date -Format HH:mm:ss) shader cache wipe (-WipeShaderCache): $cleared file(s) cleared, $skipped skipped (locked)"
+}
+function Test-DeviceRemoved([object]$j) {
+    if (-not $j -or -not $j.crashed) { return $false }
+    return ("$($j.end)" -match 'exited code -?2005270523\b|0x887A0005')
+}
+function Register-DeviceRemoved([object]$j) {
+    if (-not (Test-DeviceRemoved $j)) { return }
+    $script:deviceRemovedHits++
+    if (-not $script:failFast -and $script:deviceRemovedHits -ge 2) {
+        $script:failFast = $true
+        "$(Get-Date -Format HH:mm:ss) FAIL-FAST: repeated 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED) - skipping remaining probes/stages for this console"
+    }
+}
+
+# Frame-time gate: after a measured pass there must be real frames, or PresentMon is broken (FrameView 1.9's 0-byte
+# capture) or the run is not privileged. Abort the whole run so later passes and a frame-less zip are never produced.
+function Assert-Frames([string]$tag, [string]$outDir) {
+    $csv = Join-Path $outDir "$tag.frames.csv"
+    $rows = 0
+    if (Test-Path -LiteralPath $csv) {
+        try { $rows = @(Import-Csv -LiteralPath $csv -ErrorAction Stop).Count } catch { $rows = 0 }
+        if ($rows -lt 2) {
+            $lines = @(Get-Content -LiteralPath $csv -ErrorAction SilentlyContinue | Where-Object { $_.Trim() })
+            if ($lines.Count -ge 3) { $rows = $lines.Count - 1 }
+        }
+    }
+    if ($rows -lt 2) {
+        $j = Get-Content (Join-Path $outDir "$tag.json") -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+        if ($j -and (($j.reached_world -eq $false) -or $j.crashed)) {
+            "$(Get-Date -Format HH:mm:ss) NOTE: pass '$tag' recorded no frames, but it crashed or never reached the world: that is the crash result, not a PresentMon failure."
+            return
+        }
+        $pmLog = Join-Path $outDir "$tag.presentmon.log"
+        $said = @(Get-Content -LiteralPath $pmLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | Select-Object -First 2) -join ' / '
+        $msg = "STOP: no frame times for pass '$tag' ($rows frame row(s) in $csv). PresentMon recorded nothing."
+        if ($said) { $msg += " PresentMon said: $($said.Trim())" }
+        $msg += " Check the elevation gate (Administrator or Performance Log Users) and that $BenchPresentMon is Intel PresentMon 2.x. See $pmLog."
+        throw $msg
+    }
+}
+
+# One pass. The console's own ray tracing in the measured passes (plus the build's switch turned on, for builds
+# that have one); the -Low pass turns it to its lowest.
+function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]$Low, [string[]]$Restore) {
+    if ($null -eq $Restore) { $Restore = @($restored) }
+    $dd = "$out\data_$($tag -replace '-probe\d+$', '')"
+    $null = Invoke-HiddenProcess -FilePath 'robocopy' -Arguments @($src, $dd, '/MIR', '/NJH', '/NJS', '/NFL', '/NDL') -TimeoutMs 0
+    Remove-Item "$out\shots_$tag" -Recurse -Force -ErrorAction SilentlyContinue
+    $saveRoot = Get-ChildItem -LiteralPath $dd -Directory -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($script:own) { if ($saveRoot) { Remove-Item (Join-Path $saveRoot.FullName 'settings.ini') -ErrorAction SilentlyContinue } }
+    else { Set-FairIni $dd $Console; if ($Low) { Set-LarpIni $dd $rtLowIni } }
+    $envs = @(Get-FairEnv $prefixes $Console -Restore $Restore)
+    if ($Low) { $envs += @($rtOff.Env) } elseif ($Rt -like 'env:*') { $envs += @($rtOn.Env) }
+    $label = if ($Low) { $rtOff.Label } elseif ($script:own) { 'the build''s own settings' } else { "$Console console settings" }
+    & $b -Play $Play -Proc $Proc -DataEnv $DataEnv -DataDir $dd -Out $out -Tag $tag -Seconds $secs -ShotEvery $shotEvery `
+        -WorldTimeout $WorldTimeout -Console $Console -ExtraEnv $envs -RayTracing $label | Out-Host
+    Copy-Item "$logDir\play.log" "$out\$tag.game.log" -Force -ErrorAction SilentlyContinue
+    Copy-Item "$logDir\play.log.err" "$out\$tag.game.err.log" -Force -ErrorAction SilentlyContinue
+    $r = Get-Content "$out\$tag.json" -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    if ($r) { Register-DeviceRemoved $r }
+    # A black picture is a failure too (the switch behind it is looked for as for a crash).
+    if ($r -and $r.reached_world -and -not $r.crashed -and (Test-FairBlack "$out\shots_$tag")) { Write-Host "  $tag drew a black picture"; return $false }
+    [bool]($r -and $r.reached_world -and -not $r.crashed)
+}
+# Which fair switch can't the build take? Each probe restores half of the ones left.
+function Find-Culprit([string]$src, [string]$tag) {
+    $list = @(Get-FairForced $prefixes $Console | Where-Object { $_ -notin $restored })
+    if (-not $list.Count) { return $null }
+    $i = 0
+    if (-not (Bench $src "$tag-probe$i" 120 120 -Restore (@($restored) + $list))) { return $null }
+    if ($script:failFast) { return $null }
+    while ($list.Count -gt 1) {
+        $i++; $half = @($list[0..([math]::Floor($list.Count / 2) - 1)])
+        if (Bench $src "$tag-probe$i" 120 120 -Restore (@($restored) + $half)) { $list = $half } else { $list = @($list | Where-Object { $_ -notin $half }) }
+        if ($script:failFast) { return $null }
+    }
+    $list[0]
+}
+function Pass([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]$Low) {
+    if ($script:failFast) { return }
+    $script:deviceRemovedHits = 0
+    for ($round = 1; $round -le 4; $round++) {
+        if (Bench $src $tag $secs $shotEvery -Low:$Low) { return }
+        if ($script:failFast) { return }
+        # Still compiling shaders when the world timeout ran out (vigilante, GimzzyLarp: ~70,000 pipelines on the first start)
+        # is not a crash: the cache is kept, so the pass runs again (up to 3 times) before any fair switch is blamed.
+        $j = Get-Content "$out\$tag.json" -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+        $cl = Get-Content "$out\$tag.game.err.log" -ErrorAction SilentlyContinue | Select-String 'compiles: (\d+) running.*?(\d+) started' | Select-Object -Last 1
+        if ($j -and -not $j.crashed -and $j.end -eq 'never reached the world' -and $cl -and [int]$cl.Matches[0].Groups[2].Value -ge 5000 -and $script:compileRetries -lt 3) {
+            $script:compileRetries++
+            "$(Get-Date -Format HH:mm:ss) $tag never reached the world while still compiling shaders ($($cl.Matches[0].Groups[2].Value) started): cache kept, same pass again (retry $script:compileRetries of 3, no switch blamed)"
+            $round--; continue
+        }
+        "$(Get-Date -Format HH:mm:ss) $tag crashed, never reached the world or drew a black picture: looking for the cause"
+        if (-not $script:own) {
+            $c = Find-Culprit $src $tag
+            if ($script:failFast) { return }
+            if ($c) {
+                "  it can't take the fair value of ${c}: back to the build's own default, pass runs again"
+                $restored.Add($c); $restores.Add([ordered]@{ switch = $c; pass = $tag }); continue
+            }
+            "  it crashes with every fair switch restored too: running on the build's own settings instead of the console's"
+            $script:own = $true; $restores.Add([ordered]@{ switch = 'console settings (settings.ini)'; pass = $tag }); continue
+        }
+        "  it crashes on its own defaults too: that crash is the result"; return
+    }
+}
+
+function Write-WarnOnlyAudit {
+    # Warn-only audit: gates/parity never abort the run, skip a pass, or block the zip.
+    try {
+        $fairPath = Join-Path $out 'fair.json'
+        $fairObj = if (Test-Path -LiteralPath $fairPath) { Get-Content -LiteralPath $fairPath -Raw | ConvertFrom-Json } else { $null }
+        $passTags = @('prologue-warm', 'openworld-warm', 'prologue', 'openworld', 'openworld-rtoff', 'city')
+        $passRows = @()
+        foreach ($tag in $passTags) {
+            $path = Join-Path $out "$tag.json"
+            if (-not (Test-Path -LiteralPath $path)) { continue }
+            $pj = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+            if ($pj) {
+                $passRows += [ordered]@{
+                    pass = $tag; reachedWorld = [bool]$pj.reached_world; crashed = [bool]$pj.crashed
+                    avgFps = $pj.avg_fps; totalFrames = $pj.total_frames; frameTimeSource = $pj.frame_time_source
+                    rayTracing = $pj.ray_tracing; started = $pj.started; finished = $pj.finished
+                }
+            }
+        }
+        $findings = @(if ($fairObj) { $fairObj.findings })
+        $parityHeld = [bool]($fairObj -and $fairObj.consoleValuesHeld)
+        $parityKinds = @('no read-back', 'console values not held', 'not in read-back', 'shortcut active', 'black picture')
+        $parityIssues = @($findings | Where-Object { $_.kind -in $parityKinds } | ForEach-Object { "$($_.kind) [$($_.pass)]" })
+        $warnLines = New-Object System.Collections.Generic.List[string]
+        if (-not $parityHeld) {
+            $detail = if ($parityIssues.Count) { $parityIssues -join '; ' } else { 'console values not held' }
+            $warnLines.Add("PARITY_WARN: $detail; continuing (warn-only)")
+        }
+        foreach ($f in @($findings)) {
+            if ($f.kind -in $parityKinds) {
+                $extra = if ($f.why) { " - $($f.why)" } elseif ($f.what) { " - $($f.what)" } else { '' }
+                $line = "PARITY_WARN: $($f.kind) [$($f.pass)]$extra; continuing (warn-only)"
+                if (-not $warnLines.Contains($line)) { $warnLines.Add($line) }
+            }
+        }
+        $has = @($passRows | Where-Object { $_.pass -eq 'prologue' }).Count -gt 0
+        $measured = @($passRows | Where-Object { $_.pass -in @('prologue', 'openworld', 'openworld-rtoff', 'city') })
+        $framesOk = @($measured | Where-Object { [int]$_.totalFrames -gt 0 }).Count -gt 0
+        $cityRow = @($passRows | Where-Object { $_.pass -eq 'city' })[0]
+        $rtRow = @($passRows | Where-Object { $_.pass -eq 'openworld-rtoff' })[0]
+        $crashed = @($passRows | Where-Object { $_.crashed }).Count -gt 0
+        $g1Status = if ($has -and -not $crashed) { 'PASS' } elseif ($has) { 'FAIL' } else { 'HOLD' }
+        $g2Status = if ($rtRow) { 'PASS' } else { 'HOLD' }
+        $g3Status = if ($framesOk) { 'PASS' } else { 'HOLD' }
+        $g4Status = if ($cityRow -and [int]$cityRow.totalFrames -gt 0) { 'PASS' } elseif ($cityRow) { 'FAIL' } else { 'HOLD' }
+        $fgOn = @($measured | Where-Object { ($_.PSObject.Properties.Name -contains 'fg_enabled' -and $_.fg_enabled -eq $true) }).Count -gt 0
+        $item5Status = if ($fgOn) { 'FAIL' } else { 'PASS' }
+        $gates = [ordered]@{
+            G1 = [ordered]@{ status = $g1Status; detail = 'prologue pass outputs and completion evidence' }
+            G2 = [ordered]@{ status = $g2Status; detail = 'openworld-rtoff ray tracing telemetry evidence' }
+            G3 = [ordered]@{ status = $g3Status; detail = "measured passes with frame counts: $(@($measured).Count)" }
+            G4 = [ordered]@{ status = $g4Status; detail = 'city pass loop/mesh evidence' }
+            Item5 = [ordered]@{ status = $item5Status; detail = 'frame generation off in measured passes' }
+        }
+        foreach ($key in @('G1', 'G2', 'G3', 'G4', 'Item5')) {
+            if ($gates[$key].status -ne 'PASS') {
+                $warnLines.Add("GATE_WARN: $key $($gates[$key].status) - $($gates[$key].detail); continuing (warn-only)")
+            }
+        }
+        $statuses = @($gates.Values | ForEach-Object { $_.status })
+        $overall = if ($statuses -contains 'FAIL') { 'REJECT' } elseif ($statuses -contains 'HOLD') { 'HOLD' } else { 'PASS' }
+        $now = [DateTime]::UtcNow.ToString('o')
+        $receipt = [ordered]@{
+            generatedUtc = $now
+            runDir = "results\$Name"
+            overall = $overall
+            runStatus = 'COMPLETED'
+            gates = $gates
+            parity = [ordered]@{ consoleValuesHeld = $parityHeld; findings = $findings; warnings = @($parityIssues) }
+        }
+        $receipt | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'gate_receipt.json') -Encoding utf8
+        $summary = [ordered]@{
+            overallStatus = 'COMPLETED'
+            kit = 'Activity Kit'
+            console = $Console
+            startedUtc = $script:runStartedUtc
+            finishedUtc = $now
+            gateOverall = $overall
+            consoleValuesHeld = $parityHeld
+            warnings = @($warnLines)
+            passes = $passRows
+        }
+        $summary | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'run_summary.json') -Encoding utf8
+        foreach ($line in $warnLines) { Write-Host $line }
+        Write-Host "Gate audit written (warn-only): overall=$overall G1=$g1Status G2=$g2Status G3=$g3Status G4=$g4Status Item5=$item5Status"
+    } catch {
+        Write-Host ("GATE_WARN: audit could not complete: " + $_.Exception.Message + "; continuing (warn-only)")
+    }
+}
+
+New-Item -ItemType Directory -Force $out | Out-Null
+$script:runStartedUtc = [DateTime]::UtcNow.ToString('o')
+"$(Get-Date -Format HH:mm:ss) START $Name (fair test: $Console console settings at 60 fps, shortcuts off; settings names $($prefixes -join ', '); ray tracing switch $Rt)"
+if ($Play -like '*_watch.ps1') { & $Play -Out $out; "$(Get-Date -Format HH:mm:ss) TEST DONE: $out"; return }
+if ($WipeShaderCache) { "$(Get-Date -Format HH:mm:ss) wiping shader caches (-WipeShaderCache)"; Clear-ShaderCaches }
+if (-not $script:failFast) { Pre }
+if (-not $script:failFast) { Pass $srcPro 'prologue-warm' 180 60 }
+if (-not $script:failFast) { Assert-Frames 'prologue-warm' $out }
+if (-not $script:failFast) { Pass $srcOw 'openworld-warm' 180 60 }
+if (-not $script:failFast) { Pre }
+if (-not $script:failFast) { Pass $srcPro 'prologue' 300 10 }
+if (-not $script:failFast) { Assert-Frames 'prologue' $out }
+if (-not $script:failFast) { Pass $srcOw 'openworld' 300 10 }
+if (-not $script:failFast) { Pre }
+if (-not $script:failFast) { Pass $srcOw 'openworld-rtoff' 300 30 -Low }
+if (-not $script:failFast) { Pass $srcCity 'city' 300 10 }
+
+# Picture detail and the fair check.
+& (Join-Path $Kit 'fair\shot_stats.ps1') -Run $out
+Write-FairCheck $out $Console $restores $script:own
+# The website's parts: frame times and memory from the open-world run, ray tracing console vs lowest.
+$j = { param($t) Get-Content "$out\$t.json" -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json }
+$main = & $j 'openworld'; $off = & $j 'openworld-rtoff'
+$site = [ordered]@{
+    consoleProfile = $Console; standard = 'fair test: console settings at 60 fps, shortcuts off'
+    frameTime = [ordered]@{ source = $main.frame_time_source; totalFrames = $main.total_frames; medianMs = $main.median_ms; p90Ms = $main.p90_ms
+        p95Ms = $main.p95_ms; p99Ms = $main.p99_ms; over50Ms = $main.over50_ms; over100Ms = $main.over100_ms; longestMs = $main.longest_ms }
+    memory = [ordered]@{ peakVramMb = $main.vram_peak_mb; avgVramMb = $main.vram_avg_mb; budgetVramMb = $main.vram_total_mb
+        peakRamMb = $main.ram_ws_peak_mb; avgRamMb = $main.ram_ws_avg_mb; privateRamMb = $main.ram_private_peak_mb
+        commitPeakMb = $main.system_commit_peak_mb; minFreeRamMb = $main.free_ram_min_mb }
+    rayTracing = [ordered]@{ mode = "console settings vs lowest ($Rt)"; onFps = $main.avg_fps; offFps = $off.avg_fps
+        onMedianMs = $main.median_ms; offMedianMs = $off.median_ms; onP99Ms = $main.p99_ms; offP99Ms = $off.p99_ms
+        onVramMb = $main.vram_peak_mb; offVramMb = $off.vram_peak_mb }
+}
+$vr = @{}; Import-Csv "$out\openworld.vram.csv" -ErrorAction SilentlyContinue | Where-Object { [int]$_.used_mb -ge 0 } | ForEach-Object { $vr[[int]$_.t] = [int]$_.used_mb }
+$rm = @{}; Import-Csv "$out\openworld.mem.csv" -ErrorAction SilentlyContinue | ForEach-Object { $rm[[int]$_.t] = [int]$_.game_ws_mb }
+$site.memoryTimeline = [ordered]@{
+    subtitle = 'Video memory and the game''s RAM (working set) every 5 s of the open-world run.'
+    budgetGb = if ($main.vram_total_mb -gt 0) { [math]::Round($main.vram_total_mb / 1024, 1) } else { $null }
+    points = @(($vr.Keys + $rm.Keys) | Sort-Object -Unique | ForEach-Object {
+        $p = [ordered]@{ label = '{0}:{1:D2}' -f [math]::Floor($_ / 60), ($_ % 60) }
+        if ($vr.ContainsKey($_)) { $p.vramGb = [math]::Round($vr[$_] / 1024, 2) }
+        if ($rm.ContainsKey($_)) { $p.ramGb = [math]::Round($rm[$_] / 1024, 2) }
+        $p })
+}
+$site | ConvertTo-Json -Depth 5 | Set-Content "$out\site.json" -Encoding ascii
+Write-WarnOnlyAudit
+foreach ($t in 'prologue', 'openworld') { & (Join-Path $PSScriptRoot 'sheet.ps1') -Dir "$out\shots_$t" -Out "$out\sheet_$t.png" }
+'prologue', 'openworld', 'openworld-rtoff', 'city' | ForEach-Object { $r = & $j $_
+    if ($r) { "$_ rt=$($r.ray_tracing) world=$($r.reached_world) avg=$($r.avg_fps) max=$($r.max_fps) freezes=$($r.freezes) crashed=$($r.crashed) p99=$($r.p99_ms) ms frames=$($r.frame_time_source) vram=$($r.vram_peak_mb) MB" } }
+
+"$(Get-Date -Format HH:mm:ss) TEST DONE: $out"
