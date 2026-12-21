@@ -1150,6 +1150,26 @@ fn sync_standard_kit_tree(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Recreates a missing Standard Kit folder from the bundled kit 4. Only folders Dora owns
+/// (under `<app data>\kits\`) are created; a missing linked kit elsewhere is left alone.
+/// Returns true when the folder was created and synced.
+fn ensure_standard_kit_root(root: &Path, assets: &Path) -> Result<bool, String> {
+    ensure_standard_kit_root_in(root, assets, &app_data_dir().join("kits"))
+}
+
+fn ensure_standard_kit_root_in(root: &Path, assets: &Path, kits_base: &Path) -> Result<bool, String> {
+    if root.as_os_str().is_empty() || root.is_dir() || !root.starts_with(kits_base) {
+        return Ok(false);
+    }
+    if !assets.join(STANDARD_KIT_DIR).join("Start-Bench.ps1").is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(root).map_err(|e| format!("Could not create {}: {}", root.display(), e))?;
+    sync_standard_kit_from_assets(assets, root)?;
+    eprintln!("[kit-sync] Recreated the missing Standard Kit folder {} from the bundled kit 4", root.display());
+    Ok(true)
+}
+
 /// Syncs `root` from the bundled Standard Kit (kit 4) when the assets have one.
 fn sync_standard_kit_from_assets(assets: &Path, root: &Path) -> Result<(), String> {
     let src = assets.join(STANDARD_KIT_DIR);
@@ -5045,8 +5065,15 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         set_queue_status(Some(id), "running", "");
     }
     let standard_root = project_root(&project);
-    let use_kit3 = normalize_kit(kit_raw) == "kit3" || !standard_root.join("Start-Bench.ps1").is_file();
     let assets_root = find_bundled_assets_root(&project);
+    if normalize_kit(kit_raw) != "kit3" {
+        if let Some(assets) = &assets_root {
+            if let Err(err) = ensure_standard_kit_root(&standard_root, assets) {
+                return prepare_fail(item_id.as_deref(), format!("Could not recreate the Standard Kit folder: {}", err));
+            }
+        }
+    }
+    let use_kit3 = normalize_kit(kit_raw) == "kit3" || !standard_root.join("Start-Bench.ps1").is_file();
     let guard_stop_root;
     let mut pre_run_notes: Vec<String> = Vec::new();
     let mut command = if use_kit3 {
@@ -6197,6 +6224,9 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
     let assets_root_opt = find_bundled_assets_root(&project);
     let setup_path = root.join("scripts").join("setup.ps1");
     if let Some(assets) = assets_root_opt.as_deref() {
+        if let Err(err) = ensure_standard_kit_root(&root, assets) {
+            return Ok(json!({"ok": false, "message": format!("Could not recreate the Standard Kit folder: {}", err)}));
+        }
         if root.is_dir() {
             if let Err(err) = sync_standard_kit_from_assets(assets, &root) {
                 return Ok(json!({"ok": false, "message": format!("Could not sync the Standard Kit from bundled assets: {}", err)}));
@@ -6713,6 +6743,27 @@ mod tests {
             }
             assert_eq!(archive.len(), on_disk, "{} has extra entries", zip_name);
         }
+    }
+
+    #[test]
+    fn missing_standard_kit_folder_is_recreated_from_kit4() {
+        let tmp = TestDir::new("missing-kit-root");
+        let kits_base = tmp.path().join("kits");
+        let root = kits_base.join("2541b490fa3e4d5094092dd190fcc8d5");
+        assert!(!root.exists());
+        assert!(ensure_standard_kit_root_in(&root, &repo_assets(), &kits_base).unwrap());
+        for rel in ["Start-Bench.ps1", "scripts/setup.ps1", "scripts/run_bench.ps1", "scripts/memguard.ps1", "queue.txt", "builds/catalog.txt"] {
+            assert!(root.join(rel).is_file(), "missing {}", rel);
+        }
+        assert_eq!(fs::read(root.join("scripts/setup.ps1")).unwrap(),
+            fs::read(repo_assets().join(STANDARD_KIT_DIR).join("scripts/setup.ps1")).unwrap());
+        // An existing folder is left to the normal sync.
+        assert!(!ensure_standard_kit_root_in(&root, &repo_assets(), &kits_base).unwrap());
+        // A missing folder outside Dora's kits folder (a linked kit) is never created.
+        let linked = tmp.path().join("elsewhere").join("my-kit");
+        assert!(!ensure_standard_kit_root_in(&linked, &repo_assets(), &kits_base).unwrap());
+        assert!(!linked.exists());
+        assert!(!ensure_standard_kit_root_in(Path::new(""), &repo_assets(), &kits_base).unwrap());
     }
 
     #[test]
