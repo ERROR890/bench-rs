@@ -760,6 +760,7 @@ tbody td { padding: 10px 10px; line-height: 1.35; }
 .modal textarea { font-size: 12.5px; background: rgba(9, 13, 18, 0.85); }
 code { font-size: 12px; }
 .queue-last-result { font-size: 12px; color: var(--muted); }
+.queue-perm-fix { margin-top: 4px; }
 
 /* Benchmarks cards and table emphasis */
 .builds-head h2, .recent-head h2, .console-head h2 { font-size: 14.5px; }
@@ -844,6 +845,8 @@ code { font-size: 12px; }
 }
 .inline-notice.hidden { display: none; }
 .row-build { border-color: rgba(56, 189, 248, 0.45); color: var(--accent-bright, #22D3EE); }
+.row-repair { border-color: rgba(251, 191, 36, 0.55); color: #FBBF24; }
+.row-repair:hover { border-color: rgba(251, 191, 36, 0.8); }
 
 /* Results: run selector bar (stays in view while the ranking below is used) */
 .results-bar {

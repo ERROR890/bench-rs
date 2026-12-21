@@ -986,6 +986,120 @@ fn reset_kit_permissions(paths: &[PathBuf]) {
     }
 }
 
+/// Targets an elevated permission reset covers when the caller gives no explicit paths:
+/// the output folders of every configured kit root, plus the Standard Kit's builds folder
+/// (runner.json and the play scripts are read and rewritten around each run).
+fn permission_repair_targets() -> Vec<PathBuf> {
+    let st = read_state();
+    let project = active_project(&st);
+    let mut targets: Vec<PathBuf> = Vec::new();
+    let standard = project_root(project);
+    if !standard.as_os_str().is_empty() {
+        targets.extend(kit_permission_reset_paths(false, &standard));
+        targets.push(standard.join("builds"));
+    }
+    if let Some(kit3) = find_kit3_root(project) {
+        targets.extend(kit_permission_reset_paths(true, &kit3));
+    }
+    targets
+}
+
+/// Base64 of the UTF-16LE encoding `powershell -EncodedCommand` expects, so the repair
+/// script can reach an elevated window through Start-Process as one argument with no
+/// spaces to quote.
+fn utf16le_base64(text: &str) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(CHARS[(n >> 18) as usize & 63] as char);
+        out.push(CHARS[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { CHARS[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { CHARS[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Runs takeown and icacls on `paths` in an elevated PowerShell window. Start-Process
+/// -Verb RunAs makes Windows show the UAC prompt, and -Wait keeps the hidden non-elevated
+/// caller blocked until the elevated reset finishes. The inner script travels as an
+/// -EncodedCommand because Start-Process joins -ArgumentList with spaces, so a plain
+/// -Command string with spaces would be split.
+fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
+    let quoted: Vec<String> = paths.iter()
+        .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
+        .collect();
+    let inner = format!(
+        "foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    takeown /F $p /R /A /D Y 2>&1 | Out-Null\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    icacls $p /reset /T /C /Q 2>&1 | Out-Null\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
+        quoted.join(",")
+    );
+    let outer = format!(
+        "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'",
+        utf16le_base64(&inner)
+    );
+    let output = no_window(&mut Command::new("powershell"))
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+        .arg(&outer)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(format!(
+                "The elevated permission reset did not run (exit {}). If you cancelled the Windows prompt, nothing was changed. Detail: {}",
+                output.status,
+                stderr.trim()
+            ))
+        }
+        Err(err) => Err(format!("Could not start the elevated permission reset: {}", err)),
+    }
+}
+
+/// Repairs kit folders a non-elevated Dora cannot write to (Access is denied, os error 5)
+/// because an earlier elevated run created them: runs an elevated takeown and icacls
+/// reset, then re-probes every folder. With no `paths`, it covers the current project's
+/// kit roots. Returns per-folder results so the UI can show what is still blocked.
+#[tauri::command]
+fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
+    let mut requested: Vec<PathBuf> = paths.into_iter().flatten()
+        .map(|path| PathBuf::from(path.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
+    if requested.is_empty() {
+        requested = permission_repair_targets();
+    }
+    let existing: Vec<PathBuf> = requested.into_iter().filter(|path| path.is_dir()).collect();
+    if existing.is_empty() {
+        return json!({"ok": false, "message": "No existing kit folders were found to repair."});
+    }
+    if let Err(message) = run_elevated_permission_reset(&existing) {
+        return json!({"ok": false, "message": message});
+    }
+    let mut results: Vec<Value> = Vec::new();
+    let mut all_ok = true;
+    for path in &existing {
+        let probe = probe_folder_writable(path, "the repaired folder");
+        let ok = probe.is_ok();
+        if !ok { all_ok = false; }
+        results.push(json!({
+            "path": display_path(path),
+            "ok": ok,
+            "error": probe.err().unwrap_or_default(),
+        }));
+    }
+    let message = if all_ok {
+        "Permissions repaired. The kit folders are writable again.".to_string()
+    } else {
+        "The elevated reset finished, but some folders are still not writable. Move the kit to a folder your Windows account owns if the problem stays.".to_string()
+    };
+    json!({"ok": all_ok, "message": message, "results": results})
+}
+
 fn studio_extra_env(existing: &str) -> String {
     let mut parts: Vec<String> = existing.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let has = parts.iter().any(|part| part.split_once('=').map(|(name, _)| name.trim().eq_ignore_ascii_case("DARNER_NV_HEAP_OFFER")).unwrap_or(false));
@@ -993,6 +1107,34 @@ fn studio_extra_env(existing: &str) -> String {
         parts.push("DARNER_NV_HEAP_OFFER=0".to_string());
     }
     parts.join(";")
+}
+
+/// True when an installed victory-only build needs its launcher rebuilt with the
+/// native mod hook, matching the check `register_installed_activity_build` enforces
+/// at run time. Those cards show a Repair launcher action on the Builds page.
+fn launcher_repair_needed(project: &Value, slug: &str, source: &str) -> bool {
+    if source.trim().is_empty() {
+        return false;
+    }
+    let root = project_root(project);
+    let setup_text = fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap_or_default();
+    if !safeguard::activity_kit_is_victory_only(&setup_text) {
+        return false;
+    }
+    let work = PathBuf::from(project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""));
+    if work.as_os_str().is_empty() {
+        return false;
+    }
+    if !safeguard::activity_build_needs_larp(&work, slug, source) {
+        return false;
+    }
+    if !safeguard::activity_build_requires_native_link(source) {
+        return false;
+    }
+    match safeguard::installed_build(&work, slug) {
+        Some(build) => build.get("viperLink").and_then(|v| v.as_bool()) != Some(true),
+        None => false,
+    }
 }
 
 fn project_builds(project: &Value) -> Vec<Value> {
@@ -1027,6 +1169,7 @@ fn project_builds(project: &Value) -> Vec<Value> {
             "queueItem": queue_id,
             "blocked": blocked,
             "unsafeReason": unsafe_reason_text,
+            "needsLauncherRepair": launcher_repair_needed(project, slug, &source),
             "nvidia_heap_mb": nvidia_heap_mb,
         }));
     };
@@ -4079,14 +4222,35 @@ fn deepest_existing_dir(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// One folder a pre-flight write probe could not write to. `permission_denied` is true
+/// when Windows answered Access is denied (os error 5), which an elevated permission
+/// reset (takeown plus icacls) can repair: a folder left behind by an earlier run of an
+/// elevated (Admin) account denies the non-elevated app, and the app cannot take
+/// ownership of it silently. Other failures, such as a read-only attribute or a file in
+/// the middle of the path, cannot be fixed that way.
+struct BlockedFolder {
+    /// The folder that was probed, for the repair action.
+    path: PathBuf,
+    /// The human message naming the folder, what it is needed for and the OS error.
+    message: String,
+    permission_denied: bool,
+}
+
 /// Probe-writes a small temp file in `path` (or its deepest existing parent) and removes
 /// it again, mirroring the Alternate Kit's Test-KitFolderWritable preflight. Returns the
-/// folder that was probed, or a message naming the blocked folder. `what` says what the
-/// folder is needed for, for the error message.
-fn probe_folder_writable(path: &Path, what: &str) -> Result<PathBuf, String> {
-    let dir = deepest_existing_dir(path).map_err(|reason| {
-        format!("{} (needed for {})", reason, what)
-    })?;
+/// folder that was probed, or a structured `BlockedFolder` naming the blocked folder.
+/// `what` says what the folder is needed for, for the error message.
+fn probe_folder_writable_detailed(path: &Path, what: &str) -> Result<PathBuf, BlockedFolder> {
+    let dir = match deepest_existing_dir(path) {
+        Ok(dir) => dir,
+        Err(reason) => {
+            return Err(BlockedFolder {
+                path: path.to_path_buf(),
+                message: format!("{} (needed for {})", reason, what),
+                permission_denied: false,
+            });
+        }
+    };
     let probe = dir.join(format!("dora_write_probe_{}.tmp", std::process::id()));
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;
@@ -4096,15 +4260,22 @@ fn probe_folder_writable(path: &Path, what: &str) -> Result<PathBuf, String> {
         Ok(())
     })();
     let _ = fs::remove_file(&probe);
-    result.map(|_| dir.clone()).map_err(|err| {
-        format!(
+    result.map(|_| dir.clone()).map_err(|err| BlockedFolder {
+        path: dir.clone(),
+        message: format!(
             "{} (needed for {}, probe {}): {}",
             display_path(&dir),
             what,
             display_path(&probe),
             err
-        )
+        ),
+        permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied,
     })
+}
+
+/// String-returning wrapper for callers that only need the message.
+fn probe_folder_writable(path: &Path, what: &str) -> Result<PathBuf, String> {
+    probe_folder_writable_detailed(path, what).map_err(|blocked| blocked.message)
 }
 
 /// Pre-flight write-permission checks before the first write of a Standard Kit run or
@@ -4112,17 +4283,38 @@ fn probe_folder_writable(path: &Path, what: &str) -> Result<PathBuf, String> {
 /// run_bench.ps1; the Standard Kit's runner is user-supplied, so Dora checks them here.
 /// `wants` pairs each probed path with what it is needed for, for the error message.
 fn check_folders_writable(wants: &[(&'static str, PathBuf)]) -> Result<(), String> {
-    let mut blocked: Vec<String> = Vec::new();
+    check_folders_writable_detailed(wants).map_err(|blocked| blocked_stop_message(&blocked))
+}
+
+/// Structured variant of `check_folders_writable`: returns every blocked folder with
+/// whether its failure is a permission denial a repair action can fix.
+fn check_folders_writable_detailed(
+    wants: &[(&'static str, PathBuf)],
+) -> Result<(), Vec<BlockedFolder>> {
+    let mut blocked: Vec<BlockedFolder> = Vec::new();
     for (what, path) in wants {
-        if let Err(message) = probe_folder_writable(path, what) {
-            blocked.push(format!("cannot write to {}", message));
+        if let Err(failure) = probe_folder_writable_detailed(path, what) {
+            blocked.push(failure);
         }
     }
     if blocked.is_empty() { return Ok(()); }
-    Err(format!(
+    Err(blocked)
+}
+
+/// The STOP message for blocked pre-flight folders. When any block is a permission
+/// denial, the message also points at the Fix Permissions (Admin) repair action.
+fn blocked_stop_message(blocked: &[BlockedFolder]) -> String {
+    let listed: Vec<String> = blocked.iter()
+        .map(|blocked| format!("cannot write to {}", blocked.message))
+        .collect();
+    let mut text = format!(
         "STOP: {}. Every pass writes screenshots, frame times and metadata there, so a blocked folder means the run fails halfway and the results are lost. The folder may be marked read-only or owned by another account (for example Administrators). Either move the kit to a folder your Windows account owns, or run the bench with an account that has write permission there, then start it again.",
-        blocked.join("; ")
-    ))
+        listed.join("; ")
+    );
+    if blocked.iter().any(|blocked| blocked.permission_denied) {
+        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) on the failed run row: Dora runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it.");
+    }
+    text
 }
 
 /// The paths the Standard Kit setup pre-flight must be able to write to: the kit's
@@ -5654,6 +5846,7 @@ pub fn run() {
             open_folder,
             open_build_folder,
             open_elevated_logs_folder,
+            repair_results_permissions,
             open_kit_zips_folder,
             open_result_zip,
             open_result_zip_folder,
@@ -5841,6 +6034,36 @@ mod tests {
             .filter(|name| name.contains("dora_write_probe"))
             .collect();
         assert!(leftovers.is_empty(), "probe files must be removed, found {:?}", leftovers);
+    }
+
+    #[test]
+    fn permission_denied_probe_yields_repairable_block() {
+        use std::process::Command as TestCommand;
+        let tmp = TestDir::new("write-preflight-perm-denied");
+        let locked = tmp.path().join("results");
+        fs::create_dir_all(&locked).expect("create locked results folder");
+
+        // Deny Everyone the right to create files in the folder. A non-elevated test can
+        // do this because it owns the folder, and it reproduces the os error 5 probe
+        // failure a results folder left behind by an elevated run produces.
+        let deny = TestCommand::new("icacls").arg(&locked)
+            .args(["/deny", "*S-1-1-0:(OI)(CI)(S,WD,AD,WA)"]).output().expect("run icacls deny");
+        assert!(deny.status.success(), "icacls deny failed: {}", String::from_utf8_lossy(&deny.stderr));
+
+        let blocked = check_folders_writable_detailed(&[("the results folder", locked.clone())])
+            .expect_err("a write-denied folder must block the probe");
+        assert_eq!(blocked.len(), 1, "one blocked folder expected");
+        assert!(blocked[0].permission_denied, "Access is denied must be flagged as repairable: {}", blocked[0].message);
+        assert_eq!(blocked[0].path, locked, "the blocked folder must carry the probed path for the repair action");
+
+        let message = blocked_stop_message(&blocked);
+        assert!(message.contains("STOP:"), "the message must mirror the kit's stop text: {}", message);
+        assert!(message.contains("Fix Permissions (Admin)"), "the message must offer the repair action: {}", message);
+        assert!(message.contains("Access is denied"), "the message must keep the OS error text: {}", message);
+
+        // Cleanup: drop the deny ACE so the temp folder can be removed again.
+        let _ = TestCommand::new("icacls").arg(&locked).args(["/remove:d", "*S-1-1-0"]).output();
+        let _ = fs::remove_dir_all(tmp.path());
     }
 
     #[test]
@@ -6481,6 +6704,30 @@ exit 0
         let err = safeguard::register_installed_activity_build(&root, &project, "sample").unwrap_err();
         assert!(err.contains("linked game copy"), "unexpected error: {}", err);
         assert!(!root.join("builds").join("sample").join("runner.json").exists());
+    }
+
+    #[test]
+    fn launcher_repair_needed_matches_native_link_check_and_flags_cards() {
+        let (_tmp, _root, project) = setup_victory_kit(
+            "repair-flag",
+            "https://github.com/dagorhir-larpiest/dagorhir",
+            false,
+        );
+        assert!(launcher_repair_needed(&project, "sample", "https://github.com/dagorhir-larpiest/dagorhir"));
+        assert!(!launcher_repair_needed(&project, "sample", "https://github.com/example/sample"));
+        let cards = project_builds(&project);
+        let card = cards.iter().find(|c| c.get("slug").and_then(|v| v.as_str()) == Some("sample")).expect("card");
+        assert_eq!(card["needsLauncherRepair"], json!(true));
+
+        let (_tmp2, _root2, project2) = setup_victory_kit(
+            "repair-flag-ok",
+            "https://github.com/dagorhir-larpiest/dagorhir",
+            true,
+        );
+        assert!(!launcher_repair_needed(&project2, "sample", "https://github.com/dagorhir-larpiest/dagorhir"));
+        let cards2 = project_builds(&project2);
+        let card2 = cards2.iter().find(|c| c.get("slug").and_then(|v| v.as_str()) == Some("sample")).expect("card2");
+        assert_eq!(card2["needsLauncherRepair"], json!(false));
     }
 
     #[test]

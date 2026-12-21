@@ -168,6 +168,7 @@
       set_test_kit: async (label) => await tauriInvoke("save_project_settings", { payload: { test_kit: label } }),
       open_build_folder: async (slug) => await tauriInvoke("open_build_folder", { slug }),
       open_elevated_logs_folder: async () => await tauriInvoke("open_elevated_logs_folder"),
+      repair_results_permissions: async () => await tauriInvoke("repair_results_permissions", {}),
       open_kit_zips_folder: async () => await tauriInvoke("open_kit_zips_folder"),
       open_kit_folder: async () => await tauriInvoke("open_folder", {
         path: state?.settings?.kitRoot || state?.project?.root || "",
@@ -371,6 +372,38 @@
     }
   }
 
+  // Runs the elevated permission reset for kit folders a non-elevated run cannot write
+  // to, then refreshes the state so the repaired rows and their errors re-render.
+  async function fixPermissions(btn) {
+    if (btn.disabled) return;
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Fixing...";
+    try {
+      const bridge = api();
+      if (!bridge || typeof bridge.repair_results_permissions !== "function") {
+        toast("Dora Bench bridge is not ready");
+        return;
+      }
+      const res = await bridge.repair_results_permissions();
+      toast(res && res.message ? res.message : "Permission reset finished");
+      state = await bridge.get_state();
+      renderAll();
+    } catch (err) {
+      toast(String(err && err.message ? err.message : err));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  }
+
+  // The button appears in several rendered views (queue rows, inline notices), so the
+  // click is delegated once at document level instead of wired per render.
+  document.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-fix-perms]");
+    if (btn) fixPermissions(btn);
+  });
+
   function setStatus(text) {
     const el = $("#sidebarStatus");
     if (el) el.textContent = text || "Ready";
@@ -521,7 +554,7 @@
     return `<div class="view benchmarks-view">
       ${renderHardwareStrip()}
       ${renderRunSetupBar()}
-      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && /fix permissions \(admin\)/i.test(benchNotice) ? ` <button class="btn btn-sm btn-primary" data-fix-perms="1">Fix Permissions (Admin)</button>` : ""}</div>
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
         <span class="state" id="liveState">IDLE</span>
@@ -676,9 +709,11 @@
       let actionsHtml;
       if (card) {
         const canRun = !blocked && buildHasExe(card);
+        const needsRepair = Boolean(card.needsLauncherRepair);
         const actionButtons = blocked
           ? `<button class="btn btn-sm row-build" disabled title="${esc(statusTip)}">Build</button><button class="btn btn-sm row-run" disabled title="${esc(statusTip)}">Run</button><button class="btn btn-sm row-action" disabled title="${esc(statusTip)}">Queue</button>`
-          : `${!canRun ? `<button class="btn btn-sm row-build" data-build-build="${esc(card.slug)}">Build</button>` : ""}
+          : `${needsRepair ? `<button class="btn btn-sm row-repair" data-build-repair="${esc(card.slug)}" title="Rebuild ${esc(name)} with the native mod hook so this kit can run its linked game copy">Repair launcher</button>` : ""}
+          ${!canRun ? `<button class="btn btn-sm row-build" data-build-build="${esc(card.slug)}">Build</button>` : ""}
           ${canRun ? `<button class="btn btn-sm row-run" data-build-run="${esc(card.slug)}">Run</button>` : ""}
           ${!card.queued && canRun ? `<button class="btn btn-sm row-action" data-build-queue="${esc(card.slug)}">Queue</button>` : ""}`;
         actionsHtml = `<div class="row-actions">${actionButtons}
@@ -815,7 +850,7 @@
   function renderBuilds() {
     const total = catalogMergedRows().length;
     return `<div class="view builds-view">
-      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && /fix permissions \(admin\)/i.test(benchNotice) ? ` <button class="btn btn-sm btn-primary" data-fix-perms="1">Fix Permissions (Admin)</button>` : ""}</div>
       <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
       <div class="glass-card catalog-card" id="catalogPanel">
         <div class="builds-head catalog-head">
@@ -899,6 +934,12 @@
       pushLiveLog(`Building build: ${btn.dataset.buildBuild}`);
       call("build_build", btn.dataset.buildBuild);
     }; });
+    $$("[data-build-repair]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      selectedBuildSlug = btn.dataset.buildRepair;
+      showBenchNotice("");
+      pushLiveLog(`Repairing launcher: ${btn.dataset.buildRepair}`);
+      call("build_build", btn.dataset.buildRepair);
+    }; });
     $$("[data-build-run]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
       selectedBuildSlug = btn.dataset.buildRun;
       showBenchNotice("");
@@ -965,7 +1006,7 @@
         <td><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
         <td class="mono">${esc(row.revision)}</td>
         <td>${esc(row.testKit)}</td>
-        <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}</td>
+        <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}${row.lastResult && /fix permissions \(admin\)/i.test(row.lastResult) ? `<div class="queue-perm-fix"><button class="btn btn-sm btn-primary" data-fix-perms="1">Fix Permissions (Admin)</button></div>` : ""}</td>
       </tr>`).join("") : "";
     const table = rows.length ? `<div class="table-wrap"><table>
         <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
