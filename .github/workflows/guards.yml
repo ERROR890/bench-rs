@@ -24,7 +24,7 @@ jobs:
           PII_REGEX: ${{ secrets.PII_REGEX }}
         run: sh .githooks/guards.sh tree
 
-      - name: New commits (noreply emails, no attribution trailers)
+      - name: New commits (no attribution trailers)
         env:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}

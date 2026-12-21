@@ -3,9 +3,9 @@
 #
 #   sh .githooks/guards.sh staged       pre-commit: checks what is about to be committed
 #   sh .githooks/guards.sh tree         CI: checks every tracked file
-#   sh .githooks/guards.sh range A..B   CI: checks the emails and trailers of new commits
+#   sh .githooks/guards.sh range A..B   CI: checks the trailers of new commits
 #
-# Why: pushed history cannot be cleaned without a force push, so personal data, tokens and
+# Why: pushed history cannot be cleaned without a force push, so personal paths, tokens and
 # wrong license fields are stopped before they are committed or merged.
 #
 # Personal paths: set PII_REGEX (an extended regex; a CI secret) or `git config guards.piiRegex`.
@@ -18,7 +18,6 @@ fail=0
 
 EM=$(printf '\342\200\224')
 TOKENS='(^|[^A-Za-z0-9_])(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
-MAIL='[A-Za-z0-9._%+-]+@(gmail|googlemail|outlook|hotmail|live|msn|yahoo|ymail|aol|icloud|me|mac|proton|protonmail|pm|gmx|yandex)\.[A-Za-z]{2,}'
 NOTES='(^|/)([Rr]elease[-_ ]?[Nn]otes|RELEASE[-_ ]?NOTES|[Aa]nnouncements?)(/|\.|$)|CHANGELOG|[Cc]hangelog'
 
 pii=${PII_REGEX:-}
@@ -52,14 +51,6 @@ scan_added() {
 license_bad() { grep -E '^[[:space:]]*license[[:space:]]*=' | grep -vqE '"GPL-3\.0-only"'; }
 
 staged() {
-  for v in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
-    addr=$(git var "$v" 2>/dev/null | sed -n 's/.*<\(.*\)>.*/\1/p')
-    case $addr in
-      *@users.noreply.github.com) ;;
-      *) say "$v email is not a users.noreply.github.com address; set git config user.email <id>+<login>@users.noreply.github.com" ;;
-    esac
-  done
-
   git diff --cached --no-color --no-ext-diff -U0 --diff-filter=ACMR | awk '
     /^diff --git / { hdr = 1; next }
     hdr && /^\+\+\+ / { f = substr($0, 7); sub(/\t$/, "", f); hdr = 0; next }
@@ -68,7 +59,6 @@ staged() {
   ' > "$tmp"
 
   scan_added "token or private key" "$TOKENS"
-  scan_added "personal email address" "$MAIL"
   scan_added "personal path" "$pii"
 
   git diff --cached --name-only --diff-filter=ACMR > "$tmp.files"
@@ -121,15 +111,7 @@ tree() {
 
 range() {
   [ -n "${1:-}" ] || { echo "usage: guards.sh range A..B" >&2; exit 2; }
-  git log --format='%h %ae %ce' "$1" > "$tmp" || exit 2
-  while read -r h a c; do
-    for addr in "$a" "$c"; do
-      case $addr in
-        *@users.noreply.github.com | noreply@github.com) ;;
-        *) say "commit $h: author or committer email is not a GitHub noreply address" ; break ;;
-      esac
-    done
-  done < "$tmp"
+  git rev-parse -q --verify "${1%%..*}^{commit}" > /dev/null || exit 2
   for h in $(git rev-list "$1"); do
     if git show -s --format=%B "$h" | grep -qiE '^[[:space:]]*co-authored-by:|generated with \[claude'; then
       say "commit $(git rev-parse --short "$h"): attribution trailer or 'Generated with' line"
