@@ -1,0 +1,4 @@
+#!/bin/sh
+# Blocks personal emails, home-folder paths, tokens, a wrong license field, em dashes in release
+# notes and PresentMon.exe without its MIT notice. See guards.sh.
+exec sh "$(dirname "$0")/guards.sh" staged

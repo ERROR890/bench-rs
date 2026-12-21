@@ -1,0 +1,23 @@
+#!/bin/sh
+# Published tags never move: refuse deleting or moving a tag the remote already has, and check
+# the release order of new tags (check-tag-flow.sh).
+# Why: existing users, links and checksums rely on immutable tags; cut the next version instead.
+fail=0
+while read -r lref lsha rref rsha; do
+  case $rref in refs/tags/*) ;; *) continue ;; esac
+  tag=${rref#refs/tags/}
+  case $lsha in
+    *[!0]*) ;;
+    *) echo "pre-push: refusing to delete published tag $tag." >&2; fail=1; continue ;;
+  esac
+  case $rsha in
+    *[!0]*)
+      if [ "$rsha" != "$lsha" ]; then
+        echo "pre-push: refusing to move published tag $tag; cut the next version instead." >&2
+        fail=1
+      fi
+      continue ;;
+  esac
+  sh "$(dirname "$0")/check-tag-flow.sh" "$tag" || fail=1
+done
+exit $fail

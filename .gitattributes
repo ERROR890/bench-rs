@@ -1,0 +1,2 @@
+# Git hook scripts run under sh: LF whatever the checkout.
+.githooks/* text eol=lf
