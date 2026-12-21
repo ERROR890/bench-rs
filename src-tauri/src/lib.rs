@@ -4558,8 +4558,9 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
 /// refresh only replaces a script that predates the current one, judged by a marker the
 /// current script carries, backs the old copy up first and logs what it did. A missing
 /// script is written from the bundled copy when the kit folder exists and is writable.
-fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &str) {
-    let Some(assets) = assets_root else { return; };
+fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &str) -> Vec<String> {
+    let mut write_errors = Vec::new();
+    let Some(assets) = assets_root else { return write_errors; };
     let checks: &[(&str, &str)] = &[
         ("setup.ps1", "Any other build"),
         ("run_bench.ps1", "BENCH_RESULTS_DIR"),
@@ -4573,7 +4574,11 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &
             let written = fs::create_dir_all(root.join("scripts")).and_then(|_| fs::copy(&bundled, &installed));
             match written {
                 Ok(_) => eprintln!("[kit-refresh] Wrote missing scripts\\{} in {} from the bundled kit scripts", name, root.display()),
-                Err(err) => eprintln!("[kit-refresh] Could not write missing scripts\\{} in {}: {}", name, root.display(), err),
+                Err(err) => {
+                    let message = format!("Could not write missing scripts\\{} in {}: {}", name, root.display(), err);
+                    eprintln!("[kit-refresh] {}", message);
+                    write_errors.push(message);
+                }
             }
             continue;
         }
@@ -4602,6 +4607,21 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &
             Err(err) => eprintln!("[kit-refresh] Could not refresh scripts\\{} in {}: {}", name, root.display(), err),
         }
     }
+    write_errors
+}
+
+fn standard_setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: &[String]) -> String {
+    let mut message = format!("Standard kit setup.ps1 was not found in {}", root.display());
+    if !write_errors.is_empty() {
+        message.push_str(&format!(". {}", write_errors.join(". ")));
+    } else if assets_root.is_none() {
+        message.push_str(". The bundled kit assets were not found, so the kit could not be restored. Check the [assets] lines in the Dora log");
+    } else if !root.is_dir() {
+        message.push_str(". The folder does not exist and is not under the Dora kits folder, so it was not recreated");
+    } else if !assets_root.map(|a| a.join(STANDARD_KIT_DIR).join("scripts").join("setup.ps1").is_file()).unwrap_or(false) {
+        message.push_str(". The bundled kit 4 has no scripts\\setup.ps1 to restore it from");
+    }
+    message
 }
 
 fn repair_activity_kit_scripts(root: &Path) {
@@ -6233,9 +6253,9 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
             }
         }
     }
-    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref(), STANDARD_KIT_DIR);
+    let refresh_errors = refresh_stale_kit_scripts(&root, assets_root_opt.as_deref(), STANDARD_KIT_DIR);
     if !setup_path.is_file() {
-        return Ok(json!({"ok": false, "message": format!("Standard kit setup.ps1 was not found in {}", root.display())}));
+        return Ok(json!({"ok": false, "message": standard_setup_missing_message(&root, assets_root_opt.as_deref(), &refresh_errors)}));
     }
     if let Some(assets) = assets_root_opt.as_ref() {
         let src_zip = assets.join("activity-bench-kit.zip");
@@ -7208,6 +7228,28 @@ mod tests {
         let absent = tmp.path().join("no-such-kit");
         refresh_stale_kit_scripts(&absent, Some(&assets), ALTERNATE_KIT_DIR);
         assert!(!absent.exists());
+    }
+
+    #[test]
+    fn setup_missing_message_names_the_write_error_or_missing_assets() {
+        let tmp = TestDir::new("kit-refresh-error");
+        let assets = tmp.path().join("assets");
+        fs::create_dir_all(assets.join("kit4").join("scripts")).unwrap();
+        fs::write(assets.join("kit4").join("scripts").join("setup.ps1"), "# Any other build\n").unwrap();
+
+        // A file named "scripts" blocks the folder, so the write fails and the error comes back.
+        let root = tmp.path().join("kit");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("scripts"), "not a folder").unwrap();
+        let errors = refresh_stale_kit_scripts(&root, Some(&assets), STANDARD_KIT_DIR);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("Could not write missing scripts\\setup.ps1"));
+        let message = standard_setup_missing_message(&root, Some(&assets), &errors);
+        assert!(message.starts_with("Standard kit setup.ps1 was not found in "));
+        assert!(message.contains(&errors[0]));
+
+        let message = standard_setup_missing_message(&root, None, &[]);
+        assert!(message.contains("bundled kit assets were not found"));
     }
 
     #[test]
