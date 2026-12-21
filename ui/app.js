@@ -5,6 +5,7 @@
   const VIEWS = {
     benchmarks: { title: "Benchmarks", subtitle: "" },
     builds: { title: "Builds", subtitle: "Builds, sources and local executables" },
+    freecam: { title: "Freecam", subtitle: "One camera flight, the same for every build" },
     results: { title: "Results", subtitle: "Run summary, ranking and historical comparison" },
     gates: { title: "Gates & Logs", subtitle: "Gate checks and failed runs" },
     settings: { title: "Settings", subtitle: "Paths, defaults and appearance" },
@@ -28,6 +29,10 @@
   let catalogSearchText = "";
   let catalogFilter = "all";
   let catalogSelected = new Set();
+  let freecam = null; // last freecam_state answer
+  let freecamPath = null; // the VIrage folder as typed
+  let freecamNotice = ""; // why the last flight did not start or finish
+  let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false };
 
   function pushLiveLog(text) {
     const now = new Date();
@@ -92,6 +97,12 @@
         const payload = event.payload || {};
         pushLiveLog("[run:completed] " + JSON.stringify(payload));
         await refreshState();
+        if (payload.freecam) {
+          freecamNotice = payload.ok ? "" : payload.reason || "The freecam flight did not finish.";
+          await loadFreecam();
+          toast(payload.ok ? "Freecam flight complete" : payload.reason || "The freecam flight did not finish");
+          return;
+        }
         if (payload.ok) {
           if (payload.zip) showRunCard(payload.zip);
           const liveReceipt = state.latestGateReceipt || {};
@@ -182,6 +193,12 @@
       open_kit_zips_folder: async () => await tauriInvoke("open_kit_zips_folder"),
       open_kit_folder: async () => await tauriInvoke("open_folder", {
         path: state?.settings?.kitRoot || state?.project?.root || "",
+      }),
+      open_folder: async (path) => await tauriInvoke("open_folder", { path }),
+      freecam_state: async () => await tauriInvoke("freecam_state"),
+      set_freecam_tool: async (path) => await tauriInvoke("set_freecam_tool", { path }),
+      start_freecam: async (form) => await tauriInvoke("start_freecam", {
+        slug: form.slug, consoles: form.consoles, fpsCap: Number(form.cap), skipWarmup: form.skipWarmup,
       }),
       open_failed_folder: async (name) => {
         const row = (state?.failedRuns || []).find((r) => r.name === name);
@@ -1789,6 +1806,191 @@
     });
   }
 
+  // ------------------------------------------------------------------ freecam
+  const FREECAM_CONSOLES = [
+    { value: "series-s", label: "Series S" },
+    { value: "series-x", label: "Series X" },
+    { value: "both", label: "Series S, then Series X" },
+  ];
+  const FREECAM_CAPS = [{ value: "240", label: "240 (default)" }, { value: "60", label: "60" }];
+
+  const fpsText = (value) => (Number.isFinite(value) ? value.toFixed(1) : "-");
+  const msText = (value) => (Number.isFinite(value) ? `${value.toFixed(1)} ms` : "-");
+  const fpsClass = (fps) => (fps >= 60 ? "good" : fps >= 30 ? "ok" : fps >= 20 ? "low" : "bad");
+
+  function flightDate(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value || "") : date.toLocaleString();
+  }
+
+  function fpsBar(label, fps, scale, note = "") {
+    const known = Number.isFinite(fps);
+    const width = known ? Math.max(1, Math.min(100, (fps / scale) * 100)) : 0;
+    return `<div class="fps-row" title="${esc(label)}">
+      <span class="fps-name">${esc(label)}</span>
+      <span class="fps-track"><i class="${known ? fpsClass(fps) : ""}" style="width:${width.toFixed(1)}%"></i></span>
+      <span class="fps-value">${known ? `${fpsText(fps)} FPS` : esc(note || "no data")}</span>
+    </div>`;
+  }
+
+  async function loadFreecam() {
+    const bridge = api();
+    if (!bridge || typeof bridge.freecam_state !== "function") return;
+    try {
+      freecam = await bridge.freecam_state();
+      if (freecamPath === null) freecamPath = freecam?.tool?.path || "";
+    } catch (err) {
+      freecam = { tool: { ok: false, path: "", message: String(err) }, history: [] };
+    }
+    if (current === "freecam") renderView();
+  }
+
+  function renderFreecamCompare(history) {
+    // The newest full flight of each build, per console and frame rate cap: only those are comparable.
+    const groups = new Map();
+    for (const flight of history) {
+      const fps = flight.measured?.fps;
+      if (!flight.comparable || !Number.isFinite(fps)) continue;
+      const key = `${flight.console_label}, cap ${flight.fps_cap}`;
+      if (!groups.has(key)) groups.set(key, new Map());
+      if (!groups.get(key).has(flight.slug)) groups.get(key).set(flight.slug, flight);
+    }
+    const blocks = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([title, flights]) => {
+      const rows = [...flights.values()].sort((a, b) => b.measured.fps - a.measured.fps);
+      const scale = Math.max(60, rows[0].measured.fps);
+      return `<div class="sub-heading">${esc(title)}</div>${rows.map((f) => fpsBar(f.build || f.slug, f.measured.fps, scale)).join("")}`;
+    }).join("");
+    return blocks ? `<div class="glass-card"><h2 class="card-title">Comparison</h2>
+      <p class="card-sub">Newest complete flight of each build, fastest first.</p>${blocks}</div>` : "";
+  }
+
+  function renderFlight(flight) {
+    const report = flight.measured || flight.warmup || {};
+    const measured = Boolean(flight.measured);
+    const passes = Array.isArray(report.passes) ? report.passes : [];
+    const scale = Math.max(60, ...passes.map((p) => p.fps).filter(Number.isFinite));
+    const status = flight.complete ? "COMPLETE" : flight.cancelled ? "CANCELLED" : report.contaminated ? "NOT COMPARABLE" : "INCOMPLETE";
+    const check = flight.check || {};
+    const gates = check.gates || {};
+    const gatePills = ["G1", "G2", "G3", "G4", "Item5"].filter((k) => gates[k]).map((k) =>
+      pill(`${k}: ${displayGateStatus(k, gates[k].status)}`, badgeClass(displayGateStatus(k, gates[k].status)), gates[k].detail || "")).join("");
+    const parity = check.parity ? pill(`Console settings: ${check.parity.status}`, badgeClass(check.parity.status), check.parity.detail || "") : "";
+    const findings = Array.isArray(check.findings) ? check.findings : [];
+    const why = flight.crash ? `${flight.crash.title}. ${flight.crash.advice}` : (!flight.complete && !flight.cancelled && (report.reason || flight.note)) || "";
+    return `<div class="glass-card flight-card">
+      <div class="section-head" style="justify-content:space-between;">
+        <div><h2>${esc(flight.build || flight.slug)}</h2>
+        <span class="hint">${esc(`${flight.console_label || flight.console}, cap ${flight.fps_cap}, ${flightDate(flight.started_utc)}`)}</span></div>
+        <div class="run-head-controls">${pill(status, flight.complete ? "pass" : report.contaminated ? "hold" : "fail")}
+        <button class="btn btn-sm" data-flight-dir="${esc(flight.dir)}">Open Folder</button></div>
+      </div>
+      ${why ? `<div class="flight-why">${esc(why)}</div>` : ""}
+      ${measured || !flight.warmup ? "" : `<div class="hint">These numbers are from the warm-up flight. The measured flight did not run.</div>`}
+      <div class="flight-body">
+        <div class="stat-grid flight-stats">
+          <div class="stat"><div class="k">Average FPS</div><div class="v">${fpsText(report.fps)}</div></div>
+          <div class="stat"><div class="k">1% Low FPS</div><div class="v">${fpsText(report.low_1pct_fps)}</div></div>
+          <div class="stat"><div class="k">P95</div><div class="v">${msText(report.p95_ms)}</div></div>
+          <div class="stat"><div class="k">P99</div><div class="v">${msText(report.p99_ms)}</div></div>
+        </div>
+        <div class="fps-bars">${passes.map((p) => fpsBar(p.name || `Zone ${p.index}`, p.fps, scale, p.status)).join("") || `<div class="empty-state">No zone was recorded.</div>`}</div>
+      </div>
+      ${gatePills || parity ? `<div class="badge-row">${gatePills}${parity}</div>` : ""}
+      ${findings.length ? `<details class="flight-findings"><summary>Log check: ${findings.length} ${findings.length === 1 ? "note" : "notes"}</summary>
+        ${findings.map((f) => `<div class="kv"><span class="k">${esc(f.what)}</span><span class="v">${esc(f.evidence)}</span></div>`).join("")}</details>` : ""}
+    </div>`;
+  }
+
+  function renderFreecam() {
+    const tool = freecam?.tool || {};
+    const history = Array.isArray(freecam?.history) ? freecam.history : [];
+    const builds = (state.builds || []).filter((card) => card && !card.blocked && buildHasExe(card));
+    if (!builds.some((card) => card.slug === freecamForm.slug)) {
+      freecamForm.slug = (builds.find((card) => card.slug === selectedBuildSlug) || builds[0] || {}).slug || "";
+    }
+    const toolNote = tool.ok ? `VIrage ${tool.version || ""} found.${tool.verified ? "" : " Freecam was made for version 0.7.3, so this copy may behave differently."}`
+      : tool.message || "Freecam needs VIrage, a separate tool. Download it yourself, unpack it, then enter its folder here.";
+    const running = Boolean(state.live?.running);
+    const ready = tool.ok && freecamForm.slug && !running;
+    return `<div class="view">
+      <div class="glass-card">
+        <h2 class="card-title">Freecam Flight</h2>
+        <p class="card-sub">Flies the same camera route through 6 zones. The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
+        <div class="freecam-form">
+          <label class="field-label" for="freecamPath">VIrage folder</label>
+          <div class="freecam-tool">
+            <input type="text" id="freecamPath" value="${esc(freecamPath || "")}" placeholder="Folder with virage.exe" spellcheck="false" />
+            <button class="btn btn-sm" id="freecamSave">Save</button>
+          </div>
+          <span></span><div class="hint ${tool.ok ? "" : "freecam-warn"}">${esc(freecam ? toolNote : "Loading...")}</div>
+          <label class="field-label" for="freecamBuild">Build</label>
+          ${builds.length ? selectHtml("freecamBuild", builds.map((card) => ({ value: card.slug, label: card.name || card.slug })), freecamForm.slug)
+            : `<div class="hint">No build has an exe yet. Build one on the Benchmarks page first.</div>`}
+          <label class="field-label" for="freecamConsole">Console settings</label>
+          ${selectHtml("freecamConsole", FREECAM_CONSOLES, freecamForm.consoles)}
+          <label class="field-label" for="freecamCap">Frame rate cap</label>
+          ${selectHtml("freecamCap", FREECAM_CAPS, freecamForm.cap)}
+          <span></span><label class="freecam-check"><input type="checkbox" id="freecamSkip" ${freecamForm.skipWarmup ? "checked" : ""} /> Skip the warm-up flight (only if this build already flew: shader stutter lowers the result)</label>
+        </div>
+        <div class="freecam-actions">
+          <button class="btn btn-primary" id="freecamStart" ${ready ? "" : "disabled"}>Start Flight</button>
+          <button class="btn" id="freecamAbort" ${running ? "" : "disabled"}>Abort</button>
+          <button class="link-btn" id="freecamConsoleLink">Live Console</button>
+        </div>
+        <div class="flight-why ${freecamNotice ? "" : "hidden"}" id="freecamNotice" role="status">${esc(freecamNotice)}</div>
+      </div>
+      <div class="glass-card status-strip" id="statusStrip">
+        <div class="strip-title">LIVE RUN STATUS</div>
+        <span class="state" id="liveState">IDLE</span>
+        <span class="pass" id="livePass">Scene: -</span>
+        <span class="metric" id="liveElapsed">Elapsed: 0.0s</span>
+        <span class="metric" id="liveFps">Live FPS: -</span>
+      </div>
+      ${renderFreecamCompare(history)}
+      ${history.length ? history.slice(0, 30).map(renderFlight).join("") : `<div class="glass-card empty-state">No flights yet.</div>`}
+      ${history.length > 30 ? `<div class="hint">Showing the newest 30 of ${history.length} flights. Older ones are in ${esc(freecam.root)}.</div>` : ""}
+    </div>`;
+  }
+
+  function showFreecamNotice(message) {
+    freecamNotice = message || "";
+    const el = $("#freecamNotice");
+    if (el) { el.textContent = freecamNotice; el.classList.toggle("hidden", !freecamNotice); }
+  }
+
+  function setFreecamRunning(running) {
+    const start = $("#freecamStart");
+    if (start) start.disabled = running || !freecam?.tool?.ok || !freecamForm.slug;
+    const abort = $("#freecamAbort");
+    if (abort) abort.disabled = !running;
+  }
+
+  function wireFreecam() {
+    const on = (sel, event, fn) => { const el = $(sel); if (el) el[event] = () => fn(el); };
+    on("#freecamPath", "oninput", (el) => { freecamPath = el.value; });
+    on("#freecamSave", "onclick", async () => {
+      const result = await call("set_freecam_tool", freecamPath || "");
+      showFreecamNotice(result?.ok ? "" : result?.message);
+      if (result?.ok) await loadFreecam();
+    });
+    on("#freecamBuild", "onchange", (el) => { freecamForm.slug = el.value; });
+    on("#freecamConsole", "onchange", (el) => { freecamForm.consoles = el.value; });
+    on("#freecamCap", "onchange", (el) => { freecamForm.cap = el.value; });
+    on("#freecamSkip", "onchange", (el) => { freecamForm.skipWarmup = el.checked; });
+    on("#freecamStart", "onclick", async () => {
+      setFreecamRunning(true);
+      showFreecamNotice("");
+      const result = await call("start_freecam", freecamForm);
+      showFreecamNotice(result?.ok ? "" : result?.message);
+      if (!result?.ok) setFreecamRunning(false);
+    });
+    on("#freecamAbort", "onclick", () => { pushLiveLog("Abort requested"); call("abort_run"); });
+    on("#freecamConsoleLink", "onclick", () => { current = "benchmarks"; updateNav(); updateTopbar(); renderView(); });
+    $$("[data-flight-dir]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => call("open_folder", btn.dataset.flightDir);
+    });
+  }
+
   function renderGates() {
     const data = state.results || {};
     const liveGate = state.latestGateReceipt || null;
@@ -2031,12 +2233,17 @@
     const root = $("#viewRoot");
     if (!root || !state) return;
     // Results re-renders on every selection, sort and refresh: keep the scroll position there.
-    const keepScroll = current === "results" && renderedView === "results";
+    const keepScroll = ["results", "freecam"].includes(current) && renderedView === current;
     const scrollTop = keepScroll ? root.scrollTop : 0;
     const rankLeft = keepScroll ? ($(".rank-wrap", root)?.scrollLeft || 0) : 0;
     let html = "";
     if (current === "benchmarks") { html = renderBenchmarks(); root.innerHTML = html; wireBenchmarks(); }
     else if (current === "builds") { html = renderBuilds(); root.innerHTML = html; wireBuilds(); }
+    else if (current === "freecam") {
+      root.innerHTML = renderFreecam();
+      wireFreecam();
+      if (renderedView !== "freecam") { renderedView = "freecam"; loadFreecam(); }
+    }
     else if (current === "results") { html = renderResults(); root.innerHTML = html; wireResults(); }
     else if (current === "gates") { html = renderGates(); root.innerHTML = html; wireGates(); }
     else { html = renderSettings(); root.innerHTML = html; wireSettings(); }
@@ -2079,6 +2286,8 @@
       try {
         const live = await bridge.live_status();
         updateLiveStrip(live);
+        if (state) state.live = live;
+        setFreecamRunning(Boolean(live && live.running));
       } catch (_) {}
     }
   }
@@ -2097,7 +2306,7 @@
     if (sidebarKit) sidebarKit.onchange = () => call("set_test_kit", sidebarKit.value);
     const addKit = $("#sidebarAddKit"); if (addKit) addKit.onclick = () => call("add_kit");
     const remKit = $("#sidebarRemoveKit"); if (remKit) remKit.onclick = () => call("remove_kit");
-    const refresh = $("#refreshBtn"); if (refresh) refresh.onclick = () => refreshState();
+    const refresh = $("#refreshBtn"); if (refresh) refresh.onclick = () => { refreshState(); if (current === "freecam") loadFreecam(); };
     const modalClose = $("#modalClose"); if (modalClose) modalClose.onclick = closeModal;
     const cancel = $("#cancelModal"); if (cancel) cancel.onclick = closeModal;
     const backdrop = $("#modalBackdrop"); if (backdrop) backdrop.onclick = (e) => { if (e.target === backdrop) closeModal(); };

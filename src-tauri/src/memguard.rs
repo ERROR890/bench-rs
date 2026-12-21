@@ -367,7 +367,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
-fn utc_now_rfc3339() -> String {
+pub fn utc_now_rfc3339() -> String {
     let secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_secs(),
         Err(_) => 0,

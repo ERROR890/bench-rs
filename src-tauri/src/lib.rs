@@ -10,9 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod audit;
 mod family;
+mod freecam;
+mod freecam_run;
 mod hw_meta;
 mod memguard;
+mod preflight;
 mod receipt;
 mod safeguard;
 
@@ -5293,6 +5297,9 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let _ = &target_slug;
     pre_run_notes.insert(0, format!("Build family: {}", family));
+    // Notes only: a finding never changes or stops a kit run.
+    pre_run_notes.extend(freecam_run::pre_run_findings(Path::new(&exe_path), Path::new(&game_exe), family)
+        .into_iter().map(|finding| format!("Pre-check: {}", finding.message)));
     let mut guard_paths = vec![guard_stop_root.clone(), work_dir(&project)];
     if let Some(path) = project.get("cache_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
         guard_paths.push(PathBuf::from(path));
@@ -6075,7 +6082,7 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
         }
     }
     if state.build_active.lock().map(|active| *active).unwrap_or(false) {
-        return Ok(json!({"ok": false, "message": "A build is running. Wait for it to finish, or press Abort."}));
+        return Ok(json!({"ok": false, "message": "A build or a freecam flight is running. Wait for it to finish, or press Abort."}));
     }
     if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
@@ -6395,7 +6402,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         return Ok(json!({"ok": false, "message": "Select a build first."}));
     }
     if let Ok(active) = state.build_active.lock() {
-        if *active { return Ok(json!({"ok": false, "message": "A build is already running."})); }
+        if *active { return Ok(json!({"ok": false, "message": "A build or a freecam flight is already running."})); }
     }
     if let Ok(pid) = state.job_pid.lock() {
         if pid.is_some() { return Ok(json!({"ok": false, "message": "A benchmark run is active. Wait for it to finish before building."})); }
@@ -6846,6 +6853,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            freecam_run::freecam_state,
+            freecam_run::set_freecam_tool,
+            freecam_run::start_freecam,
             load_project_state,
             save_project_settings,
             save_build_settings,

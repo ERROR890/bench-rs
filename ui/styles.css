@@ -1261,3 +1261,31 @@ html, body { background-color: #070a0f !important; }
   border: solid #08101c; border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
 .catalog-check:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Freecam */
+.freecam-form { display: grid; grid-template-columns: 130px minmax(0, 460px); gap: 8px 12px; align-items: center; }
+.freecam-form .field-label { margin: 0; }
+.freecam-form .hint { color: var(--muted); font-size: 12px; }
+.freecam-form .freecam-warn { color: var(--amber); }
+.freecam-tool { display: flex; gap: 8px; }
+.freecam-tool input {
+  flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: var(--radius-ctrl);
+  background: rgba(9, 13, 22, 0.62); color: var(--text); font: inherit; font-size: 12px;
+}
+.freecam-tool input:focus { outline: none; border-color: var(--accent); }
+.freecam-check { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 12px; }
+.freecam-actions { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+.flight-why { color: var(--amber); font-size: 12px; margin: 4px 0; }
+.flight-body { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; align-items: center; margin: 8px 0; }
+.flight-stats { margin-top: 0; }
+.fps-row { display: grid; grid-template-columns: 170px minmax(0, 1fr) 84px; gap: 10px; align-items: center; padding: 3px 0; font-size: 12px; }
+.fps-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fps-track { height: 8px; border-radius: 4px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }
+.fps-track i { display: block; height: 100%; border-radius: 4px; background: var(--muted); }
+.fps-track i.good { background: var(--green); }
+.fps-track i.ok { background: var(--accent); }
+.fps-track i.low { background: var(--amber); }
+.fps-track i.bad { background: var(--red); }
+.fps-value { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--text); text-align: right; }
+.flight-findings { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.flight-findings summary { cursor: pointer; }

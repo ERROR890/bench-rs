@@ -1,6 +1,6 @@
 [package]
 name = "bench-studio"
-version = "0.1.2-rc9"
+version = "0.1.2-rc10"
 description = "Dora Bench desktop application"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -20,5 +20,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "fs"] }
 walkdir = "2"
 sha2 = "0.10"
+regex = "1"
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }

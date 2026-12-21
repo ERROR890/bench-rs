@@ -19,6 +19,8 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 ## Features
 
 - **Alternate Kit runner:** launches Alternate Kit passes through `Start-Bench.ps1` and `run_bench.ps1`, including the extra City pass and warn-only gate/parity receipts.
+- **Freecam flights:** the same 6-zone camera flight for every build, at Series S or Series X settings, with FPS per zone, a comparison of your builds and a check of the game's log. See [Freecam](#freecam).
+- **Pre-checks:** before a run, Dora looks for things that spoil it, such as a launcher instead of the engine exe, leftover mod loaders in the game folder or a missing `SDL3.dll`. Kit runs only show these as notes.
 - **Isolated save handling:** each pass gets a fresh save copy; launchers use the generated `DATA_DIR` and `builds/_auto/larp-play.ps1` handoff without touching personal saves.
 - **1 Hz GPU telemetry:** records NVIDIA and AMD telemetry with graceful fallback to Windows GPU counters, selecting the highest-VRAM adapter where multiple GPUs are present.
 - **Optional shader-cache wipe:** `-WipeShaderCache` clears known cache folders, including `AMD\DxcCache`, and skips locked files safely.
@@ -33,6 +35,16 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 3. Add or select a build in **Benchmarks**, then click **Run Selected**.
 4. Approve the Windows UAC prompt when requested; the elevated runner needs ETW access for PresentMon frame times.
 5. Inspect completed results and gate/parity warnings in **Results** and **Gates & Logs**.
+
+## Freecam
+
+Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate GPL-3.0 tool. Dora does not contain or download it.
+
+1. Download `virage-v0.7.3-win-x64.zip` from the VIrage releases page and unpack it.
+2. In Dora, open **Freecam**, enter that folder and press **Save**.
+3. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
+
+Dora clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results, logs and the check of the log are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
 
 ## Requirements
 
@@ -58,7 +70,7 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 `0.1.0-beta -> 0.1.0-rc1 -> 0.1.0-rc2 -> 0.1.0`
 
-The upcoming pre-release target is `0.1.2-rc9`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
+The upcoming pre-release target is `0.1.2-rc10`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
 
 ## Troubleshooting & Notes
 
