@@ -1,2 +1,5 @@
 # Git hook scripts run under sh: LF whatever the checkout.
 .githooks/* text eol=lf
+# The kits ship byte for byte (bundled zips, release zip): git must not rewrite their line endings.
+assets/kit3/** -text whitespace=cr-at-eol
+assets/kit4/** -text whitespace=cr-at-eol

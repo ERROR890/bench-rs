@@ -24,6 +24,7 @@ struct AppState {
     abort_flag: Arc<Mutex<bool>>,
     started_at: Arc<Mutex<Option<Instant>>>,
     build_active: Arc<Mutex<bool>>,
+    build_pid: Arc<Mutex<Option<u32>>>,
 }
 
 #[derive(Clone)]
@@ -699,7 +700,7 @@ fn build_source_for(project: &Value, item: &Value, slug: &str) -> String {
             return source.to_string();
         }
     }
-    let work = PathBuf::from(project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""));
+    let work = work_dir(project);
     if !work.as_os_str().is_empty() {
         let info_path = work.join("build-info").join(format!("{}.json", slug));
         if let Ok(text) = fs::read_to_string(&info_path) {
@@ -728,6 +729,10 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
     if let Some(value) = project.get("assets_root").and_then(|v| v.as_str()) {
         if !value.trim().is_empty() { candidates.push(PathBuf::from(value)); }
     }
+    // The release zip puts kit4\ and kit3\ right next to the exe: those win over a source checkout.
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
+        candidates.push(dir);
+    }
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
         if let Some(repo) = Path::new(&manifest_dir).parent() {
             candidates.push(repo.join("assets"));
@@ -738,8 +743,6 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| cwd.clone());
-    // The release zip puts kit4\ and kit3\ right next to the exe.
-    candidates.push(exe_dir.clone());
     for base in [cwd, exe_dir] {
         let mut cursor = Some(base.as_path());
         for _ in 0..6 {
@@ -1054,6 +1057,8 @@ fn sync_kit3_tree(src: &Path, dst: &Path) -> Result<(), String> {
                 continue;
             }
             sync_kit3_tree(&from, &to)?;
+        } else if name_text == "config.ps1" && to.is_file() {
+            sync_kit_config(&from, &to)?;
         } else if !(name_text == "queue.txt" && to.is_file()) {
             copy_if_changed(&from, &to)?;
         }
@@ -1162,11 +1167,21 @@ fn sync_standard_kit_tree(src: &Path, dst: &Path) -> Result<(), String> {
                 }
                 _ => sync_kit3_tree(&from, &to)?,
             }
+        } else if name_text == "config.ps1" && to.is_file() {
+            sync_kit_config(&from, &to)?;
         } else if !(name_text == "queue.txt" && to.is_file()) {
             copy_if_changed(&from, &to)?;
         }
     }
     Ok(())
+}
+
+fn sync_kit_config(src: &Path, dst: &Path) -> Result<(), String> {
+    let read = |path: &Path| fs::read_to_string(path).map_err(|e| format!("Could not read {}: {}", path.display(), e));
+    let installed = read(dst)?;
+    let merged = merge_kit_config(&read(src)?, &installed);
+    if merged == installed { return Ok(()); }
+    fs::write(dst, merged).map_err(|e| format!("Could not write {}: {}", dst.display(), e))
 }
 
 /// Recreates a missing Standard Kit folder from the bundled kit 4. Only folders Dora owns
@@ -1554,7 +1569,7 @@ fn launcher_repair_needed(project: &Value, slug: &str, source: &str) -> bool {
     if !safeguard::activity_kit_is_victory_only(&setup_text) {
         return false;
     }
-    let work = PathBuf::from(project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""));
+    let work = work_dir(project);
     if work.as_os_str().is_empty() {
         return false;
     }
@@ -1571,7 +1586,7 @@ fn launcher_repair_needed(project: &Value, slug: &str, source: &str) -> bool {
 }
 
 fn project_builds(project: &Value) -> Vec<Value> {
-    let work = PathBuf::from(project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""));
+    let work = work_dir(project);
     let mut cards = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -4059,7 +4074,7 @@ fn resolve_executable_path(project: &Value, item: &Value, slug: &str) -> String 
             }
         }
     }
-    let work = PathBuf::from(project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""));
+    let work = work_dir(project);
     if !work.as_os_str().is_empty() {
         let info_path = work.join("build-info").join(format!("{}.json", slug));
         if let Ok(text) = fs::read_to_string(&info_path) {
@@ -4942,7 +4957,11 @@ fn standard_heap_retry_eligible(
     guard_reason: Option<&str>,
     elevated_handoff: Option<&str>,
     already_retried: bool,
+    nvidia_gpu: bool,
 ) -> bool {
+    // The heap profile is an NVIDIA driver setting: the kit skips it on other GPUs, so a
+    // retry there would only repeat the same failed run.
+    if !nvidia_gpu { return false; }
     if use_kit3 || already_retried || aborted || cancelled || exit_code == 0 { return false; }
     if guard_reason.is_some() || elevated_handoff.is_some() { return false; }
     configured_heap_mb.unwrap_or(0) < 2048
@@ -5122,7 +5141,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     }
     let use_kit3 = normalize_kit(kit_raw) == "kit3" || !standard_root.join("Start-Bench.ps1").is_file();
     let guard_stop_root;
-    let mut pre_run_notes: Vec<String> = Vec::new();
+    let mut pre_run_notes: Vec<String>;
     let mut command = if use_kit3 {
         let Some(source_root) = assets_root.as_ref().map(|assets| assets.join("kit3")).filter(|p| p.is_dir())
             .or_else(|| find_kit3_root(&project)) else {
@@ -5179,9 +5198,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
             cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
         }
-        if let Some(build_dir) = project.get("build_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-            cmd.env("BENCH_BUILD_DIR", build_dir);
-        }
+        cmd.env("BENCH_BUILD_DIR", work_dir(&project));
         let allow_no_etw = project.get("allow_no_etw").and_then(|v| v.as_bool()).unwrap_or(false)
             || project.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false)
             || std::env::var("BENCH_ALLOW_NO_ETW")
@@ -5254,6 +5271,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         let extra_existing = std::env::var("BENCH_EXTRA_ENV").unwrap_or_default();
         cmd.env("BENCH_BUILD_EXE", &exe_path)
            .env("BENCH_GAME_EXE", &game_exe)
+           .env("BENCH_BUILD_DIR", work_dir(&project))
            .env("BENCH_BUILD_NAME", &name)
            .env("BENCH_BUILD_SLUG", &target_slug)
            .env("BENCH_COMMIT_ID", &revision)
@@ -5275,11 +5293,9 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let _ = &target_slug;
     pre_run_notes.insert(0, format!("Build family: {}", family));
-    let mut guard_paths = vec![guard_stop_root.clone()];
-    for key in ["build_dir", "cache_dir"] {
-        if let Some(path) = project.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-            guard_paths.push(PathBuf::from(path));
-        }
+    let mut guard_paths = vec![guard_stop_root.clone(), work_dir(&project)];
+    if let Some(path) = project.get("cache_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        guard_paths.push(PathBuf::from(path));
     }
     let guard_roots = normalize_guard_roots(guard_paths);
     let reset_paths = kit_permission_reset_paths(use_kit3, &guard_stop_root);
@@ -5574,6 +5590,88 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
 }
 
 /// True when the kit runs its own memory watchdog during a bench.
+/// The folder a project's builds live in: `build-info`, `<slug>-src`, `<slug>-run`. Setup, runs
+/// and every lookup use this one answer, and the kit gets it as BENCH_BUILD_DIR.
+fn work_dir(project: &Value) -> PathBuf {
+    kit_builds_dir(project, &project_root(project))
+}
+
+/// The project's build folder when set, else the `$BuildsDir` in the kit's config.ps1, else
+/// the kit's own default, `<kit drive>\activity-bench-work`. Empty when there is no kit.
+fn kit_builds_dir(project: &Value, kit_root: &Path) -> PathBuf {
+    let native = |text: &str| PathBuf::from(if cfg!(windows) { text.trim().replace('/', "\\") } else { text.trim().to_string() });
+    if let Some(dir) = project.get("build_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        return native(dir);
+    }
+    if kit_root.as_os_str().is_empty() { return PathBuf::new(); }
+    let config = fs::read_to_string(kit_root.join("config.ps1")).unwrap_or_default();
+    if let Some(dir) = kit_config_value(&config, "BuildsDir") { return native(&dir); }
+    kit_root.ancestors().last().unwrap_or(kit_root).join("activity-bench-work")
+}
+
+/// The non-empty value of a `$Name = '...'` line in the kit's config.ps1.
+fn kit_config_value(config: &str, name: &str) -> Option<String> {
+    let prefix = format!("${} = '", name);
+    config.lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str())?.trim_end().strip_suffix('\''))
+        .map(|value| value.replace("''", "'"))
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// The bundled config.ps1 with the values Setup saved in the installed one (game path, work
+/// folder), so a kit sync does not forget them.
+fn merge_kit_config(bundled: &str, installed: &str) -> String {
+    let mut merged = bundled.to_string();
+    for name in ["GameExe", "BuildsDir"] {
+        let empty = format!("${} = ''", name);
+        let at = if merged.starts_with(&empty) { Some(0) } else { merged.find(&format!("\n{}", empty)).map(|i| i + 1) };
+        if let (Some(at), Some(value)) = (at, kit_config_value(installed, name)) {
+            merged.replace_range(at..at + empty.len(), &format!("${} = '{}'", name, value.replace('\'', "''")));
+        }
+    }
+    merged
+}
+
+/// The version a build was set up at when an older kit's Setup installed it: that build-info has
+/// no settings-name `prefixes`, so the fair switches may not reach the build until Setup runs
+/// again. None for a current build, and for one Setup did not install (an exe added by hand has
+/// no source to build).
+fn stale_setup_version(info_text: &str) -> Option<String> {
+    let info: Value = serde_json::from_str(info_text.trim_start_matches('\u{feff}')).ok()?;
+    let text = |key: &str| info.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if info.get("ready").and_then(|v| v.as_bool()) != Some(true) || text("source").is_empty() { return None; }
+    let has_prefix = match info.get("prefixes") {
+        Some(Value::Array(items)) => items.iter().any(|p| p.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)),
+        Some(Value::String(single)) => !single.trim().is_empty(),
+        _ => false,
+    };
+    if has_prefix { None } else { Some(text("version")) }
+}
+
+fn build_info_path(work: &Path, slug: &str) -> PathBuf {
+    work.join("build-info").join(format!("{}.json", slug))
+}
+
+/// A run that waits for Build to refresh a setup an older kit made.
+struct SetupRefresh {
+    run_slug: Option<String>,
+    queue_mode: bool,
+    /// The installed version, so the refresh never moves the build to other code.
+    version: String,
+    info_path: PathBuf,
+    /// The old build-info: Setup deletes it when a build fails.
+    info_text: String,
+}
+
+fn stale_setup(prepared: &PreparedRun, run_slug: Option<String>, queue_mode: bool) -> Option<SetupRefresh> {
+    if prepared.use_kit3 || prepared.target_slug.is_empty() { return None; }
+    let st = read_state();
+    let info_path = build_info_path(&work_dir(active_project(&st)), &prepared.target_slug);
+    let info_text = fs::read_to_string(&info_path).ok()?;
+    let version = stale_setup_version(&info_text)?;
+    Some(SetupRefresh { run_slug, queue_mode, version, info_path, info_text })
+}
+
 fn kit_has_memory_watchdog(kit_root: &Path) -> bool {
     kit_root.join("scripts").join("memguard.ps1").is_file() && kit_root.join("fair").join("memory.json").is_file()
 }
@@ -5758,6 +5856,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         if standard_heap_retry_eligible(
             prepared.use_kit3, finished.exit_code, prepared.configured_heap_mb,
             aborted, had_cancel, guard_reason.as_deref(), elevated_handoff.as_deref(), false,
+            nvidia_gpu_detected(),
         ) {
             heap_retried = true;
             let initial_exit_code = finished.exit_code;
@@ -5886,6 +5985,11 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         loop {
             match prepare_run_for(None, true) {
                 Ok(mut next_prepared) => {
+                    if let Some(refresh) = stale_setup(&next_prepared, None, true) {
+                        let state = ctx.app.state::<AppState>();
+                        // The queue goes on from the run this Build starts.
+                        if start_setup_refresh(&ctx.app, &state, &next_prepared, refresh).await.is_some() { return; }
+                    }
                     for note in next_prepared.pre_run_notes.iter() {
                         let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
                     }
@@ -5928,6 +6032,41 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
 }
 
 async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool) -> Result<Value, String> {
+    spawn_run_inner(app, state, slug, queue_mode, true).await
+}
+
+/// Starts the run once Build has refreshed a stale setup. Boxed so the run and build
+/// futures do not contain each other.
+fn spawn_run_after_build(app: AppHandle, slug: Option<String>, queue_mode: bool)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let state = app.state::<AppState>();
+        let _ = spawn_run_inner(app.clone(), &state, slug, queue_mode, false).await;
+    })
+}
+
+/// Runs Build for a build an older kit set up; the run starts when Build ends. None when Build
+/// could not start: the caller then runs the build with the setup it has.
+async fn start_setup_refresh(app: &AppHandle, state: &State<'_, AppState>, prepared: &PreparedRun, refresh: SetupRefresh) -> Option<Value> {
+    let queue_mode = refresh.queue_mode;
+    let _ = app.emit("run:log", json!({"stream":"stderr","line": format!(
+        "{} was set up by an older kit. Running Build for it first, at the same version; the run starts when Build ends.",
+        prepared.name)}));
+    let result = start_build(app.clone(), state, prepared.target_slug.clone(), Some(refresh)).await.unwrap_or_else(|err| json!({"message": err}));
+    if result.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        set_queue_status(prepared.item_id.as_deref(), "queued", "");
+        if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
+        return Some(json!({"ok": true, "message": format!("Updating the setup of {} first; the run starts after it.", prepared.name)}));
+    }
+    let _ = app.emit("run:log", json!({"stream":"stderr","line": format!(
+        "Could not update the setup ({}). Running with the setup it has.",
+        result.get("message").and_then(|v| v.as_str()).unwrap_or("Build did not start"))}));
+    None
+}
+
+/// `refresh_setup`: see `start_setup_refresh`. False for the run that follows such a Build, so a
+/// build never refreshes twice.
+async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool, refresh_setup: bool) -> Result<Value, String> {
     {
         if let Ok(pid) = state.job_pid.lock() {
             if pid.is_some() {
@@ -5935,9 +6074,12 @@ async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<Str
             }
         }
     }
+    if state.build_active.lock().map(|active| *active).unwrap_or(false) {
+        return Ok(json!({"ok": false, "message": "A build is running. Wait for it to finish, or press Abort."}));
+    }
     if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
-    let mut prepared = match prepare_run_for(slug, queue_mode) {
+    let mut prepared = match prepare_run_for(slug.clone(), queue_mode) {
         Ok(prepared) => prepared,
         Err(message) => {
             if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
@@ -5946,6 +6088,11 @@ async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<Str
             return Ok(json!({"ok": false, "message": text}));
         }
     };
+    if refresh_setup {
+        if let Some(refresh) = stale_setup(&prepared, slug, queue_mode) {
+            if let Some(started) = start_setup_refresh(&app, state, &prepared, refresh).await { return Ok(started); }
+        }
+    }
     for note in prepared.pre_run_notes.iter() {
         let _ = app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
     }
@@ -6021,8 +6168,8 @@ async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, 
 async fn abort_active_run(state: State<'_, AppState>) -> Result<Value, String> {
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = true; }
     if let Ok(mut q) = state.queue_running.lock() { *q = false; }
-    let pid = state.job_pid.lock().ok().and_then(|g| *g);
-    if let Some(pid) = pid {
+    let pids = [state.job_pid.lock().ok().and_then(|g| *g), state.build_pid.lock().ok().and_then(|g| *g)];
+    for pid in pids.into_iter().flatten() {
         let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output().await;
@@ -6136,7 +6283,7 @@ fn port_setup_script(source: &str) -> Result<String, String> {
     s = s.replace(target, "Set-Content -LiteralPath $env:DORA_BUILD_QUEUE");
     let rl_start = s.find("function Read-Line([string]$p)").ok_or_else(|| "Setup script Read-Line helper was not found.".to_string())?;
     let rl_end = s[rl_start..].find('\n').map(|i| rl_start + i + 1).unwrap_or(s.len());
-    s.replace_range(rl_start..rl_end, "function Read-Line([string]$p) { if ($p -match \"Continue anyway\\?\") { return \"y\" }; if ($p -match \"Press Enter to use .+, or type another folder\") { return \"\" }; throw \"Setup needs attention: $p. Review the prerequisite above and retry.\" }\n");
+    s.replace_range(rl_start..rl_end, "function Read-Line([string]$p) { if ($p -match \"(Continue|Use it) anyway\\?\") { return \"y\" }; if ($p -match \"Press Enter to use .+, or type another folder\") { return \"\" }; throw \"Setup needs attention: $p. Review the prerequisite above and retry.\" }\n");
     if let Some(next_pos) = s.find("Write-Host '  Next:'") {
         s.truncate(next_pos);
     }
@@ -6180,12 +6327,13 @@ fn write_build_queue_entry(root: &Path, slug: &str, entry: &str) -> Result<(), S
     Ok(())
 }
 
-fn setup_build_command(script_path: &Path, cwd: &Path, slug: &str, ref_text: &str, queue_path: &Path, extra_env: Option<(&str, &str)>) -> tokio::process::Command {
+fn setup_build_command(script_path: &Path, cwd: &Path, work_dir: &Path, slug: &str, ref_text: &str, queue_path: &Path, extra_env: Option<(&str, &str)>) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script_path);
     cmd.env("DORA_BUILD_ID", slug)
         .env("DORA_BUILD_REF", ref_text)
         .env("DORA_BUILD_QUEUE", queue_path)
+        .env("BENCH_BUILD_DIR", work_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .current_dir(cwd)
@@ -6237,6 +6385,11 @@ async fn monitor_setup_child(app: AppHandle, mut child: tokio::process::Child) -
 
 #[tauri::command]
 async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: String) -> Result<Value, String> {
+    start_build(app, &state, slug, None).await
+}
+
+/// `refresh`: the run waiting for this Build, see `start_setup_refresh`.
+async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, refresh: Option<SetupRefresh>) -> Result<Value, String> {
     let slug = slug.trim().to_string();
     if slug.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a build first."}));
@@ -6266,8 +6419,7 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
         return Ok(json!({"ok": false, "message": reason}));
     }
     let root = project_root(&project);
-    let work_dir = project.get("build_dir").and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| root.clone());
+    let work_dir = work_dir(&project);
     let assets_root_opt = find_bundled_assets_root(&project);
     let setup_path = root.join("scripts").join("setup.ps1");
     if let Some(assets) = assets_root_opt.as_deref() {
@@ -6382,10 +6534,10 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
     }
     let queue_path = std::env::temp_dir().join(format!("dora-build-{}-{}.queue", safe_slug, next_id()));
     let _ = fs::remove_file(&queue_path);
-    let ref_text = if revision.is_empty() || revision.eq_ignore_ascii_case("latest") || revision.eq_ignore_ascii_case("HEAD") { String::new() } else { revision.clone() };
+    let ref_text = if let Some(refresh) = &refresh { refresh.version.clone() } else if revision.is_empty() || revision.eq_ignore_ascii_case("latest") || revision.eq_ignore_ascii_case("HEAD") { String::new() } else { revision.clone() };
     let setup_cwd = effective_root.join("scripts");
-    let mut cmd = setup_build_command(&script_path, &setup_cwd, &slug, &ref_text, &queue_path, None);
-    let mut child = match cmd.spawn() {
+    let mut cmd = setup_build_command(&script_path, &setup_cwd, &work_dir, &slug, &ref_text, &queue_path, None);
+    let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             let _ = fs::remove_file(&script_path);
@@ -6394,12 +6546,26 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
         }
     };
     if let Ok(mut active) = state.build_active.lock() { *active = true; }
+    if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
     let build_active = state.build_active.clone();
+    let build_pid = state.build_pid.clone();
+    let abort_flag = state.abort_flag.clone();
+    let job_status = state.job_status.clone();
+    let started_at = state.started_at.clone();
     let pid = child.id();
+    if let Ok(mut guard) = build_pid.lock() { *guard = pid; }
+    if let Ok(mut started) = started_at.lock() { *started = Some(Instant::now()); }
+    if let Ok(mut status) = job_status.lock() {
+        *status = json!({
+            "state": "BUILDING", "running": true, "elapsed": 0.0,
+            "scene": "-", "retry": "", "frametime": "-", "draws": "-",
+            "fps": "-", "vram": "-", "label": name
+        });
+    }
     let app_task = app.clone();
     let name_task = name.clone();
     let slug_task = slug.clone();
-    let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Building {} with kit setup.ps1 (PID {:?})...", name, pid)}));
+    let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Building {} with kit setup.ps1 (PID {})...", name, pid.unwrap_or(0))}));
     let _ = app.emit("run:status", json!({"state":"BUILDING","event":"BUILD_STARTED","slug":slug,"name":name}));
     let source_task = source.clone();
     let work_task = work_dir.clone();
@@ -6410,28 +6576,24 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
     let ref_task = ref_text.clone();
     let stage_task = stage_cleanup.clone();
     tokio::spawn(async move {
-        let mut code;
-        let mut log_text;
-        let (c, text) = monitor_setup_child(app_task.clone(), child).await;
-        code = c;
-        log_text = text;
-        if code != 0 && safeguard::build_hit_masm_line_limit(&log_text) {
+        let aborted = || abort_flag.lock().map(|flag| *flag).unwrap_or(false);
+        let (mut code, log_text) = monitor_setup_child(app_task.clone(), child).await;
+        if code != 0 && !aborted() && safeguard::build_hit_masm_line_limit(&log_text) {
             let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Build hit the MASM line limit (A1009); retrying {} with CARGO_FEATURE_PREFER_INTRINSICS=1...", name_task)}));
             let _ = fs::remove_file(&queue_path_task);
-            let mut retry_cmd = setup_build_command(&script_path_task, &cwd_task, &slug_task, &ref_task, &queue_path_task, Some(("CARGO_FEATURE_PREFER_INTRINSICS", "1")));
+            let mut retry_cmd = setup_build_command(&script_path_task, &cwd_task, &work_task, &slug_task, &ref_task, &queue_path_task, Some(("CARGO_FEATURE_PREFER_INTRINSICS", "1")));
             match retry_cmd.spawn() {
                 Ok(retry_child) => {
-                    let (rc, rtext) = monitor_setup_child(app_task.clone(), retry_child).await;
-                    code = rc;
-                    log_text = rtext;
+                    if let Ok(mut guard) = build_pid.lock() { *guard = retry_child.id(); }
+                    code = monitor_setup_child(app_task.clone(), retry_child).await.0;
                 }
                 Err(err) => {
                     let line = format!("Could not start MASM retry build: {}", err);
-                    log_text.push_str(&line);
                     let _ = app_task.emit("run:log", json!({"stream":"stderr","line":line}));
                 }
             }
         }
+        if let Ok(mut guard) = build_pid.lock() { *guard = None; }
         let _ = fs::remove_file(&script_path_task);
         let mut merged = false;
         if code == 0 {
@@ -6476,8 +6638,11 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
         let _ = fs::remove_file(&queue_path_task);
         if let Some(stage) = stage_task { let _ = fs::remove_dir_all(stage); }
         let ok = code == 0 && merged;
+        let cancelled = !ok && aborted();
         let message = if ok {
             format!("Build completed: {}", name_task)
+        } else if cancelled {
+            format!("Build cancelled: {}", name_task)
         } else if code == 0 {
             format!("Build finished, but setup did not produce a queue entry for {}.", slug_task)
         } else {
@@ -6488,9 +6653,25 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
             "state":"BUILD_FINISHED","event":"BUILD_FINISHED","slug":slug_task,"name":name_task,
             "ok":ok,"code":code,"detail":message
         }));
+        if let Ok(mut status) = job_status.lock() { *status = json!({}); }
+        if let Ok(mut started) = started_at.lock() { *started = None; }
         if let Ok(mut active) = build_active.lock() { *active = false; }
+        let Some(refresh) = refresh else { return; };
+        if !ok && !refresh.info_path.is_file() {
+            // Setup removes the build-info of a build that failed; the installed one still works.
+            let _ = fs::write(&refresh.info_path, &refresh.info_text);
+        }
+        if cancelled {
+            let _ = app_task.emit("run:log", json!({"stream":"stderr","line": "Run cancelled with its Build."}));
+            return;
+        }
+        if !ok {
+            let _ = app_task.emit("run:log", json!({"stream":"stderr","line":
+                "The setup could not be updated (see the Build output above). Running with the setup it has."}));
+        }
+        spawn_run_after_build(app_task.clone(), refresh.run_slug, refresh.queue_mode).await;
     });
-    Ok(json!({"ok": true, "message": format!("Building {} — watch Live Console for progress.", name)}))
+    Ok(json!({"ok": true, "message": format!("Building {}: watch Live Console for progress.", name)}))
 }
 
 /// Exports results_screen.png of the imported run at `path`, or of the newest import that has one without `path`.
@@ -6799,7 +6980,63 @@ mod tests {
         let ported = port_setup_script(&source).unwrap();
         let read_line = ported.lines().find(|l| l.starts_with("function Read-Line(")).unwrap();
         assert!(read_line.contains(r#"if ($p -match "Press Enter to use .+, or type another folder") { return "" }"#), "{}", read_line);
+        assert!(read_line.contains("(Continue|Use it) anyway"), "a work folder with a space is the user's choice: {}", read_line);
         assert!(read_line.contains("throw \"Setup needs attention: $p."));
+    }
+
+    #[test]
+    fn only_builds_an_older_setup_installed_are_stale() {
+        let old = r#"{"ready":true,"source":"https://example.com/a","version":"v1.0","envPrefix":"LARP"}"#;
+        assert_eq!(stale_setup_version(old).as_deref(), Some("v1.0"));
+        assert_eq!(stale_setup_version(&old.replace("\"envPrefix\"", "\"prefixes\":[\"\"],\"x\"")).as_deref(), Some("v1.0"));
+        assert_eq!(stale_setup_version(&format!("\u{feff}{}", old.replace("\"envPrefix\":\"LARP\"", "\"prefixes\":[\"LARP\"]"))), None);
+        assert_eq!(stale_setup_version(&old.replace("\"envPrefix\":\"LARP\"", "\"prefixes\":\"LARP\"")), None);
+        // Start-Bench.ps1 writes this for an exe added by hand: there is no source to build.
+        assert_eq!(stale_setup_version(r#"{"name":"a","slug":"a","exe":"a.exe","family":"larp","envPrefix":"","prefixes":[]}"#), None);
+        assert_eq!(stale_setup_version("not json"), None);
+    }
+
+    #[test]
+    fn kit_builds_dir_follows_project_then_config_then_drive_default() {
+        let tmp = TestDir::new("kit-builds-dir");
+        let kit = tmp.path().join("kit4");
+        fs::create_dir_all(&kit).unwrap();
+        let root = kit.ancestors().last().unwrap().to_path_buf();
+        assert_eq!(kit_builds_dir(&json!({}), &kit), root.join("activity-bench-work"));
+        fs::write(kit.join("config.ps1"), "$GameExe = ''\r\n$BuildsDir = ''\r\n").unwrap();
+        assert_eq!(kit_builds_dir(&json!({"build_dir": " "}), &kit), root.join("activity-bench-work"));
+        fs::write(kit.join("config.ps1"), "$BuildsDir = 'E:\\work'\r\n").unwrap();
+        assert_eq!(kit_builds_dir(&json!({}), &kit), PathBuf::from("E:\\work"));
+        // Forward slashes would not match process paths in the kit's memory watchdog.
+        assert_eq!(kit_builds_dir(&json!({"build_dir": "F:/my builds"}), &kit), PathBuf::from("F:\\my builds"));
+        assert_eq!(kit_builds_dir(&json!({}), Path::new("")), PathBuf::new());
+    }
+
+    #[test]
+    fn kit_sync_keeps_the_game_and_work_folder_setup_saved() {
+        let bundled = fs::read_to_string(repo_assets().join("kit4").join("config.ps1")).unwrap();
+        let installed = "$GameExe = 'D:\\it''s\\game.exe'\r\n$BuildsDir = 'E:\\work'\r\n";
+        let merged = merge_kit_config(&bundled, installed);
+        assert_eq!(kit_config_value(&merged, "GameExe").as_deref(), Some("D:\\it's\\game.exe"));
+        assert_eq!(kit_config_value(&merged, "BuildsDir").as_deref(), Some("E:\\work"));
+        assert_eq!(merge_kit_config(&bundled, &merged), merged, "a second sync changes nothing");
+        assert_eq!(merge_kit_config(&bundled, "$GameExe = ''\r\n"), bundled);
+    }
+
+    #[test]
+    fn builds_are_found_without_a_build_folder_setting() {
+        let tmp = TestDir::new("default-work");
+        let kit = tmp.path().join("kit4");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(work.join("build-info")).unwrap();
+        fs::create_dir_all(work.join("a-run")).unwrap();
+        fs::create_dir_all(&kit).unwrap();
+        fs::write(work.join("a-run").join("a.exe"), "x").unwrap();
+        fs::write(work.join("build-info").join("a.json"), r#"{"ready":true,"runExe":"a.exe","display":"A"}"#).unwrap();
+        fs::write(kit.join("config.ps1"), format!("$BuildsDir = '{}'\n", work.display())).unwrap();
+        let project = json!({"root": kit.to_string_lossy(), "build_dir": ""});
+        assert_eq!(resolve_executable_path(&project, &json!({}), "a"), work.join("a-run").join("a.exe").to_string_lossy());
+        assert!(project_builds(&project).iter().any(|card| card["slug"] == "a" && card["installed"] == true));
     }
 
     #[test]
@@ -7348,7 +7585,7 @@ mod tests {
                      guard: bool, handoff: bool, already: bool| {
             standard_heap_retry_eligible(
                 use_kit3, exit, heap, aborted, cancelled,
-                guard.then_some("disk guard"), handoff.then_some("elevated"), already,
+                guard.then_some("disk guard"), handoff.then_some("elevated"), already, true,
             )
         };
         // A failed Standard Kit run with the default heap profile is retried once.
@@ -7365,6 +7602,8 @@ mod tests {
         assert!(!retry(false, 1, None, false, false, true, false, false));
         assert!(!retry(false, 1, None, false, false, false, true, false));
         assert!(!retry(false, 1, None, false, false, false, false, true));
+        // No NVIDIA GPU: the kit skips the heap profile, so the run is not repeated.
+        assert!(!standard_heap_retry_eligible(false, 1, None, false, false, None, None, false, false));
     }
 
     #[test]
@@ -7383,7 +7622,7 @@ mod tests {
         // A run whose unset profile defaulted to 2048 MB already ran at the retry size.
         let effective = effective_nvidia_heap_mb(None, true);
         assert!(!standard_heap_retry_eligible(
-            false, 1, effective, false, false, None, None, false,
+            false, 1, effective, false, false, None, None, false, true,
         ));
     }
 

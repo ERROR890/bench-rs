@@ -29,7 +29,8 @@ $info = Get-Content (Join-Path $BuildsDir "build-info\$build.json") -Raw -ErrorA
 $prefixes = @($info.prefixes | Where-Object { $_ })
 if (-not $prefixes.Count) {
     $prefixes = @(if ("$($info.envPrefix)") { "$($info.envPrefix)" } elseif ($info.family -eq 'victory') { 'VICTORY' } else { 'LARP' })
-    'NOTE: this build was set up by an older kit: run "1 - Setup.cmd" again so it gets the read-back.'
+    if ($info -and -not $info.ready) { "NOTE: this exe was added by hand and does not name its settings, so $($prefixes[0])_* is assumed: the fair switches may not reach it." }
+    else { 'NOTE: this build was set up by an older kit: run "1 - Setup.cmd" again so it gets the read-back.' }
 }
 $logDir = Join-Path $Kit "gamelogs\$(if ($info -and $info.launcher -and $info.launcher -ne 'auto') { $info.launcher } else { $build })"
 $srcPro = Join-Path $Kit 'saves\prologue'; $srcOw = Join-Path $Kit 'saves\openworld'; $srcCity = Join-Path $Kit 'saves\city'
@@ -232,6 +233,9 @@ function Assert-Frames([string]$tag, [string]$outDir) {
             "$(Get-Date -Format HH:mm:ss) NOTE: pass '$tag' recorded no frames, but it crashed or never reached the world: that is the crash result, not a PresentMon failure."
             return
         }
+        if (-not $j -and $script:startFailure) {
+            throw "STOP: the game did not start for pass '$tag', so there is nothing to measure. $(if ($script:startReason) { "The build said: $script:startReason. " })All of its output: $logDir"
+        }
         $pmLog = Join-Path $outDir "$tag.presentmon.log"
         $said = @(Get-Content -LiteralPath $pmLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | Select-Object -First 2) -join ' / '
         $msg = "STOP: no frame times for pass '$tag' ($rows frame row(s) in $csv). PresentMon recorded nothing."
@@ -259,6 +263,21 @@ function Read-Oom([string]$tag) {
     Write-Host "  $tag STOPPED BY THE MEMORY WATCHDOG: $script:oom"; $true
 }
 
+# The game ended before the bench saw it run: show what it wrote itself, the only place the reason is.
+# Probes of the same pass usually fail alike, so the same text is printed once.
+$script:startFailure = ''; $script:startReason = ''
+function Show-StartFailure([string]$tag) {
+    $lines = @(foreach ($f in "$out\$tag.game.err.log", "$out\$tag.game.log", "$out\$tag.stderr.log") {
+        Get-Content -LiteralPath $f -Tail 15 -ErrorAction SilentlyContinue | Where-Object { "$_".Trim() }
+    })
+    $text = if ($lines.Count) { $lines -join "`n" } else { 'it wrote no output' }
+    if ($text -eq $script:startFailure) { return }
+    $script:startFailure = $text
+    $errors = @(Get-Content -LiteralPath "$out\$tag.game.err.log", "$out\$tag.stderr.log" -ErrorAction SilentlyContinue | Where-Object { "$_".Trim() })
+    $script:startReason = "$(if ($errors.Count) { $errors[-1] } else { $lines | Select-Object -Last 1 })".Trim()
+    Write-Host "  $tag : the game did not start. Its own output:"
+    $text -split "`n" | ForEach-Object { Write-Host "    $_" }
+}
 # One pass. The console's own ray tracing in the measured passes (plus the build's switch turned on, for builds
 # that have one); the -Low pass turns it to its lowest.
 function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]$Low, [string[]]$Restore) {
@@ -273,11 +292,14 @@ function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]
     $envs = @(Get-FairEnv $prefixes $Console -Restore $Restore)
     if ($Low) { $envs += @($rtOff.Env) } elseif ($Rt -like 'env:*') { $envs += @($rtOn.Env) }
     $label = if ($Low) { $rtOff.Label } elseif ($script:own) { 'the build''s own settings' } else { "$Console console settings" }
+    # A run that never starts writes no result: last time's files must not stand in for it.
+    Remove-Item -LiteralPath "$out\$tag.json", "$out\$tag.game.log", "$out\$tag.game.err.log", "$logDir\play.log", "$logDir\play.log.err" -Force -ErrorAction SilentlyContinue
     & $b -Play $Play -Proc $Proc -DataEnv $DataEnv -DataDir $dd -Out $out -Tag $tag -Seconds $secs -ShotEvery $shotEvery `
         -WorldTimeout $WorldTimeout -Console $Console -ExtraEnv $envs -RayTracing $label | Out-Host
     Copy-Item "$logDir\play.log" "$out\$tag.game.log" -Force -ErrorAction SilentlyContinue
     Copy-Item "$logDir\play.log.err" "$out\$tag.game.err.log" -Force -ErrorAction SilentlyContinue
     $r = Get-Content "$out\$tag.json" -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    if (-not $r) { Show-StartFailure $tag }
     if (Read-Oom $tag) { return $false }
     if ($r) { Register-DeviceRemoved $r }
     # A black picture is a failure too (the switch behind it is looked for as for a crash).

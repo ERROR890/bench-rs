@@ -17,7 +17,7 @@ pub fn add_libdeflate_retry_ps(source: &str) -> String {
     }
     let sig = "function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked)";
     if source.matches(sig).count() != 1 { return source.to_string(); }
-    let mut s = source.replace(sig, "function Invoke-KitCargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked)");
+    let s = source.replace(sig, "function Invoke-KitCargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked)");
     let wrapper = r#"function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
     $rc = Invoke-KitCargo $src $pkg $blog $locked
     if ($rc -eq 0) { return $rc }
@@ -374,9 +374,8 @@ pub fn activity_run_builds(project: &Value) -> Vec<String> {
     {
         return names;
     }
-    let work_text = project.get("build_dir").and_then(|v| v.as_str()).unwrap_or("");
-    let work = PathBuf::from(work_text);
-    if work_text.is_empty() || !work.is_absolute() {
+    let work = work_dir(project);
+    if !work.is_absolute() {
         return names;
     }
     let setup_text = fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap_or_default();
@@ -465,7 +464,7 @@ pub fn register_installed_activity_build(root: &Path, project: &Value, slug: &st
     if !activity_run_builds(project).iter().any(|name| name == slug) {
         return Ok(false);
     }
-    let work = PathBuf::from(project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""));
+    let work = work_dir(project);
     if !work.is_absolute() { return Ok(false); }
     if let Some((display, source)) = activity_catalog_row(root, slug) {
         if let Some(build) = installed_build(&work, slug) {

@@ -317,8 +317,12 @@ $p.WaitForExit()
     $biDir = Join-Path $BuildsDir 'build-info'
     New-Item -ItemType Directory -Force -Path $biDir | Out-Null
     $biPath = Join-Path $biDir "$envBuildSlug.json"
-    if (-not (Test-Path -LiteralPath $biPath)) {
-        [ordered]@{ name = $envBuildSlug; display = $env:BENCH_BUILD_NAME; slug = $envBuildSlug; exe = (Split-Path -Leaf $env:BENCH_BUILD_EXE); commit = $env:BENCH_COMMIT_ID; family = 'larp'; envPrefix = ''; prefixes = @() } |
+    $biNow = Get-Content -LiteralPath $biPath -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    # An exe added by hand: its --help names its settings (<NAME>_DATA_DIR), so the fair switches reach it.
+    if (-not $biNow -or (-not $biNow.ready -and -not @($biNow.prefixes | Where-Object { $_ }).Count)) {
+        $help = Invoke-HiddenProcess -FilePath $env:BENCH_BUILD_EXE -Arguments @('--help') -TimeoutMs 15000
+        $biPfx = if ($help -and "$($help.StdOut)`n$($help.StdErr)" -cmatch '\b([A-Z][A-Z0-9]*)_DATA_DIR\b') { $Matches[1] } else { '' }
+        [ordered]@{ name = $envBuildSlug; display = $env:BENCH_BUILD_NAME; slug = $envBuildSlug; exe = (Split-Path -Leaf $env:BENCH_BUILD_EXE); commit = $env:BENCH_COMMIT_ID; family = 'larp'; envPrefix = $biPfx; prefixes = @($biPfx | Where-Object { $_ }) } |
             ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $biPath -Encoding ascii
     }
 }
