@@ -1,0 +1,2088 @@
+/* Dora Bench - glassmorphism frontend. Bridges to bench_core.py through pywebview js_api. */
+(() => {
+  "use strict";
+
+  const VIEWS = {
+    benchmarks: { title: "Benchmarks", subtitle: "" },
+    builds: { title: "Builds", subtitle: "Builds, sources and local executables" },
+    results: { title: "Results", subtitle: "Run summary, ranking and historical comparison" },
+    gates: { title: "Gates & Logs", subtitle: "Gate checks and failed runs" },
+    settings: { title: "Settings", subtitle: "Paths, defaults and appearance" },
+  };
+
+  let state = null;
+  let current = "benchmarks";
+  let selectedQueue = new Set();
+  let selectedBuildSlug = null;
+  let selectedPass = "All Passes";
+  let passFilterRunId = null;
+  let selectedRunId = null; // null follows the newest imported run that has data
+  let rankSort = { key: "avgFps", dir: "desc" };
+  let completedZip = "";
+  let renderedView = null;
+  let settingsDraft = {};
+  let toastTimer = null;
+  let liveLogLines = [];
+  let benchNotice = "";
+  let tauriEventsWired = false;
+  let catalogSearchText = "";
+  let catalogFilter = "all";
+  let catalogSelected = new Set();
+
+  function pushLiveLog(text) {
+    const now = new Date();
+    const stamp = [now.getHours(), now.getMinutes(), now.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+    liveLogLines.push(`[${stamp}] ${String(text)}`);
+    if (liveLogLines.length > 500) liveLogLines.splice(0, liveLogLines.length - 500);
+    const el = $("#liveConsole");
+    if (el) {
+      el.textContent = liveLogLines.join("\n");
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+
+  function wireTauriEvents() {
+    if (tauriEventsWired || !isTauri()) return;
+    tauriEventsWired = true;
+    const ev = window.__TAURI__ && window.__TAURI__.event;
+    if (!ev || typeof ev.listen !== "function") return;
+    try {
+      ev.listen("run:log", (event) => {
+        const payload = event.payload || {};
+        const prefix = payload.stream === "stderr" ? "[stderr] " : "";
+        pushLiveLog(prefix + (payload.line ?? ""));
+      });
+      ev.listen("run:status", (event) => {
+        const payload = event.payload || {};
+        pushLiveLog("[run:status] " + JSON.stringify(payload));
+        pollLive();
+        if (payload.state === "ELEVATED_HANDOFF") {
+          const liveState = $("#liveState");
+          if (liveState) liveState.textContent = "ELEVATED_HANDOFF";
+          toast(payload.message || "Elevated window opened; waiting for the elevated run.");
+        }
+        if (["FINISHED", "ELEVATED_HANDOFF", "BUILD_FINISHED"].includes(payload.state)) {
+          setTimeout(() => refreshState(), 250);
+        }
+      });
+      ev.listen("run:telemetry", (event) => {
+        const payload = event.payload || {};
+        const fpsEl = $("#liveFps");
+        if (fpsEl && payload.fps) fpsEl.textContent = `Live FPS: ${payload.fps}`;
+        const vramEl = $("#liveVram");
+        if (vramEl && payload.vram) vramEl.textContent = `VRAM: ${payload.vram}`;
+        const frameEl = $("#liveFrametime");
+        if (frameEl && payload.frametime) frameEl.textContent = `Frame: ${payload.frametime}`;
+        const drawsEl = $("#liveDraws");
+        if (drawsEl && payload.draws) drawsEl.textContent = `Draws: ${payload.draws}`;
+        const passEl = $("#livePass");
+        if (passEl && payload.scene) {
+          passEl.textContent = `Scene: ${payload.scene}${payload.retry ? ` (${payload.retry})` : ""}`;
+        }
+      });
+      ev.listen("run:completed", async (event) => {
+        const payload = event.payload || {};
+        pushLiveLog("[run:completed] " + JSON.stringify(payload));
+        await refreshState();
+        if (payload.ok) {
+          if (payload.zip) showRunCard(payload.zip);
+          const liveReceipt = state.latestGateReceipt || {};
+          const gateOverall = String(liveReceipt.overall || "").toUpperCase();
+          const warningRun = gateOverall === "REJECT" || gateOverall === "HOLD" || liveReceipt.consoleValuesHeld === false;
+          toast(warningRun ? "Run completed with warnings - results ZIP saved" : "Run completed: results updated");
+        } else if (payload.cancelled) {
+          toast("Run cancelled: failed run logged");
+        } else {
+          toast(payload.reason || "Run completed with issues - check the console/logs");
+        }
+      });
+    } catch (_) {}
+  }
+
+  function displayKitName(value) {
+    const text = String(value || "");
+    if (/activity.*fairkit/i.test(text)) return "Standard Kit";
+    if (/activity\s*kit|activity-kit/i.test(text)) return "Alternate Kit";
+    if (/kit\s*3|kit3/i.test(text)) return "Alternate Kit";
+    return text || "Standard Kit";
+  }
+
+  let appliedThemeVars = [];
+
+  function applyBackgroundAppearance(selectedTheme) {
+    const settings = (state && state.settings) || {};
+    const rawDim = Number(settings.background_dim);
+    const rawBlur = Number(settings.background_blur);
+    const dim = Number.isFinite(rawDim) ? rawDim : 0.90;
+    const blur = Number.isFinite(rawBlur) ? rawBlur : 0;
+    document.documentElement.style.setProperty("--bg-dim", String(dim));
+    document.documentElement.style.setProperty("--bg-blur", `${blur}px`);
+    const layer = $("#bg-layer");
+    if (!layer) return;
+    const override = settings.background_image_data || settings.background_image || "";
+    const themeImage = (selectedTheme && selectedTheme.backgroundImageData) ? selectedTheme.backgroundImageData : "";
+    const image = override || themeImage;
+    layer.style.backgroundImage = image ? `url("${String(image).replace(/"/g, "%22")}")` : "none";
+  }
+
+  function applyTheme(themeOrName) {
+    const themes = (state && Array.isArray(state.themes)) ? state.themes : [];
+    const selected = (typeof themeOrName === "object" && themeOrName) ? themeOrName
+      : themes.find((t) => t.id === themeOrName || t.name === themeOrName);
+    appliedThemeVars.forEach((key) => document.documentElement.style.removeProperty(key));
+    appliedThemeVars = [];
+    if (selected && selected.vars && typeof selected.vars === "object") {
+      Object.entries(selected.vars).forEach(([key, value]) => {
+        if (!/^--[A-Za-z0-9_-]+$/.test(key)) return;
+        document.documentElement.style.setProperty(key, String(value));
+        appliedThemeVars.push(key);
+      });
+      document.body.dataset.theme = selected.name || selected.id || "Nova Blue";
+      document.body.dataset.themeId = selected.id || "";
+      applyBackgroundAppearance(selected);
+      return;
+    }
+    const fallback = typeof themeOrName === "string" ? themeOrName : "Nova Blue";
+    document.body.dataset.theme = fallback;
+    document.body.dataset.themeId = fallback.toLowerCase().replace(/\s+/g, "-");
+    applyBackgroundAppearance(null);
+  }
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const esc = (value) => String(value ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+  function isTauri() {
+    return !!(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+  }
+
+  async function tauriInvoke(cmd, args = {}) {
+    return await window.__TAURI__.core.invoke(cmd, args);
+  }
+
+  function tauriBridge() {
+    return {
+      get_state: async () => await tauriInvoke("load_project_state"),
+      set_test_kit: async (label) => await tauriInvoke("save_project_settings", { payload: { test_kit: label } }),
+      open_build_folder: async (slug) => await tauriInvoke("open_build_folder", { slug }),
+      open_elevated_logs_folder: async () => await tauriInvoke("open_elevated_logs_folder"),
+      open_kit_zips_folder: async () => await tauriInvoke("open_kit_zips_folder"),
+      open_kit_folder: async () => await tauriInvoke("open_folder", {
+        path: state?.settings?.kitRoot || state?.project?.root || "",
+      }),
+      open_failed_folder: async (name) => {
+        const row = (state?.failedRuns || []).find((r) => r.name === name);
+        return await tauriInvoke("open_folder", { path: row?.path || "" });
+      },
+      queue_action: async (action, ids = []) => {
+        ids = (ids || []).filter(Boolean);
+        let res;
+        if (action === "up" || action === "down") {
+          res = await tauriInvoke("reorder_queue", { ids, offset: action === "up" ? -1 : 1 });
+        } else if (action === "pause") {
+          res = await tauriInvoke("pause_resume_queue", { ids });
+        } else if (action === "remove") {
+          if (!ids.length) return { ok: false, message: "Select a queued item first." };
+          for (const id of ids) await tauriInvoke("remove_queue_item", { id });
+          res = { ok: true, message: "Queue item removed" };
+        } else if (action === "run_selected") {
+          const item = (state?.queue || []).find((q) => ids.includes(q.id));
+          if (!item) return { ok: false, message: "Select a queued item first." };
+          res = await tauriInvoke("run_selected_build", { slug: item.slug });
+        } else if (action === "run_queue") {
+          res = await tauriInvoke("run_queue");
+        } else {
+          res = { ok: false, message: "Unknown queue action: " + action };
+        }
+        if (res && res.ok && !res.state) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
+      save_build_settings: async (slug, payload) => await tauriInvoke("save_build_settings", { slug, payload }),
+      catalog_rows: async () => await tauriInvoke("list_catalog_rows"),
+      add_catalog_rows: async (slugs, queue) => await tauriInvoke("add_catalog_rows", { slugs, queue }),
+      enqueue_build: async (slug) => await tauriInvoke("enqueue_build", { slug }),
+      build_build: async (slug) => {
+        const res = await tauriInvoke("build_selected_build", { slug });
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      delete_build: async (slug) => {
+        const res = await tauriInvoke("delete_build", { slug });
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      import_local_build: async (folder = false) => {
+        const path = window.prompt(folder ? "Local build folder path" : "Local .exe path", "");
+        if (!path) return { ok: false, message: "No path entered." };
+        const res = await tauriInvoke("import_local_build", { path: path.trim() });
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      add_kit: async () => {
+        const path = window.prompt("Kit folder path", "");
+        if (!path) return { ok: false, message: "No folder entered." };
+        const res = await tauriInvoke("add_kit", { path: path.trim() });
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      remove_kit: async () => {
+        const res = await tauriInvoke("remove_kit");
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      save_settings: async (payload) => await tauriInvoke("save_project_settings", { payload }),
+      reuse_saved_paths: async () => await tauriInvoke("reuse_saved_paths"),
+      get_telemetry_enabled: async () => await tauriInvoke("get_telemetry_enabled"),
+      set_telemetry_enabled: async (enabled) => await tauriInvoke("set_telemetry_enabled", { enabled: !!enabled }),
+      run_build: async (slug) => {
+        const res = await tauriInvoke("run_selected_build", { slug: slug || null });
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      run_selected_build: async (slug) => {
+        let target = slug || null;
+        if (!target) {
+          const first = (state?.queue || [])[0];
+          target = first ? first.slug : null;
+        }
+        if (!target) return { ok: false, message: "No queued build selected." };
+        const res = await tauriInvoke("run_selected_build", { slug: target });
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      abort_run: async () => await tauriInvoke("abort_active_run"),
+      live_status: async () => await tauriInvoke("get_live_status"),
+      export_results_png: async (path = "") => await tauriInvoke("export_results_png", { path: path || null }),
+      open_result_zip: async (path) => await tauriInvoke("open_result_zip", { path }),
+      open_result_zip_folder: async (path) => await tauriInvoke("open_result_zip_folder", { path }),
+      set_background_image: async (path) => await tauriInvoke("set_background_image", { path }),
+      clear_background_image: async () => await tauriInvoke("clear_background_image"),
+      open_themes_folder: async () => await tauriInvoke("open_themes_folder"),
+    };
+  }
+
+  function api() {
+    if (isTauri()) return tauriBridge();
+    return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null;
+  }
+
+  function toast(message) {
+    const el = $("#toast");
+    if (!el) return;
+    el.textContent = String(message || "");
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+  }
+
+  function badgeClass(value) {
+    const v = String(value ?? "").toUpperCase();
+    if (v === "PASS" || v === "TRUE" || v === "COMPLETED" || v === "YES") return "pass";
+    if (v === "HOLD" || v === "PAUSED" || v === "QUEUED") return "hold";
+    if (v === "MANUAL") return "manual";
+    if (v === "FAIL" || v === "FALSE" || v === "REJECT" || v === "CANCELLED" || v === "CRASHED" || v === "ERROR") return "fail";
+    return "";
+  }
+
+  const MANUAL_GATE_NOTE = "Static code-audit gates are verified manually; missing runtime counters do not fail a build.";
+  function gateIsManual(key, status) {
+    const k = String(key ?? "").replace(/\s+/g, "").toUpperCase();
+    const s = String(status ?? "").toUpperCase();
+    return s === "HOLD" && (k === "G2" || k === "G4" || k === "ITEM5");
+  }
+  function displayGateStatus(key, status) {
+    return gateIsManual(key, status) ? "MANUAL" : String(status ?? "-").toUpperCase();
+  }
+  function gateTooltip(key, rawStatus) {
+    if (gateIsManual(key, rawStatus)) return MANUAL_GATE_NOTE;
+    const k = String(key ?? "").replace(/\s+/g, "").toUpperCase();
+    if (k === "G3" && String(rawStatus ?? "").toUpperCase() === "HOLD") {
+      return "PresentMon/ETW frames were skipped or unavailable; Present Sync is flagged HOLD.";
+    }
+    return "";
+  }
+
+  function pill(text, cls = "", title = "") {
+    const extra = cls || badgeClass(text);
+    const titleAttr = title ? ` title="${esc(title)}"` : "";
+    return `<span class="pill ${extra}"${titleAttr}>${esc(text ?? "-")}</span>`;
+  }
+
+  function selectHtml(id, options, value, className = "") {
+    return `<div class="select-wrap ${className}">
+      <select id="${id}">${options.map((opt) => {
+        const label = typeof opt === "string" ? opt : opt.label;
+        const val = typeof opt === "string" ? opt : opt.value;
+        return `<option value="${esc(val)}" ${String(val) === String(value) ? "selected" : ""}>${esc(label)}</option>`;
+      }).join("")}</select>
+      <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>`;
+  }
+
+  async function call(method, ...args) {
+    const bridge = api();
+    if (!bridge || typeof bridge[method] !== "function") {
+      toast("Dora Bench bridge is not ready");
+      return null;
+    }
+    try {
+      const result = await bridge[method](...args);
+      if (result && result.ok === false) {
+        const message = result.message || "Action failed";
+        toast(message);
+        if (current === "benchmarks") {
+          benchNotice = message;
+          const notice = $("#benchInlineNotice");
+          if (notice) { notice.textContent = message; notice.classList.remove("hidden"); }
+        }
+        return result;
+      }
+      if (result && result.state) {
+        state = result.state;
+        renderAll();
+      } else if (result && result.ok && result.message) {
+        state = await bridge.get_state();
+        renderAll();
+      }
+      if (result && result.message && result.ok !== false) toast(result.message);
+      return result;
+    } catch (err) {
+      toast(String(err && err.message ? err.message : err));
+      return null;
+    }
+  }
+
+  function setStatus(text) {
+    const el = $("#sidebarStatus");
+    if (el) el.textContent = text || "Ready";
+  }
+
+  function updateNav() {
+    $$("#nav .nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.view === current));
+  }
+
+  function updateTopbar() {
+    const meta = VIEWS[current] || VIEWS.benchmarks;
+    $("#pageTitle").textContent = meta.title;
+    $("#pageSubtitle").textContent = meta.subtitle;
+    const pill = $("#projectPill");
+    if (pill) pill.textContent = displayKitName(state?.project?.testKit || state?.project?.name);
+  }
+
+  function renderAll() {
+    updateNav();
+    updateTopbar();
+    if (!state) return;
+    applyTheme(state.settings?.theme || (state.themes && state.themes[0] && state.themes[0].id) || "Nova Blue");
+    $("#sidebarKit").innerHTML = (state.project.testKitOptions || []).map((label) =>
+      `<option value="${esc(label)}" ${label === state.project.testKit ? "selected" : ""}>${esc(label)}</option>`).join("");
+    $("#sidebarRemoveKit").disabled = false;
+    $("#sidebarStatus").textContent = state.status || "Ready";
+    renderView();
+  }
+
+  // ------------------------------------------------------------------ views
+  const buildHasExe = (card) => Boolean(
+    card && card.status !== "NOT_BUILT" && card.installed !== false &&
+    card.path && card.path !== "not built yet" && card.path !== "not installed");
+
+  function buildStatusFor(card) {
+    if (card && card.blocked) return "Blocked · unsafe";
+    if (!buildHasExe(card)) return card.queued ? "Queued" : "Not Built";
+    if (card.local) return "Local";
+    if (card.statusClass === "installed" || card.installed) return "Installed";
+    return card.queued ? "Queued" : "Not Built";
+  }
+
+  function buildDotClassFor(card) {
+    const st = buildStatusFor(card);
+    return st === "Blocked · unsafe" ? "blocked" : st === "Installed" ? "installed" : st === "Local" ? "local" : st === "Queued" ? "queued" : "missing";
+  }
+
+  function showBenchNotice(message) {
+    benchNotice = message || "";
+    const el = $("#benchInlineNotice");
+    if (el) {
+      el.textContent = benchNotice;
+      el.classList.toggle("hidden", !benchNotice);
+    }
+  }
+
+  function hardwareSpec() {
+    const results = (state && state.results) || {};
+    const direct = results.screen && results.screen.systemSpecification;
+    if (direct && Object.keys(direct).length) return direct;
+    const runs = Array.isArray(results.runs) ? results.runs : [];
+    for (const run of runs) {
+      const spec = run && run.screen && run.screen.systemSpecification;
+      if (spec && Object.keys(spec).length) return spec;
+    }
+    return {};
+  }
+
+  function renderHardwareStrip() {
+    const spec = hardwareSpec();
+    const cores = (typeof navigator !== "undefined" && Number.isFinite(Number(navigator.hardwareConcurrency))) ? Number(navigator.hardwareConcurrency) : 0;
+    const cpu = spec["CPU Model"] || (cores > 0 ? `${cores} logical cores` : "Unavailable");
+    const gpuName = spec["GPU Model"] || "";
+    const gpuMb = Number(spec["GPU Memory (MB)"]);
+    const gpuMemory = Number.isFinite(gpuMb) && gpuMb > 0 ? ` · ${Math.round(gpuMb / 1024)} GB` : "";
+    const gpu = gpuName ? `${gpuName}${gpuMemory}` : "Unavailable";
+    const memMb = Number(spec["System Memory (MB)"]);
+    const memory = Number.isFinite(memMb) && memMb > 0 ? `${Math.round(memMb / 1024)} GB` : "Unavailable";
+    const osName = spec["OS Name"] || spec["OS Version"] || "Windows";
+    const cards = [["PROCESSOR", cpu], ["GRAPHICS", gpu], ["MEMORY", memory], ["OS", osName]];
+    return `<div class="hardware-strip">${cards.map(([label, value]) =>
+      `<div class="hardware-card" title="${esc(value)}"><div class="hardware-label">${label}</div><div class="hardware-value">${esc(value)}</div></div>`).join("")}</div>`;
+  }
+
+  function kitDescription(label) {
+    const text = String(label || "");
+    if (/activity\s*kit|activity-kit|kit\s*3|kit3|fairbench/i.test(text)) return "Alternate Kit parity testing with console-matched settings, integrity gates, measured passes, and results ZIP export.";
+    if (/standard|activity/i.test(text)) return "Standard activity benchmark with console-matched settings and ZIP export.";
+    return "Active benchmark kit for this project.";
+  }
+
+  function selectedBenchBuild() {
+    const builds = Array.isArray(state && state.builds) ? state.builds : [];
+    const existing = builds.find((card) => card && card.slug === selectedBuildSlug);
+    if (existing) return existing;
+    const preferred = builds.find((card) => card && !card.blocked && !buildHasExe(card))
+      || builds.find((card) => card && !card.blocked)
+      || builds[0] || null;
+    selectedBuildSlug = preferred ? preferred.slug : null;
+    return preferred;
+  }
+
+  function renderRunSetupBar() {
+    const project = (state && state.project) || {};
+    const options = project.testKitOptions || ["Standard Kit", "Alternate Kit"];
+    const selected = project.testKit || "Standard Kit";
+    const builds = Array.isArray(state && state.builds) ? state.builds : [];
+    const selectedCard = selectedBenchBuild();
+    const buildOptions = builds.map((card) => ({
+      value: card.slug,
+      label: `${card.name || card.slug} (${buildStatusFor(card)})`,
+    }));
+    const buildPicker = builds.length
+      ? `<div class="run-setup-select run-setup-build-select">${selectHtml("runSetupBuild", buildOptions, selectedCard ? selectedCard.slug : "")}</div>`
+      : `<div class="run-setup-desc">No builds added yet. Use + Add build to paste a repo URL.</div>`;
+    const buildBlocked = Boolean(selectedCard && selectedCard.blocked);
+    const buildTitle = buildBlocked
+      ? (selectedCard.unsafeReason || "This build is blocked as unsafe.")
+      : (selectedCard ? `Build ${selectedCard.name || selectedCard.slug} with the active kit` : "Add a build first");
+    return `<div class="glass-card run-setup-bar">
+      <label class="field-label run-setup-label" for="runSetupKit">Kit</label>
+      <div class="run-setup-select">${selectHtml("runSetupKit", options, selected)}</div>
+      <div class="run-setup-desc">${esc(kitDescription(selected))}</div>
+      <button class="btn btn-sm" id="openKitSettings">Open kit settings</button>
+      <label class="field-label run-setup-label" for="runSetupBuild">Build</label>
+      ${buildPicker}
+      <button class="btn btn-sm btn-primary" id="benchBuildSelected" ${!selectedCard || buildBlocked ? "disabled" : ""} title="${esc(buildTitle)}">Build</button>
+    </div>`;
+  }
+
+  function renderBenchmarks() {
+    const results = state.results || {};
+    const history = results.history || [];
+    const last = history.length ? history[history.length - 1] : null;
+    const screen = results.screen || {};
+    const avgFps = screen?.results?.["Average FPS"] ?? last?.capture ?? null;
+    const p99 = last?.p99 ?? null;
+    const gates = results.gates || {};
+    const gateKeys = ["G1", "G2", "G3", "G4", "Item5"];
+    const gateDots = gateKeys.map((g) => {
+      const raw = gates[g] || "-";
+      const status = displayGateStatus(g, raw);
+      const cls = status === "PASS" ? "pass" : status === "MANUAL" ? "manual" : status === "HOLD" ? "hold" : status === "FAIL" ? "fail" : "idle";
+      const tip = gateTooltip(g, raw);
+      return `<span class="gate-dot-wrap"${tip ? ` title="${esc(tip)}"` : ""}><i class="gate-dot ${cls}"></i>${esc(g)}</span>`;
+    }).join("");
+    const consoleText = liveLogLines.length ? liveLogLines.join("\n") : "Runner output will stream here.";
+    return `<div class="view benchmarks-view">
+      ${renderHardwareStrip()}
+      ${renderRunSetupBar()}
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
+      <div class="glass-card status-strip" id="statusStrip">
+        <div class="strip-title">LIVE RUN STATUS</div>
+        <span class="state" id="liveState">IDLE</span>
+        <span class="pass" id="livePass">Scene: -</span>
+        <span class="metric" id="liveElapsed">Elapsed: 0.0s</span>
+        <span class="metric" id="liveFps">Live FPS: -</span>
+        <span class="metric" id="liveVram">VRAM: -</span>
+        <span class="metric" id="liveFrametime">Frame: -</span>
+        <span class="metric" id="liveDraws">Draws: -</span>
+      </div>
+      <div class="bench-split">
+        <section class="bench-main">
+          <div class="glass-card console-card">
+            <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open %TEMP%\\DoraBench">Open Logs Folder</button></div></div>
+            <pre class="live-console" id="liveConsole">${esc(consoleText)}</pre>
+          </div>
+        </section>
+        <aside class="bench-side">
+          <div class="glass-card recent-card">
+            <div class="recent-head"><h2>Recent Run</h2><button class="link-btn" id="viewResultsLink">View Results</button></div>
+            <div class="recent-metrics">
+              <div class="recent-stat"><div class="k">Avg FPS</div><div class="v">${esc(avgFps ?? "-")}</div></div>
+              <div class="recent-stat"><div class="k">P99</div><div class="v">${p99 !== null && p99 !== undefined ? esc(p99) + " ms" : "-"}</div></div>
+            </div>
+            <div class="gate-dots">${gateDots}</div>
+          </div>
+          ${renderQueueCard()}
+        </aside>
+      </div>
+    </div>`;
+  }
+
+  function wireBenchmarks() {
+    wireQueue();
+    const abort = $("#abortRun");
+    if (abort) abort.onclick = () => { pushLiveLog("Abort requested"); call("abort_run"); };
+    const viewResults = $("#viewResultsLink");
+    if (viewResults) viewResults.onclick = () => { selectedRunId = null; current = "results"; updateNav(); updateTopbar(); renderView(); };
+    const liveLogs = $("#openLiveLogsFolder");
+    if (liveLogs) liveLogs.onclick = () => call("open_elevated_logs_folder");
+    const runKit = $("#runSetupKit");
+    if (runKit) runKit.onchange = () => call("set_test_kit", runKit.value);
+    const runBuild = $("#runSetupBuild");
+    if (runBuild) runBuild.onchange = () => {
+      selectedBuildSlug = runBuild.value || null;
+      const card = (state.builds || []).find((b) => b.slug === selectedBuildSlug) || null;
+      const buildBtn = $("#benchBuildSelected");
+      if (buildBtn) {
+        const blocked = Boolean(card && card.blocked);
+        buildBtn.disabled = !card || blocked;
+        buildBtn.title = blocked
+          ? (card.unsafeReason || "This build is blocked as unsafe.")
+          : (card ? `Build ${card.name || card.slug} with the active kit` : "Add a build first");
+      }
+    };
+    const benchBuild = $("#benchBuildSelected");
+    if (benchBuild) benchBuild.onclick = () => {
+      const slug = runBuild ? runBuild.value : selectedBuildSlug;
+      if (!slug) {
+        const msg = "Add a build first.";
+        showBenchNotice(msg);
+        toast(msg);
+        return;
+      }
+      const card = (state.builds || []).find((b) => b.slug === slug);
+      if (card && card.blocked) {
+        const msg = card.unsafeReason || "This build is blocked as unsafe.";
+        showBenchNotice(msg);
+        toast(msg);
+        return;
+      }
+      selectedBuildSlug = slug;
+      showBenchNotice("");
+      pushLiveLog(`Building build: ${slug}`);
+      call("build_build", slug);
+    };
+    const kitSettings = $("#openKitSettings");
+    if (kitSettings) kitSettings.onclick = () => { current = "settings"; updateNav(); updateTopbar(); renderView(); };
+    const consoleEl = $("#liveConsole");
+    if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
+
+  function catalogMergedRows() {
+    const catalogRows = Array.isArray(state.catalog) ? state.catalog : [];
+    const builds = Array.isArray(state.builds) ? state.builds : [];
+    const buildBySlug = new Map();
+    for (const card of builds) {
+      const key = String((card && card.slug) || "").toLowerCase();
+      if (key) buildBySlug.set(key, card);
+    }
+    const used = new Set();
+    const merged = [];
+    for (const row of catalogRows) {
+      const key = String((row && row.slug) || "").toLowerCase();
+      const card = buildBySlug.get(key) || null;
+      if (card) used.add(key);
+      merged.push({ row, card });
+    }
+    for (const card of builds) {
+      const key = String((card && card.slug) || "").toLowerCase();
+      if (key && used.has(key)) continue;
+      merged.push({ row: null, card });
+    }
+    return merged;
+  }
+
+  function catalogFilteredRows() {
+    const query = catalogSearchText.trim().toLowerCase();
+    return catalogMergedRows().filter(({ row, card }) => {
+      const added = Boolean((row && row.added) || card);
+      if (catalogFilter === "added" && !added) return false;
+      if (catalogFilter === "not-added" && added) return false;
+      if (!query) return true;
+      return [row?.slug, row?.name, row?.source, row?.ref, row?.gpu, row?.family,
+        card?.slug, card?.name, card?.revision, card?.path]
+        .some((value) => String(value ?? "").toLowerCase().includes(query));
+    });
+  }
+
+  function renderCatalogRows() {
+    const entries = catalogFilteredRows();
+    if (!entries.length) {
+      return `<tr><td colspan="7" class="empty-state">No builds or catalog entries match this view.</td></tr>`;
+    }
+    return entries.map(({ row, card }) => {
+      const slug = String((card && card.slug) || (row && row.slug) || "");
+      const selectSlug = String((row && row.slug) || slug);
+      const name = (card && card.name) || (row && row.name) || slug;
+      const blocked = Boolean((card && card.blocked) || (row && row.blocked));
+      const blockReason = (card && card.blocked && card.unsafeReason) || (row && row.blocked && row.reason) || "unsafe build";
+      const added = Boolean((row && row.added) || card);
+      const disabled = blocked || added || Boolean(card);
+      const checked = !disabled && catalogSelected.has(selectSlug);
+      const status = blocked ? "Blocked \u00b7 unsafe" : card ? buildStatusFor(card) : (row && row.added ? "Added" : "Available");
+      const statusTip = blocked ? `Why blocked: ${blockReason}` : "";
+      let statusHtml;
+      if (blocked) {
+        statusHtml = `<span class="status-dot blocked"></span><span class="status-label" title="${esc(statusTip)}">Blocked \u00b7 unsafe</span>`;
+      } else if (card) {
+        statusHtml = `<span class="status-dot ${buildDotClassFor(card)}"></span><span class="status-label">${esc(status)}</span>`;
+      } else if (row && row.added) {
+        statusHtml = `<span class="status-dot installed"></span><span class="status-label">Added</span>`;
+      } else {
+        statusHtml = `<span class="status-label catalog-available">Available</span>`;
+      }
+      const source = (row && row.source) || "";
+      const path = card && card.path && card.path !== "not built yet" && card.path !== "not installed" ? card.path : "";
+      const sourceMain = source || path || "-";
+      const pathMeta = source && path ? `<div class="build-meta catalog-path-meta" title="${esc(path)}">${esc(path)}</div>` : "";
+      const ref = (row && row.ref) || (card && card.revision) || "latest";
+      const gpu = (row && row.gpu) || "?";
+      let actionsHtml;
+      if (card) {
+        const canRun = !blocked && buildHasExe(card);
+        const actionButtons = blocked
+          ? `<button class="btn btn-sm row-build" disabled title="${esc(statusTip)}">Build</button><button class="btn btn-sm row-run" disabled title="${esc(statusTip)}">Run</button><button class="btn btn-sm row-action" disabled title="${esc(statusTip)}">Queue</button>`
+          : `${!canRun ? `<button class="btn btn-sm row-build" data-build-build="${esc(card.slug)}">Build</button>` : ""}
+          ${canRun ? `<button class="btn btn-sm row-run" data-build-run="${esc(card.slug)}">Run</button>` : ""}
+          ${!card.queued && canRun ? `<button class="btn btn-sm row-action" data-build-queue="${esc(card.slug)}">Queue</button>` : ""}`;
+        actionsHtml = `<div class="row-actions">${actionButtons}
+          <button class="icon-btn" data-build-open="${esc(card.slug)}" ${card.folder ? `title="Open Folder: ${esc(card.folder)}" aria-label="Open Folder"` : `disabled title="Build folder not created yet" aria-label="Build folder not created yet" aria-disabled="true"`}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
+          </button>
+          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${esc(card.slug)}" title="Delete build entry">Delete</button>
+        </div>`;
+      } else if (row && row.added) {
+        actionsHtml = `<div class="row-actions"><button class="btn btn-sm btn-danger row-delete" data-build-delete="${esc(selectSlug)}" title="Delete build entry">Delete</button></div>`;
+      } else {
+        actionsHtml = `<span class="build-meta">-</span>`;
+      }
+      const rowSelected = Boolean((card && selectedBuildSlug === card.slug) || checked);
+      const title = disabled ? esc(blocked ? blockReason : (card ? "Installed or added build" : "Already added")) : "Select build";
+      return `<tr class="build-row catalog-row ${blocked ? "blocked-row" : ""} ${rowSelected ? "selected" : ""}" data-catalog-row="${esc(selectSlug)}"${card ? ` data-build-row="${esc(card.slug)}"` : ""}>
+        <td class="catalog-check-cell"><input type="checkbox" class="catalog-check" data-catalog-select="${esc(selectSlug)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""} title="${title}" /></td>
+        <td class="build-name-cell"><strong>${esc(name)}</strong><div class="build-meta">${esc(slug)}${card && card.local ? " \u00b7 Local" : ""}</div></td>
+        <td class="catalog-source-cell"><span class="mono path-text" title="${esc(sourceMain)}">${esc(sourceMain)}</span>${pathMeta}</td>
+        <td><span class="ref-pill mono">${esc(ref)}</span></td>
+        <td>${esc(gpu)}</td>
+        <td>${statusHtml}</td>
+        <td class="catalog-actions-cell">${actionsHtml}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  function updateCatalogRows() {
+    const body = $("#catalogBody");
+    if (body) body.innerHTML = renderCatalogRows();
+    const count = $("#catalogCount");
+    if (count) count.textContent = `${catalogFilteredRows().length}/${catalogMergedRows().length}`;
+  }
+
+  async function addCatalogSelected(queue) {
+    const slugs = Array.from(catalogSelected);
+    if (!slugs.length) {
+      toast("Select at least one catalog build first");
+      return;
+    }
+    const result = await call("add_catalog_rows", slugs, Boolean(queue));
+    if (result && result.ok) {
+      catalogSelected.clear();
+      if (current === "builds") renderView();
+    }
+  }
+
+  async function refreshCatalog() {
+    const bridge = api();
+    if (!bridge || typeof bridge.catalog_rows !== "function") return;
+    try {
+      const res = await bridge.catalog_rows();
+      if (res && res.ok) {
+        if (!state) state = {};
+        state.catalog = res.rows || res.catalog || [];
+        catalogSelected.clear();
+        if (current === "builds") renderView();
+        toast("Catalog refreshed");
+      } else if (res && res.message) {
+        toast(res.message);
+      }
+    } catch (err) {
+      toast(String(err && err.message ? err.message : err));
+    }
+  }
+
+  function nvidiaHeapSelectValue(raw) {
+    if (raw === null || raw === undefined || raw === "") return "";
+    const mb = Number(raw);
+    return mb === 1024 || mb === 2048 ? String(mb) : "";
+  }
+
+  function nvidiaHeapPayloadValue(raw) {
+    const text = String(raw ?? "");
+    if (text === "1024") return 1024;
+    if (text === "2048") return 2048;
+    return null;
+  }
+
+  function selectedBuildCardForConfig() {
+    const builds = Array.isArray(state && state.builds) ? state.builds : [];
+    return builds.find((card) => card && card.slug === selectedBuildSlug) || null;
+  }
+
+  function renderBuildConfigPanel() {
+    const card = selectedBuildCardForConfig();
+    const heapValue = nvidiaHeapSelectValue(card ? card.nvidia_heap_mb : null);
+    const target = card ? (card.name || card.slug) : "No build selected";
+    const targetMeta = card ? card.slug : "Select an added build row in the catalog.";
+    return `<div class="build-config-head">
+        <h2>Build Configuration</h2>
+        <span class="build-config-target" title="${esc(targetMeta)}">${esc(target)}</span>
+      </div>
+      <div class="build-config-field">
+        <label class="field-label" for="buildNvidiaHeap" title="NVIDIA driver heap offer used when this build runs">NVIDIA Heap Profile</label>
+        <div class="select-wrap build-config-select">
+          <select id="buildNvidiaHeap" ${card ? "" : "disabled"} aria-label="NVIDIA Heap Profile" title="NVIDIA driver heap offer for the selected build">
+            <option value="" ${heapValue === "" ? "selected" : ""}>Default</option>
+            <option value="1024" ${heapValue === "1024" ? "selected" : ""}>1024 MB</option>
+            <option value="2048" ${heapValue === "2048" ? "selected" : ""}>2048 MB</option>
+          </select>
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+      </div>`;
+  }
+
+  function wireBuildConfigPanel() {
+    const panel = $("#buildConfigPanel");
+    if (!panel) return;
+    panel.innerHTML = renderBuildConfigPanel();
+    const select = $("#buildNvidiaHeap", panel);
+    if (select) {
+      select.dataset.previous = select.value;
+      select.onfocus = () => { select.dataset.previous = select.value; };
+      select.onchange = async () => {
+        const slug = selectedBuildSlug;
+        if (!slug) return;
+        const previous = select.dataset.previous || select.value;
+        const next = select.value;
+        select.disabled = true;
+        const result = await call("save_build_settings", slug, { nvidia_heap_mb: nvidiaHeapPayloadValue(next) });
+        if (!result || result.ok === false) {
+          select.value = previous;
+          select.dataset.previous = previous;
+          select.disabled = false;
+          return;
+        }
+        select.dataset.previous = next;
+        if (!result.state) await refreshState();
+      };
+    }
+  }
+
+  function renderBuilds() {
+    const total = catalogMergedRows().length;
+    return `<div class="view builds-view">
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
+      <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
+      <div class="glass-card catalog-card" id="catalogPanel">
+        <div class="builds-head catalog-head">
+          <h2>Build Catalog</h2><span class="build-count" id="catalogCount">${catalogFilteredRows().length}/${total}</span>
+          <div class="catalog-controls">
+            <input id="catalogSearch" class="catalog-search" type="search" placeholder="Search builds and catalog" value="${esc(catalogSearchText)}" aria-label="Search builds and catalog" />
+            <div class="select-wrap catalog-filter-wrap">
+              <select id="catalogFilter" aria-label="Filter catalog">
+                <option value="all" ${catalogFilter === "all" ? "selected" : ""}>All</option>
+                <option value="not-added" ${catalogFilter === "not-added" ? "selected" : ""}>Not added</option>
+                <option value="added" ${catalogFilter === "added" ? "selected" : ""}>Added</option>
+              </select>
+              <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <button class="btn btn-sm" id="catalogRefresh">Refresh</button>
+            <button class="btn btn-sm btn-primary" id="openAddBuild">+ Add Build</button>
+            <button class="btn btn-sm" id="importLocalBuild">Import Local</button>
+            <button class="btn btn-sm" id="catalogAddSelected">Add selected</button>
+            <button class="btn btn-sm" id="catalogAddQueueSelected">Add &amp; queue selected</button>
+          </div>
+        </div>
+        <div class="table-wrap catalog-table-wrap" id="catalogTableWrap">
+          <table class="build-table catalog-table">
+            <thead><tr><th></th><th>Build</th><th>Source / Path</th><th>Ref</th><th>GPU</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="catalogBody">${renderCatalogRows()}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function wireBuilds() {
+    const add = $("#openAddBuild");
+    if (add) add.onclick = openModal;
+    const imp = $("#importLocalBuild");
+    if (imp) imp.onclick = () => call("import_local_build", false);
+    $$("tr[data-build-row]", $("#viewRoot")).forEach((row) => {
+      row.onclick = (event) => {
+        if (event.target && event.target.closest("button")) return;
+        selectedBuildSlug = row.dataset.buildRow;
+        $$("tr[data-build-row]", $("#viewRoot")).forEach((other) => {
+          other.classList.toggle("selected", other.dataset.buildRow === selectedBuildSlug);
+        });
+        wireBuildConfigPanel();
+      };
+    });
+    wireBuildConfigPanel();
+    const run = $("#runSelectedBuild");
+    if (run) run.onclick = () => {
+      if (!selectedBuildSlug) {
+        showBenchNotice("Select a build row first.");
+        toast("Select a build row first");
+        return;
+      }
+      const selectedCard = (state.builds || []).find((b) => b.slug === selectedBuildSlug);
+      if (selectedCard && selectedCard.blocked) {
+        const msg = selectedCard.unsafeReason || "This build is blocked as unsafe.";
+        showBenchNotice(msg);
+        toast(msg);
+        return;
+      }
+      if (!buildHasExe(selectedCard)) {
+        const name = selectedCard?.name || selectedBuildSlug;
+        const msg = `Build '${name}' is not built yet. Click Build first.`;
+        showBenchNotice(msg);
+        toast(msg);
+        pushLiveLog(msg);
+        return;
+      }
+      showBenchNotice("");
+      pushLiveLog(`Starting selected build: ${selectedBuildSlug}`);
+      call("run_selected_build", selectedBuildSlug);
+    };
+    $$("[data-build-open]", $("#viewRoot")).forEach((btn) => {
+      if (btn.disabled) return;
+      btn.onclick = () => call("open_build_folder", btn.dataset.buildOpen);
+    });
+    $$("[data-build-build]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      selectedBuildSlug = btn.dataset.buildBuild;
+      showBenchNotice("");
+      pushLiveLog(`Building build: ${btn.dataset.buildBuild}`);
+      call("build_build", btn.dataset.buildBuild);
+    }; });
+    $$("[data-build-run]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      selectedBuildSlug = btn.dataset.buildRun;
+      showBenchNotice("");
+      pushLiveLog(`Run build: ${btn.dataset.buildRun}`);
+      call("run_build", btn.dataset.buildRun);
+    }; });
+    $$("[data-build-queue]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => call("enqueue_build", btn.dataset.buildQueue); });
+    $$("[data-build-delete]", $("#viewRoot")).forEach((btn) => {
+      if (btn.disabled) return;
+      btn.onclick = async (event) => {
+        event.stopPropagation();
+        const slug = btn.dataset.buildDelete;
+        const card = (state.builds || []).find((b) => String(b.slug || "").toLowerCase() === String(slug || "").toLowerCase());
+        const name = (card && card.name) || slug;
+        if (!window.confirm(`Delete build "${name}"?\n\nThis removes it from projects.json. Build files are not deleted.`)) return;
+        const result = await call("delete_build", slug);
+        if (result && result.ok) {
+          if (selectedBuildSlug === slug) selectedBuildSlug = null;
+          catalogSelected.delete(slug);
+          await refreshState();
+          if (typeof refreshCatalog === "function") await refreshCatalog();
+        }
+      };
+    });
+    wireCatalog();
+    const consoleEl = $("#liveConsole");
+    if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
+
+  function wireCatalog() {
+    const search = $("#catalogSearch");
+    if (search) search.oninput = () => { catalogSearchText = search.value; updateCatalogRows(); };
+    const filter = $("#catalogFilter");
+    if (filter) filter.onchange = () => { catalogFilter = filter.value; updateCatalogRows(); };
+    const wrap = $("#catalogTableWrap");
+    if (wrap) {
+      const syncSelection = () => {
+        $$(".catalog-check", wrap).forEach((box) => {
+          const row = box.closest("tr");
+          const selected = box.checked && !box.disabled;
+          if (row) row.classList.toggle("selected", selected);
+        });
+      };
+      wrap.onchange = (event) => {
+        const box = event.target && event.target.closest("[data-catalog-select]");
+        if (!box || box.disabled) return;
+        const slug = box.dataset.catalogSelect;
+        if (box.checked) catalogSelected.add(slug); else catalogSelected.delete(slug);
+        syncSelection();
+      };
+    }
+    const refresh = $("#catalogRefresh");
+    if (refresh) refresh.onclick = () => refreshCatalog();
+    const add = $("#catalogAddSelected");
+    if (add) add.onclick = () => addCatalogSelected(false);
+    const addQueue = $("#catalogAddQueueSelected");
+    if (addQueue) addQueue.onclick = () => addCatalogSelected(true);
+  }
+
+  function renderQueueCard() {
+    const rows = state.queue || [];
+    const body = rows.length ? rows.map((row) => `
+      <tr data-queue-id="${esc(row.id)}" class="${selectedQueue.has(row.id) ? "selected" : ""}">
+        <td><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
+        <td class="mono">${esc(row.revision)}</td>
+        <td>${esc(row.testKit)}</td>
+        <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}</td>
+      </tr>`).join("") : "";
+    const table = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table></div>` : `<div class="queue-empty">
+        <div class="queue-empty-title">Run queue is empty</div>
+        <div class="queue-empty-copy">Add builds from the catalog or paste a repo URL to get started.</div>
+        <div class="queue-empty-actions">
+          <button class="btn btn-sm" id="queueOpenBuilds">Open Builds</button>
+          <button class="btn btn-sm btn-primary" id="queueAddBuild">+ Add build</button>
+        </div>
+      </div>`;
+    return `<div class="glass-card queue-card">
+      <h2 class="card-title">Run Queue</h2>
+      <p class="card-sub">Select rows to reorder, pause, remove or run.</p>
+      ${table}
+      <div class="queue-toolbar">
+        <div class="toolbar-group">
+          <button class="btn btn-sm" data-queue-action="up">Up</button>
+          <button class="btn btn-sm" data-queue-action="down">Down</button>
+          <button class="btn btn-sm" data-queue-action="pause">Pause / Resume</button>
+          <button class="btn btn-sm btn-danger" data-queue-action="remove">Remove</button>
+        </div>
+        <div class="toolbar-group">
+          <button class="btn btn-sm" data-queue-action="run_selected">Run Selected</button>
+          <button class="btn btn-sm btn-primary" data-queue-action="run_queue">Run Queue</button>
+          <button class="btn btn-sm btn-danger" id="abortRun">Abort</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function wireQueue() {
+    $$("tr[data-queue-id]", $("#viewRoot")).forEach((row) => {
+      row.onclick = () => {
+        const id = row.dataset.queueId;
+        if (selectedQueue.has(id)) selectedQueue.delete(id); else selectedQueue.add(id);
+        row.classList.toggle("selected", selectedQueue.has(id));
+      };
+      row.ondblclick = () => call("queue_action", "run_selected", [row.dataset.queueId]);
+    });
+    $$("[data-queue-action]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        const ids = Array.from(selectedQueue);
+        const action = btn.dataset.queueAction;
+        if (action === "pause" && !ids.length) {
+          toast("Select a queue item first");
+          return;
+        }
+        call("queue_action", action, ids);
+      };
+    });
+    const openBuilds = $("#queueOpenBuilds");
+    if (openBuilds) openBuilds.onclick = () => { current = "builds"; updateNav(); updateTopbar(); renderView(); };
+    const addBuild = $("#queueAddBuild");
+    if (addBuild) addBuild.onclick = openModal;
+  }
+
+  function kvRows(obj) {
+    return Object.entries(obj || {}).map(([k, v]) =>
+      `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v ?? "-")}</span></div>`).join("");
+  }
+
+  function kvSection(title, obj, inline = false) {
+    if (!Object.keys(obj || {}).length) return "";
+    if (inline) {
+      const items = Object.entries(obj || {}).map(([k, v]) =>
+        `<span class="kv-inline"><span class="k">${esc(k)}:</span> <span class="v">${esc(v ?? "-")}</span></span>`).join("");
+      return `<div class="sub-heading">${esc(title)}</div>
+            <div class="kv-list kv-list-wrap">${items}</div>`;
+    }
+    return `<div class="sub-heading">${esc(title)}</div>
+            <div class="kv-list">${kvRows(obj)}</div>`;
+  }
+
+  // ------------------------------------------------- results: runs, ranking, ZIP actions
+  const NO_ZIP = "No ZIP found";
+  const DOT = " \u00b7 ";
+  const FOLDER_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>`;
+  // first: direction a column starts with, so the best value (or the newest run) comes first.
+  const RANK_COLUMNS = {
+    avgFps: { label: "Avg FPS", first: "desc", hint: "Average FPS. Higher is better." },
+    low1Fps: { label: "1% Low", first: "desc", hint: "1% Low FPS. Higher is better." },
+    low01Fps: { label: "0.1% Low", first: "desc", hint: "0.1% Low FPS. Higher is better." },
+    frameTimeMs: { label: "Frame Time (ms)", first: "asc", hint: "P99 frame time. Lower is better. ~ marks a value derived from the 1% Low." },
+    date: { label: "Date", first: "desc", hint: "Date of the run." },
+  };
+
+  const toNum = (value) => {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
+  const oneDecimal = (value) => {
+    const n = toNum(value);
+    return n === null ? "-" : n.toFixed(1);
+  };
+  const signedDecimal = (value) => {
+    const text = Math.abs(value).toFixed(1);
+    return text === "0.0" ? text : `${value < 0 ? "-" : "+"}${text}`;
+  };
+  // Windows paths from fs::canonicalize start with \\?\ and imports can use either slash.
+  const cleanPath = (path) => String(path ?? "").replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+  const pathKey = (path) => cleanPath(path).replace(/\//g, "\\").toLowerCase();
+  const fileName = (path) => String(path ?? "").split(/[\\/]/).pop();
+
+  // The Rust backend sends every imported run. The pywebview backend sends only its latest results screen.
+  function resultRuns() {
+    const data = (state && state.results) || {};
+    if (Array.isArray(data.runs)) return data.runs;
+    const screen = data.screen || {};
+    if (!Object.keys(screen).length) return [];
+    const res = screen.results || {};
+    return [{
+      id: "latest",
+      label: data.screenLabel || data.latestLabel || screen.runId || "Latest run",
+      build: (screen.systemSpecification || {})["Build Commit & Tag"] || "",
+      kit: "Alternate Kit",
+      profile: (screen.settings || {})["Preset Name"] || "",
+      date: screen.generatedUtc || "",
+      zip_path: "",
+      status: "Recorded",
+      hasScreen: true,
+      hasPng: true,
+      avgFps: res["Average FPS"],
+      low1Fps: res["1% Low FPS"],
+      low01Fps: res["0.1% Low FPS"],
+      screen,
+    }];
+  }
+
+  const runHasData = (run) => Boolean(run && (run.hasScreen || run.hasSummary));
+
+  // Optional heap auto-retry fields from newer backends. Old result JSON lacks them.
+  const HEAP_RETRY_BADGE = "2048 MB heap needed (auto-retried)";
+  const HEAP_RETRY_OK_NOTE = "Initial run failed; retry succeeded with 2048 MB heap.";
+  const HEAP_RETRY_FAILED_NOTE = "Retried with 2048 MB heap (failed)";
+
+  function heapRetrySources(run) {
+    const list = [];
+    const add = (value) => {
+      if (value && typeof value === "object" && !Array.isArray(value)) list.push(value);
+    };
+    add(run);
+    const screen = run && run.screen;
+    add(screen);
+    for (const key of ["results", "settings", "summary", "runSummary", "run_summary", "runInfo", "run_info", "heapRetry", "heap_retry", "retry", "meta", "metadata", "result"]) {
+      add(screen && screen[key]);
+    }
+    for (const key of ["summary", "runSummary", "run_summary", "runInfo", "run_info", "result", "heapRetry", "heap_retry", "retry", "meta", "metadata"]) {
+      add(run && run[key]);
+    }
+    return list;
+  }
+
+  function heapRetryValue(run, names) {
+    const sources = heapRetrySources(run);
+    const nested = [];
+    for (const obj of sources) {
+      for (const key of ["heapRetry", "heap_retry", "autoRetry", "auto_retry", "retry"]) {
+        const value = obj[key];
+        if (value && typeof value === "object" && !Array.isArray(value)) nested.push(value);
+      }
+    }
+    for (const obj of sources.concat(nested)) {
+      for (const name of names) {
+        if (!Object.prototype.hasOwnProperty.call(obj, name)) continue;
+        const value = obj[name];
+        if (value !== undefined && value !== null) return value;
+      }
+    }
+    return undefined;
+  }
+
+  function heapRetryBool(value) {
+    if (value === true || value === false) return value;
+    if (typeof value === "string") {
+      const text = value.trim().toLowerCase();
+      if (text === "true" || text === "yes" || text === "1") return true;
+      if (text === "false" || text === "no" || text === "0") return false;
+    }
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return null;
+  }
+
+  function heapRetryMarkedAuto(run) {
+    const flagNames = [
+      "auto_retry", "autoRetry", "auto_retry_used", "autoRetryUsed",
+      "is_auto_retry", "isAutoRetry", "auto_retried", "autoRetried",
+      "initial_run_failed", "initialRunFailed", "first_attempt_failed", "firstAttemptFailed",
+      "retried_after_failure", "retriedAfterFailure",
+    ];
+    for (const name of flagNames) {
+      if (heapRetryBool(heapRetryValue(run, [name])) === true) return true;
+    }
+    const reasonNames = [
+      "retry_reason", "retryReason", "heap_retry_reason", "heapRetryReason",
+      "retry_cause", "retryCause", "auto_retry_reason", "autoRetryReason",
+    ];
+    for (const name of reasonNames) {
+      const value = heapRetryValue(run, [name]);
+      if (typeof value === "string" && /heap|2048|nvidia|auto/i.test(value)) return true;
+    }
+    const modeNames = ["retry_mode", "retryMode", "retry_kind", "retryKind", "retry_type", "retryType"];
+    for (const name of modeNames) {
+      const value = heapRetryValue(run, [name]);
+      if (typeof value === "string" && /auto|heap/i.test(value)) return true;
+    }
+    for (const name of ["heap_retry_attempt", "heapRetryAttempt"]) {
+      const attempt = Number(heapRetryValue(run, [name]));
+      if (Number.isFinite(attempt) && attempt > 0) return true;
+    }
+    for (const name of ["heap_retry_count", "heapRetryCount", "auto_retry_count", "autoRetryCount"]) {
+      const count = Number(heapRetryValue(run, [name]));
+      if (Number.isFinite(count) && count > 0) return true;
+    }
+    return false;
+  }
+
+  function heapRetryStatusIsFailure(text) {
+    const s = String(text ?? "").trim().toUpperCase();
+    if (!s) return false;
+    return /(^|[^A-Z])(FAIL|FAILED|FAILURE|CRASHED|CRASH|CANCELLED|CANCELED|ERROR|TIMEOUT|TIMED_OUT|ABORTED|REJECTED|KILLED)([^A-Z]|$)/.test(s);
+  }
+
+  function heapRetryStatusIsSuccess(text) {
+    const s = String(text ?? "").trim().toUpperCase();
+    if (!s) return false;
+    return /(^|[^A-Z])(SUCCESS|SUCCEEDED|SUCCESSFUL|PASS|PASSED|OK|COMPLETED|COMPLETE)([^A-Z]|$)/.test(s);
+  }
+
+  function heapRetryExitIsFailure(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    if (!Number.isFinite(n)) return null;
+    return n !== 0;
+  }
+
+  function heapRetryExplicitOutcome(run) {
+    const boolKeys = [
+      "heap_retry_succeeded", "heapRetrySucceeded",
+      "heap_retry_success", "heapRetrySuccess",
+      "heap_retry_ok", "heapRetryOk",
+      "retry_succeeded", "retrySucceeded",
+      "retry_success", "retrySuccess",
+      "retry_ok", "retryOk",
+    ];
+    for (const key of boolKeys) {
+      const flag = heapRetryBool(heapRetryValue(run, [key]));
+      if (flag !== null) return flag ? "success" : "failure";
+    }
+    const outcomeKeys = [
+      "heap_retry_outcome", "heapRetryOutcome",
+      "heap_retry_result", "heapRetryResult",
+      "heap_retry_status", "heapRetryStatus",
+      "retry_outcome", "retryOutcome",
+      "retry_status", "retryStatus",
+    ];
+    for (const key of outcomeKeys) {
+      const value = heapRetryValue(run, [key]);
+      if (typeof value !== "string") continue;
+      if (heapRetryStatusIsFailure(value)) return "failure";
+      if (heapRetryStatusIsSuccess(value)) return "success";
+    }
+    const exitKeys = ["heap_retry_exit_code", "heapRetryExitCode", "retry_exit_code", "retryExitCode"];
+    for (const key of exitKeys) {
+      const failed = heapRetryExitIsFailure(heapRetryValue(run, [key]));
+      if (failed !== null) return failed ? "failure" : "success";
+    }
+    return "";
+  }
+
+  function heapRetryHasFailureStatus(run) {
+    const sources = heapRetrySources(run);
+    const statusKeys = [
+      "overallStatus", "overall_status", "runStatus", "run_status",
+      "resultStatus", "result_status", "outcomeStatus", "outcome_status",
+      "attemptStatus", "attempt_status", "status",
+    ];
+    for (const obj of sources) {
+      for (const key of statusKeys) {
+        const value = obj[key];
+        if (typeof value === "string" && heapRetryStatusIsFailure(value)) return true;
+      }
+    }
+    for (const row of runPassRows(run)) {
+      if (row && typeof row.status === "string" && heapRetryStatusIsFailure(row.status)) return true;
+    }
+    const exitKeys = [
+      "exit_code", "exitCode", "process_exit_code", "processExitCode",
+      "runner_exit_code", "runnerExitCode", "heap_retry_exit_code", "heapRetryExitCode",
+    ];
+    for (const obj of sources) {
+      for (const key of exitKeys) {
+        if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+        if (heapRetryExitIsFailure(obj[key]) === true) return true;
+      }
+    }
+    return false;
+  }
+
+  function heapRetryInfo(run) {
+    if (!run) return null;
+    const used = heapRetryBool(heapRetryValue(run, ["heap_retry_used", "heapRetryUsed"]));
+    const heapMb = toNum(heapRetryValue(run, ["applied_nvidia_heap_mb", "appliedNvidiaHeapMb"]));
+    let retried = false;
+    if (used === true) retried = true;
+    else if (used === false) retried = false; // explicitly manual result, never relabel it
+    else if (heapMb === 2048 && heapRetryMarkedAuto(run)) retried = true;
+    if (!retried) return null;
+    const explicit = heapRetryExplicitOutcome(run);
+    const failed = explicit ? explicit === "failure" : heapRetryHasFailureStatus(run);
+    return {
+      label: HEAP_RETRY_BADGE,
+      subtitle: failed ? HEAP_RETRY_FAILED_NOTE : HEAP_RETRY_OK_NOTE,
+      failed,
+    };
+  }
+
+  function heapRetryNotice(run) {
+    const info = heapRetryInfo(run);
+    if (!info) return "";
+    return `<div class="heap-retry-note">
+        <span class="pill heap-retry-pill" title="${esc(info.subtitle)}">${esc(info.label)}</span>
+        <span class="heap-retry-sub">${esc(info.subtitle)}</span>
+      </div>`;
+  }
+
+  function heapRetryRankNote(run) {
+    const info = heapRetryInfo(run);
+    if (!info) return "";
+    return `<div class="rank-sub heap-retry-rank" title="${esc(info.subtitle)}"><span class="pill heap-retry-pill">${esc(info.label)}</span></div>`;
+  }
+
+  function runTime(run) {
+    const stored = Date.parse(run.date || "");
+    return Number.isFinite(stored) ? stored : toNum(run.timestamp);
+  }
+
+  function runDateText(run) {
+    const time = runTime(run);
+    if (time === null) return "";
+    const d = new Date(time);
+    const two = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+  }
+
+  function runRefText(run) {
+    if (run.version && run.commit) return `${run.version} (${run.commit})`;
+    return run.version || run.commit || "";
+  }
+
+  function runOptionLabel(run) {
+    const name = [run.build || run.label || "Run", runRefText(run)].filter(Boolean).join(" ");
+    const fps = toNum(run.avgFps) !== null ? `${oneDecimal(run.avgFps)} FPS avg` : runHasData(run) ? "no FPS data" : run.status;
+    return [name, run.profile, runDateText(run), fps].filter(Boolean).join(DOT);
+  }
+
+  const runStatusClass = (run) => (runHasData(run) ? badgeClass(run.status) : "hold");
+
+  // Newest first by run time. Runs without a time go last, the most recently imported one first.
+  function newestFirst(runs) {
+    return runs.map((run, index) => ({ run, index, time: runTime(run) ?? -Infinity }))
+      .sort((a, b) => (a.time === b.time ? b.index - a.index : b.time - a.time))
+      .map((entry) => entry.run);
+  }
+
+  function defaultRun(runs) {
+    const ordered = newestFirst(runs);
+    return ordered.find(runHasData) || ordered[0] || null;
+  }
+
+  function selectedRun(runs) {
+    return runs.find((run) => run.id === selectedRunId) || defaultRun(runs);
+  }
+
+  function runByZip(zip) {
+    const key = pathKey(zip);
+    return key ? resultRuns().find((run) => pathKey(run.zip_path) === key) : undefined;
+  }
+
+  function zipButtonAttrs(run, action) {
+    return run.zip_path ? `title="${esc(`${action}: ${run.zip_path}`)}"` : `disabled title="${NO_ZIP}"`;
+  }
+
+  async function openResultZip(path, selectInFolder) {
+    if (!path) {
+      if (selectInFolder) {
+        const result = await call("open_kit_zips_folder");
+        if (result && result.ok) toast("Opened active kit zips folder");
+        return;
+      }
+      toast(NO_ZIP);
+      return;
+    }
+    const method = selectInFolder ? "open_result_zip_folder" : "open_result_zip";
+    const bridge = api();
+    if (bridge && typeof bridge[method] !== "function" && typeof bridge.open_path === "function") {
+      await call("open_path", cleanPath(path)); // pywebview: opens the folder that holds the file
+      return;
+    }
+    const result = await call(method, path);
+    if (!result) return;
+    if (result.ok) toast(`${selectInFolder ? "Opened folder of" : "Opened"} ${fileName(path)}`);
+    else await refreshState(); // the ZIP is gone: reload so its buttons turn off
+  }
+
+  function rerenderResults(focusSelector) {
+    renderView();
+    const el = focusSelector ? $(focusSelector, $("#viewRoot")) : null;
+    if (el) el.focus({ preventScroll: true });
+  }
+
+  function selectRun(id, focusSelector) {
+    selectedRunId = id;
+    rerenderResults(focusSelector);
+  }
+
+  function showRunCard(zip) {
+    const card = $("#runCard");
+    if (!card) return;
+    completedZip = String(zip);
+    const run = runByZip(completedZip);
+    $("#runCardRun").textContent = run ? runOptionLabel(run) : "";
+    const file = $("#runCardFile");
+    file.textContent = fileName(completedZip);
+    file.title = cleanPath(completedZip);
+    card.classList.remove("hidden");
+  }
+
+  async function viewCompletedRun() {
+    await refreshState();
+    const run = runByZip(completedZip);
+    selectedRunId = run ? run.id : null;
+    current = "results";
+    renderAll();
+    const root = $("#viewRoot");
+    if (root) root.scrollTop = 0;
+  }
+
+  // Rank and delta always use Avg FPS, whatever column the table is sorted by.
+  function rankRuns(runs) {
+    const rated = runs.filter((run) => toNum(run.avgFps) !== null).sort((a, b) =>
+      toNum(b.avgFps) - toNum(a.avgFps)
+      || (toNum(b.low1Fps) ?? 0) - (toNum(a.low1Fps) ?? 0)
+      || (runTime(b) ?? 0) - (runTime(a) ?? 0));
+    return { top: rated[0] || null, ranks: new Map(rated.map((run, index) => [run.id, index + 1])) };
+  }
+
+  // Runs without a value for the sorted column stay at the bottom in both directions.
+  function sortRuns(runs, ranks) {
+    const { key, dir } = rankSort;
+    const sign = dir === "asc" ? 1 : -1;
+    const rankOf = (run) => ranks.get(run.id) ?? runs.length + 1;
+    return runs.map((run, index) => ({ run, index, value: key === "date" ? runTime(run) : toNum(run[key]) }))
+      .sort((a, b) => {
+        if ((a.value === null) !== (b.value === null)) return a.value === null ? 1 : -1;
+        const order = a.value === null ? 0 : sign * (a.value - b.value);
+        return order || rankOf(a.run) - rankOf(b.run) || b.index - a.index;
+      })
+      .map((entry) => entry.run);
+  }
+
+  function rankDelta(run, top) {
+    const avg = toNum(run.avgFps);
+    const best = top ? toNum(top.avgFps) : null;
+    if (avg === null || best === null) return "-";
+    if (run.id === top.id) return `<span class="rank-base">Baseline</span>`;
+    const percent = best > 0 ? `${signedDecimal(((avg - best) / best) * 100)}%` : "-";
+    return `${percent}<div class="rank-sub">${signedDecimal(avg - best)} FPS</div>`;
+  }
+
+  function renderRunBar(runs, run) {
+    const options = newestFirst(runs).map((item) => ({ value: item.id, label: runOptionLabel(item) }));
+    const exportAttrs = run.hasPng ? `title="Export the results screen of this run"` : `disabled title="This run has no results_screen.png"`;
+    return `<div class="glass-card results-bar">
+        <div class="run-picker">
+          <label class="field-label" for="resultsRunSelect">Imported runs (${runs.length})</label>
+          ${selectHtml("resultsRunSelect", options, run.id)}
+        </div>
+        <div class="results-actions">
+          <button class="btn" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
+          <button class="btn" data-run-folder="${esc(run.id)}" ${run.zip_path ? `title="${esc(`Show in folder: ${run.zip_path}`)}"` : `title="Open active kit zips folder"`}>Open Results Folder</button>
+          <button class="btn btn-primary" id="exportResultsPng" ${exportAttrs}>Export PNG</button>
+        </div>
+      </div>`;
+  }
+
+  const ALL_PASSES = "All Passes";
+
+  function runPassRows(run) {
+    const res = ((run && run.screen) || {}).results || {};
+    return [].concat(res["Per-Pass Breakdown"] || []).filter((row) => row && typeof row === "object");
+  }
+
+  function uniquePassIds(rows) {
+    const ids = [];
+    const seen = new Set();
+    rows.forEach((row) => {
+      const id = String(row.pass ?? "").trim();
+      if (id && !seen.has(id)) { seen.add(id); ids.push(id); }
+    });
+    return ids;
+  }
+
+  function runPassIds(run) {
+    return uniquePassIds(runPassRows(run));
+  }
+
+  function passIdsForRuns(runs) {
+    const ids = [];
+    const seen = new Set();
+    (runs || []).forEach((run) => {
+      runPassIds(run).forEach((id) => {
+        if (!seen.has(id)) { seen.add(id); ids.push(id); }
+      });
+    });
+    return ids;
+  }
+
+  function renderRanking(runs, selected) {
+    const { top, ranks } = rankRuns(runs);
+    const sortHead = (key, prefix = "") => {
+      const col = RANK_COLUMNS[key];
+      const active = rankSort.key === key;
+      const ascending = active && rankSort.dir === "asc";
+      const aria = active ? ` aria-sort="${ascending ? "ascending" : "descending"}"` : "";
+      return `<th class="${key === "date" ? "" : "num"}"${aria}>${prefix}<button class="sort-btn" data-rank-sort="${key}" title="${esc(`${col.hint} Click to sort.`)}">${esc(col.label)}<span class="sort-arrow" aria-hidden="true">${ascending ? "&#9650;" : "&#9660;"}</span></button></th>`;
+    };
+    const rows = sortRuns(runs, ranks).map((run) => {
+      const rank = ranks.get(run.id);
+      const frameTime = toNum(run.frameTimeMs) === null ? "-" : `${run.frameTimeDerived ? "~" : ""}${oneDecimal(run.frameTimeMs)}`;
+      return `<tr class="rank-row ${run.id === selected.id ? "selected" : ""}" data-run-row="${esc(run.id)}">
+              <td class="rank-no mono ${rank === 1 ? "first" : ""}">${rank ? `#${rank}` : "-"}</td>
+              <td class="rank-build" title="${esc(run.label)}"><strong>${esc(run.build || run.label)}</strong><div class="rank-sub mono">${esc(runRefText(run) || run.label)}</div></td>
+              <td>${esc(run.profile || "-")}<div class="rank-sub">${esc(run.kit || "")}</div></td>
+              <td class="num mono rank-avg">${esc(oneDecimal(run.avgFps))}</td>
+              <td class="num mono">${esc(oneDecimal(run.low1Fps))}</td>
+              <td class="num mono">${esc(oneDecimal(run.low01Fps))}</td>
+              <td class="num mono">${esc(frameTime)}</td>
+              <td class="num mono">${rankDelta(run, top)}</td>
+              <td>${pill(run.status || "-", runStatusClass(run))}<div class="rank-sub mono">${esc(runDateText(run) || "no date")}</div>${heapRetryRankNote(run)}</td>
+              <td class="row-actions" data-run-actions>
+                <button class="btn btn-sm" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
+                <button class="icon-btn" data-run-folder="${esc(run.id)}" aria-label="Show ZIP in folder" ${zipButtonAttrs(run, "Show in folder")}>${FOLDER_ICON}</button>
+              </td>
+            </tr>`;
+    }).join("");
+    return `<div class="glass-card rank-card" id="rankingCard">
+        <h2 class="card-title">Comparison / Ranking</h2>
+        <p class="card-sub">Ranked by Avg FPS. Delta is the Avg FPS difference from run #1. Click a row to load that run above.</p>
+        <div class="table-wrap rank-wrap"><table class="rank-table">
+          <thead><tr><th>Rank</th><th>Build / Commit</th><th>Preset</th>${sortHead("avgFps")}${sortHead("low1Fps")}${sortHead("low01Fps")}${sortHead("frameTimeMs")}<th class="num" title="Avg FPS difference from run #1">Delta vs #1</th>${sortHead("date", "Status / ")}<th></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>
+      </div>`;
+  }
+
+  function renderResults() {
+    const data = state.results || {};
+    const history = data.history || [];
+    const runs = resultRuns();
+    const run = selectedRun(runs);
+    if (!run) {
+      return `<div class="view">
+        <div class="glass-card">
+          <h2 class="card-title">Results</h2>
+          <p class="card-sub">No benchmark results screen yet.</p>
+          ${history.length ? `<div class="table-wrap"><table>
+            <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
+            <tbody>${history.slice().reverse().map((h) => `<tr>
+              <td>${esc(h.label)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
+              <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
+              <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("")}</tbody>
+          </table></div>` : `<div class="empty-state">No recorded results yet.</div>`}
+        </div>
+      </div>`;
+    }
+    const passNames = passIdsForRuns(runs);
+    if (passFilterRunId !== run.id) {
+      passFilterRunId = run.id;
+      if (!runPassIds(run).includes(selectedPass)) selectedPass = ALL_PASSES;
+    }
+    if (selectedPass !== ALL_PASSES && !passNames.includes(selectedPass)) selectedPass = ALL_PASSES;
+    const activePass = selectedPass;
+    const visibleHistory = history.filter((h) => activePass === ALL_PASSES || String(h.pass ?? "").trim() === activePass);
+    const newest = newestFirst(runs)[0];
+    const staleNotice = newest.zip_path && !runHasData(newest) && run.id !== newest.id && run.id !== selectedRunId
+      ? `Newest imported run (${newest.label}) has no benchmark results screen; showing ${run.label}.`
+      : "";
+    const broken = runs.filter((item) => !runHasData(item));
+    const brokenNotice = broken.length
+      ? `Warning: ${broken.map((item) => `${item.label || "run"} (${item.status || "no readable results"})`).join(", ")} could not be read, so it contributes no results.`
+      : "";
+    return `<div class="view">
+      ${renderRunBar(runs, run)}
+      ${staleNotice ? `<div class="glass-card inline-notice" role="status">${esc(staleNotice)}</div>` : ""}
+      ${brokenNotice ? `<div class="glass-card inline-notice" role="alert">${esc(brokenNotice)}</div>` : ""}
+      ${renderRunDetail(run, run.id === defaultRun(runs).id, passNames, activePass)}
+      ${renderRanking(runs, run)}
+      ${history.length ? `<div class="glass-card">
+        <h2 class="card-title">Historical Comparison</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Gate</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
+          <tbody>${visibleHistory.length ? visibleHistory.slice().reverse().map((h) => `<tr>
+            <td>${esc(h.label)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
+            <td>${pill(h.gateOverall || "-")}</td>
+            <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
+            <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("") : `<tr><td colspan="9" class="empty-state">No pass rows for this selection.</td></tr>`}</tbody>
+        </table></div>
+      </div>` : ""}
+    </div>`;
+  }
+
+  function renderRunDetail(run, isNewest, passNames, activePass) {
+    const screen = run.screen || {};
+    if (!Object.keys(screen).length) {
+      const reason = run.zip_path
+        ? "No results screen or pass summary could be read from this run's results file."
+        : `${NO_ZIP} at ${run.importPath || "the imported path"}. It was moved or deleted, so this run has no metrics to show.`;
+      return `<div class="glass-card">
+        <div class="section-head"><h2>${esc(run.label || "Run")}</h2><div class="run-head-side">${heapRetryNotice(run)}${pill(run.status || "-", runStatusClass(run))}</div></div>
+        <div class="empty-state">${esc(reason)}</div>
+      </div>`;
+    }
+    const hint = [
+      isNewest ? "Newest run" : "", run.kit, run.profile, runDateText(run),
+      run.hasScreen ? "" : "built from the kit's pass summaries (no benchmark results screen)",
+    ].filter(Boolean).join(DOT);
+    const res = screen.results || {};
+    const passes = runPassRows(run);
+    const tabs = [ALL_PASSES, ...passNames].map((name) =>
+      `<button class="tab-btn ${activePass === name ? "active" : ""}" data-result-tab="${esc(name)}">${esc(name)}</button>`).join("");
+    const filteredPasses = passes.filter((p) => activePass === ALL_PASSES || String(p.pass ?? "").trim() === activePass);
+    const emptyBreakdown = passes.length ? "No pass breakdown for this selection." : "No passes reported for this run.";
+    const breakdown = filteredPasses.map((p) => `
+      <div class="pass-row">
+        <span class="p-name">${esc(p.pass)}</span>
+        <span>avg ${esc(p.avgFps ?? "-")} FPS &nbsp; min ${esc(p.minFps ?? "-")} &nbsp; max ${esc(p.maxFps ?? "-")} &nbsp; 1% ${esc(p.low1Fps ?? "-")} &nbsp; 0.1% ${esc(p.low01Fps ?? "-")}</span>
+        <span>${esc(p.frames ?? "-")} fr &nbsp; ${esc(p.timeSec ?? "-")}s &nbsp; ${esc(p.status ?? "")}</span>
+      </div>`).join("") || `<div class="empty-state">${esc(emptyBreakdown)}</div>`;
+    const strip = screen.integrityGateStrip || {};
+    const keys = ["G1", "G2", "G3", "G4", "Item 5", "consoleValuesHeld"];
+    const stripPills = keys.map((k) => {
+      const raw = strip[k] ?? "-";
+      const shown = displayGateStatus(k, raw);
+      return pill(`${k}: ${shown}`, badgeClass(shown), gateTooltip(k, raw));
+    }).join("");
+    const hasManualGate = keys.some((k) => displayGateStatus(k, strip[k]) === "MANUAL");
+    return `<div class="glass-card">
+        <div class="section-head" style="justify-content:space-between;">
+          <div><h2>${esc(screen.runId || run.label || "Benchmark Result")}</h2>
+          <span class="hint">${esc(hint)}</span></div>
+          <div class="run-head-side">
+            ${heapRetryNotice(run)}
+            <div class="run-head-controls">${pill(run.status || "-", runStatusClass(run))}<button class="link-btn" id="jumpToRanking">Jump to ranking</button></div>
+          </div>
+        </div>
+        <div class="results-tabs">${tabs}</div>
+        <div class="results-grid">
+          <div class="glass-panel results-card">
+            <div class="results-label">Results</div>
+            <div class="hero-fps">${esc(res["Average FPS"] ?? "-")}</div>
+            <div class="hero-caption">Average FPS</div>
+            <div class="stat-grid">
+              <div class="stat"><div class="k">Min FPS</div><div class="v">${esc(res["Min FPS"] ?? "-")}</div></div>
+              <div class="stat"><div class="k">Max FPS</div><div class="v">${esc(res["Max FPS"] ?? "-")}</div></div>
+              <div class="stat"><div class="k">1% Low FPS</div><div class="v">${esc(res["1% Low FPS"] ?? "-")}</div></div>
+              <div class="stat"><div class="k">0.1% Low FPS</div><div class="v">${esc(res["0.1% Low FPS"] ?? "-")}</div></div>
+              <div class="stat"><div class="k">Time (s)</div><div class="v">${esc(res["Time"] ?? "-")}</div></div>
+              <div class="stat"><div class="k">Number of Frames</div><div class="v">${esc(res["Number of Frames"] ?? "-")}</div></div>
+            </div>
+            <div class="sub-heading">Per-Pass Breakdown</div>
+            <div class="pass-breakdown">${breakdown}</div>
+            <div class="results-label" style="margin-top:16px;">System Specification</div>
+            <div class="kv-list">${kvRows(screen.systemSpecification)}</div>
+          </div>
+          <div class="glass-panel results-card">
+            <div class="results-label">Settings &amp; RT Lock</div>
+            <div class="kv-list">${kvRows(screen.settings)}</div>
+            ${kvSection("Frame Generation", screen.frameGeneration)}
+            ${kvSection("Resolution Scaling", screen.resolutionScaling)}
+            ${kvSection("Ray Tracing", screen.rayTracing, true)}
+          </div>
+        </div>
+      </div>
+      <div class="glass-card integrity-strip">
+        <div class="results-label">Integrity Gate Strip</div>
+        <div class="badge-row">${stripPills}</div>
+        ${hasManualGate ? `<div class="hash-line manual-note" title="${esc(MANUAL_GATE_NOTE)}">${esc(MANUAL_GATE_NOTE)}</div>` : ""}
+      </div>`;
+  }
+
+  function wireResults() {
+    const root = $("#viewRoot");
+    $$("[data-result-tab]", root).forEach((btn) => {
+      btn.onclick = () => { selectedPass = btn.dataset.resultTab; renderView(); };
+    });
+    const runs = resultRuns();
+    const exp = $("#exportResultsPng");
+    if (exp) exp.onclick = () => {
+      const run = selectedRun(runs);
+      if (isTauri()) call("export_results_png", run ? run.zip_path : "");
+      else call("export_results_png");
+    };
+    const picker = $("#resultsRunSelect");
+    if (picker) picker.onchange = () => selectRun(picker.value, "#resultsRunSelect");
+    const jump = $("#jumpToRanking");
+    if (jump) jump.onclick = () => $("#rankingCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    $$("[data-rank-sort]", root).forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.dataset.rankSort;
+        const dir = rankSort.key !== key ? RANK_COLUMNS[key].first : rankSort.dir === "asc" ? "desc" : "asc";
+        rankSort = { key, dir };
+        rerenderResults(`[data-rank-sort="${key}"]`);
+      };
+    });
+    $$("tr[data-run-row]", root).forEach((row) => {
+      row.onclick = (event) => {
+        if (event.target.closest("[data-run-actions]")) return;
+        selectRun(row.dataset.runRow);
+      };
+    });
+    $$("[data-run-zip], [data-run-folder]", root).forEach((btn) => {
+      btn.onclick = (event) => {
+        event.stopPropagation();
+        const selectInFolder = btn.dataset.runFolder !== undefined;
+        const id = selectInFolder ? btn.dataset.runFolder : btn.dataset.runZip;
+        const run = runs.find((item) => item.id === id);
+        openResultZip(run ? run.zip_path : "", selectInFolder);
+      };
+    });
+  }
+
+  function renderGates() {
+    const data = state.results || {};
+    const liveGate = state.latestGateReceipt || null;
+    const liveGates = liveGate && liveGate.gates ? liveGate.gates : null;
+    const usingLive = Boolean(liveGates && Object.keys(liveGates).length);
+    const receipt = usingLive ? { gates: liveGates } : (data.gateReceipt || {});
+    const gates = receipt.gates || {};
+    const overall = usingLive ? (liveGate.overall || "") : (data.gateOverall || "");
+    const runStatus = usingLive ? (liveGate.runStatus || "") : "";
+    const gateLabel = usingLive ? (liveGate.label || "No benchmark results yet") : (data.latestLabel || "No benchmark results yet");
+    const defs = [
+      ["G1", "Pipelines"], ["G2", "RT Geometry"], ["G3", "Present Sync"], ["G4", "Loops & Mesh"], ["Item5", "Item 5 - FG Counters"],
+    ];
+    const anyManualGate = defs.some(([key]) => gateIsManual(key, (gates[key] || {}).status || "-"));
+    const gateCards = defs.map(([key, caption]) => {
+      const gate = gates[key] || {};
+      const rawStatus = gate.status || "-";
+      const status = displayGateStatus(key, rawStatus);
+      const tip = gateTooltip(key, rawStatus);
+      return `<div class="gate-card ${badgeClass(status)}"${tip ? ` title="${esc(tip)}"` : ""}>
+        <div class="gate-status"${tip ? ` title="${esc(tip)}"` : ""}>${esc(status)}</div>
+        <div class="gate-caption">${esc(caption)}</div>
+        <div class="gate-detail">${esc(gate.detail || (rawStatus === "-" ? "No receipt" : ""))}</div>
+      </div>`;
+    }).join("");
+    const failed = state.failedRuns || [];
+    const failedRows = failed.length ? failed.map((row) => `
+      <tr>
+        <td class="mono">${esc(row.name)}</td>
+        <td>${pill(row.status)}</td>
+        <td>${pill(row.failureKind)}</td>
+        <td class="mono">${esc(row.codes)}</td>
+        <td class="reason-cell" title="${esc(row.reason)}">${esc(row.reason || "-")}</td>
+        <td><button class="btn btn-sm" data-failed-open="${esc(row.name)}">Open Log Folder</button></td>
+      </tr>`).join("") : `<tr><td colspan="6" class="empty-state">No quarantined failed runs found.</td></tr>`;
+    const held = usingLive ? liveGate.consoleValuesHeld : data.consoleValuesHeld;
+    return `<div class="view">
+      <div class="glass-card">
+        <div class="section-head" style="justify-content:space-between;">
+          <div><h2 class="card-title">4-Gate + Item 5</h2>
+          <div class="card-sub">${esc(gateLabel)}</div></div>
+          <div class="gates-head-side">
+            <div class="badge-row">
+              ${pill(`Overall: ${overall || "-"}`, badgeClass(overall))}
+              ${runStatus && runStatus !== "COMPLETED" ? pill(runStatus, badgeClass(runStatus)) : ""}
+              ${pill(`consoleValuesHeld: ${held === true ? "true" : held === false ? "false" : "-"}`, held === true ? "pass" : held === false ? "fail" : "")}
+            </div>
+            <div class="toolbar-group">
+              <button class="btn btn-sm" id="openElevatedLogs" title="Open %TEMP%\\DoraBench">Open Elevated Logs</button>
+              <button class="btn btn-sm" id="openZipsFolder">Open Zips Folder</button>
+            </div>
+          </div>
+        </div>
+        <div class="gates-grid">${gateCards}</div>
+        ${anyManualGate ? `<div class="gate-note" title="${esc(MANUAL_GATE_NOTE)}">${esc(MANUAL_GATE_NOTE)}</div>` : ""}
+      </div>
+      <div class="glass-card">
+        <h2 class="card-title">Failed Runs Quarantine</h2>
+        <p class="card-sub">Quarantined failed runs with crash details.</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Run ID</th><th>Status</th><th>Failure</th><th>TDR / Crash Codes</th><th>Reason</th><th></th></tr></thead>
+          <tbody>${failedRows}</tbody>
+        </table></div>
+      </div>
+    </div>`;
+  }
+
+  function wireGates() {
+    $$("[data-failed-open]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => call("open_failed_folder", btn.dataset.failedOpen);
+    });
+    const elevLogs = $("#openElevatedLogs");
+    if (elevLogs) elevLogs.onclick = () => call("open_elevated_logs_folder");
+    const zips = $("#openZipsFolder");
+    if (zips) zips.onclick = () => call("open_kit_zips_folder");
+  }
+
+  function renderSettings() {
+    const s = state.settings || {};
+    const fields = s.fields || [];
+    if (!Object.keys(settingsDraft).length) {
+      fields.forEach((f) => { settingsDraft[f.key] = f.value; });
+    }
+    const fieldRows = fields.map((f) => `
+      <div class="setting-row">
+        <div class="label-col"><div class="label">${esc(f.label)}</div><div class="desc">${esc(f.desc)}</div></div>
+        <input class="setting-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}"
+               style="width:46%;min-width:180px;background:rgba(9,13,22,.62);border:1px solid var(--border);border-radius:var(--radius-ctrl);padding:8px 10px;font-family:var(--mono);font-size:11px;outline:none;" />
+      </div>`).join("");
+    return `<div class="view">
+      <div class="settings-grid">
+        <div class="glass-card">
+          <h2 class="card-title">Paths &amp; Defaults</h2>
+          <p class="card-sub">Project paths and defaults.</p>
+          ${fieldRows}
+          <div class="toolbar-group" style="margin-top:12px;">
+            <button class="btn btn-primary btn-sm" id="saveSettings">Save project</button>
+            <button class="btn btn-sm" id="reuseSavedPaths">Reuse saved paths</button>
+            <button class="btn btn-sm" id="settingsOpenKit">Open Kit Folder</button>
+          </div>
+        </div>
+        <div class="glass-card">
+          <h2 class="card-title">Appearance</h2>
+          <div class="setting-row">
+            <div class="label-col"><div class="label">Theme</div></div>
+            ${selectHtml("settingsTheme",
+              (state.themes && state.themes.length
+                ? state.themes
+                : (s.themeOptions || ["Nova Blue", "Blue Pink", "Amber Vibe"]).map((name) => ({ id: name, name }))
+              ).map((t) => ({ value: t.id, label: t.name })),
+              s.theme || "Nova Blue")}
+          </div>
+          <div class="setting-row">
+            <div class="label-col"><div class="label">Background Image</div></div>
+            <div class="toolbar-group">
+              <button class="btn btn-sm" id="settingsSetBackground">Background Image</button>
+              <button class="btn btn-sm btn-ghost" id="settingsClearBackground">Clear</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="label-col"><div class="label">Dim</div></div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <input type="range" id="bgDimSlider" min="0.15" max="0.90" step="0.01" value="${Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90}" />
+              <span class="value" id="bgDimValue" style="min-width:38px;text-align:right;">${(Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90).toFixed(2)}</span>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="label-col"><div class="label">Backdrop Blur</div></div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <input type="range" id="bgBlurSlider" min="0" max="24" step="1" value="${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}" />
+              <span class="value" id="bgBlurValue" style="min-width:38px;text-align:right;">${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}px</span>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="label-col"><div class="label">Themes</div></div>
+            <button class="btn btn-sm" id="settingsOpenThemes">Open Themes Folder</button>
+          </div>
+          <div class="setting-row">
+            <div class="label-col">
+              <div class="label"><label for="settingsTelemetryEnabled">Allow telemetry</label></div>
+              <div class="desc">Off by default. Nothing is sent unless you turn this on. Benchmark results stay on this PC.</div>
+            </div>
+            <input type="checkbox" id="settingsTelemetryEnabled" aria-label="Allow telemetry" ${s.telemetry_enabled === true ? "checked" : ""}
+                   style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex-shrink:0;" />
+          </div>
+          <div class="setting-row">
+            <div class="label-col"><div class="label">Active Kit</div></div>
+            <div class="value">${esc(s.testKit || "-")}</div>
+          </div>
+        </div>
+        <div class="glass-card" style="grid-column:1/-1;">
+          <h2 class="card-title">Kit &amp; Workspace</h2>
+          <div class="kv-list">
+            <div class="kv"><span class="k">Project kit</span><span class="v">${esc(s.projectRoot || "-")}</span></div>
+            <div class="kv"><span class="k">Kit root</span><span class="v">${esc(s.kitRoot || "-")}</span></div>
+            <div class="kv"><span class="k">State file</span><span class="v">${esc(s.statePath || "-")}</span></div>
+          </div>
+          <div class="toolbar-group" style="margin-top:12px;">
+            <button class="btn btn-sm" id="settingsRefresh">Refresh</button>
+            <button class="btn btn-sm" id="settingsOpenKitFolder">Open Kit Folder</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function wireSettings() {
+    $$("[data-setting-key]", $("#viewRoot")).forEach((input) => {
+      input.oninput = () => { settingsDraft[input.dataset.settingKey] = input.value; };
+    });
+    const save = $("#saveSettings");
+    if (save) save.onclick = async () => {
+      const payload = Object.assign({}, settingsDraft);
+      const theme = $("#settingsTheme");
+      if (theme) payload.theme = theme.value;
+      const result = await call("save_settings", payload);
+      if (result && result.ok) settingsDraft = {};
+    };
+    const reuseSaved = $("#reuseSavedPaths");
+    if (reuseSaved) reuseSaved.onclick = async () => {
+      const payload = Object.assign({}, settingsDraft);
+      const theme = $("#settingsTheme");
+      if (theme) payload.theme = theme.value;
+      const saved = await call("save_settings", payload);
+      if (!(saved && saved.ok)) return;
+      const result = await call("reuse_saved_paths");
+      if (result && result.ok) {
+        settingsDraft = {};
+        renderAll();
+      }
+    };
+    $$("#settingsOpenKit, #settingsOpenKitFolder").forEach((btn) => {
+      btn.onclick = () => call("open_kit_folder");
+    });
+    const theme = $("#settingsTheme");
+    if (theme) theme.onchange = async () => {
+      applyTheme(theme.value);
+      await call("save_settings", { theme: theme.value });
+    };
+    const setBg = $("#settingsSetBackground");
+    if (setBg) setBg.onclick = () => {
+      const path = window.prompt("Background image path (.png, .jpg, .jpeg, .webp)", "");
+      if (!path || !path.trim()) return;
+      call("set_background_image", path.trim());
+    };
+    const clearBg = $("#settingsClearBackground");
+    if (clearBg) clearBg.onclick = () => call("clear_background_image");
+    const dimSlider = $("#bgDimSlider");
+    if (dimSlider) {
+      dimSlider.oninput = () => {
+        const value = Number(dimSlider.value);
+        document.documentElement.style.setProperty("--bg-dim", String(value));
+        const label = $("#bgDimValue");
+        if (label) label.textContent = value.toFixed(2);
+      };
+      dimSlider.onchange = () => call("save_settings", { background_dim: Number(dimSlider.value) });
+    }
+    const blurSlider = $("#bgBlurSlider");
+    if (blurSlider) {
+      blurSlider.oninput = () => {
+        const value = Number(blurSlider.value);
+        document.documentElement.style.setProperty("--bg-blur", `${value}px`);
+        const label = $("#bgBlurValue");
+        if (label) label.textContent = `${value}px`;
+      };
+      blurSlider.onchange = () => call("save_settings", { background_blur: Number(blurSlider.value) });
+    }
+    const themesBtn = $("#settingsOpenThemes");
+    if (themesBtn) themesBtn.onclick = () => call("open_themes_folder");
+    const telemetry = $("#settingsTelemetryEnabled");
+    if (telemetry) telemetry.onchange = async () => {
+      const result = await call("set_telemetry_enabled", telemetry.checked);
+      if (!(result && result.ok)) telemetry.checked = !telemetry.checked;
+    };
+    const refresh = $("#settingsRefresh");
+    if (refresh) refresh.onclick = () => refreshState();
+  }
+
+  function renderView() {
+    const root = $("#viewRoot");
+    if (!root || !state) return;
+    // Results re-renders on every selection, sort and refresh: keep the scroll position there.
+    const keepScroll = current === "results" && renderedView === "results";
+    const scrollTop = keepScroll ? root.scrollTop : 0;
+    const rankLeft = keepScroll ? ($(".rank-wrap", root)?.scrollLeft || 0) : 0;
+    let html = "";
+    if (current === "benchmarks") { html = renderBenchmarks(); root.innerHTML = html; wireBenchmarks(); }
+    else if (current === "builds") { html = renderBuilds(); root.innerHTML = html; wireBuilds(); }
+    else if (current === "results") { html = renderResults(); root.innerHTML = html; wireResults(); }
+    else if (current === "gates") { html = renderGates(); root.innerHTML = html; wireGates(); }
+    else { html = renderSettings(); root.innerHTML = html; wireSettings(); }
+    root.scrollTop = scrollTop;
+    const rankWrap = rankLeft ? $(".rank-wrap", root) : null;
+    if (rankWrap) rankWrap.scrollLeft = rankLeft;
+    renderedView = current;
+    updateLiveStrip(state.live || {});
+  }
+
+  function updateLiveStrip(live) {
+    if (!live) return;
+    const stateEl = $("#liveState");
+    if (!stateEl) return;
+    stateEl.textContent = live.state || "IDLE";
+    stateEl.classList.toggle("running", Boolean(live.running));
+    const p = $("#livePass");
+    if (p) p.textContent = live.scene ? `Scene: ${live.scene}${live.retry ? ` (${live.retry})` : ""}` : (live.pass || "Scene: -");
+    const e = $("#liveElapsed"); if (e) e.textContent = `Elapsed: ${Number(live.elapsed || 0).toFixed(1)}s`;
+    const f = $("#liveFps"); if (f) f.textContent = `Live FPS: ${live.fps || "-"}`;
+    const v = $("#liveVram"); if (v) v.textContent = `VRAM: ${live.vram || "-"}`;
+    const ft = $("#liveFrametime"); if (ft) ft.textContent = `Frame: ${live.frametime || "-"}`;
+    const dr = $("#liveDraws"); if (dr) dr.textContent = `Draws: ${live.draws || "-"}`;
+  }
+
+  async function refreshState() {
+    const bridge = api();
+    if (!bridge) return;
+    try {
+      state = await bridge.get_state();
+      renderAll();
+    } catch (err) {
+      setStatus("Bridge error: " + String(err));
+    }
+  }
+
+  async function pollLive() {
+    const bridge = api();
+    if (bridge && typeof bridge.live_status === "function") {
+      try {
+        const live = await bridge.live_status();
+        updateLiveStrip(live);
+      } catch (_) {}
+    }
+  }
+
+  function openModal() {
+    $("#modalBackdrop").classList.remove("hidden");
+    $("#buildUrls").focus();
+  }
+  function closeModal() { $("#modalBackdrop").classList.add("hidden"); }
+
+  function wireStatic() {
+    $$("#nav .nav-item").forEach((btn) => {
+      btn.onclick = () => { current = btn.dataset.view; updateNav(); updateTopbar(); renderView(); };
+    });
+    const sidebarKit = $("#sidebarKit");
+    if (sidebarKit) sidebarKit.onchange = () => call("set_test_kit", sidebarKit.value);
+    const addKit = $("#sidebarAddKit"); if (addKit) addKit.onclick = () => call("add_kit");
+    const remKit = $("#sidebarRemoveKit"); if (remKit) remKit.onclick = () => call("remove_kit");
+    const refresh = $("#refreshBtn"); if (refresh) refresh.onclick = () => refreshState();
+    const modalClose = $("#modalClose"); if (modalClose) modalClose.onclick = closeModal;
+    const cancel = $("#cancelModal"); if (cancel) cancel.onclick = closeModal;
+    const backdrop = $("#modalBackdrop"); if (backdrop) backdrop.onclick = (e) => { if (e.target === backdrop) closeModal(); };
+    const submit = $("#submitUrls");
+    if (submit) submit.onclick = async () => {
+      const text = $("#buildUrls").value.trim();
+      const beforeSlugs = new Set(((state && state.builds) || []).map((card) => card && card.slug).filter(Boolean));
+      const result = await call("add_builds", text);
+      if (result && result.ok) {
+        const addedCard = ((state && state.builds) || []).find((card) => card && card.slug && !beforeSlugs.has(card.slug));
+        if (addedCard) selectedBuildSlug = addedCard.slug;
+        closeModal();
+        $("#buildUrls").value = "";
+        current = "benchmarks";
+        updateNav();
+        updateTopbar();
+        renderView();
+      }
+    };
+    const impExe = $("#importExe"); if (impExe) impExe.onclick = () => call("import_local_build", false);
+    const impFolder = $("#importFolder"); if (impFolder) impFolder.onclick = () => call("import_local_build", true);
+    const cardClose = $("#runCardClose"); if (cardClose) cardClose.onclick = () => $("#runCard").classList.add("hidden");
+    const cardFolder = $("#runCardFolder"); if (cardFolder) cardFolder.onclick = () => openResultZip(completedZip, true);
+    const cardZip = $("#runCardZip"); if (cardZip) cardZip.onclick = () => openResultZip(completedZip, false);
+    const cardView = $("#runCardView"); if (cardView) cardView.onclick = viewCompletedRun;
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+    document.addEventListener("contextmenu", (e) => {
+      if (!e.target.closest("input, textarea, [contenteditable='true']")) {
+        e.preventDefault();
+      }
+    });
+  }
+
+  window.previewShowView = (view) => {
+    current = view;
+    updateNav();
+    updateTopbar();
+    renderView();
+  };
+
+  window.previewApplyTheme = (name) => {
+    const themes = (state && Array.isArray(state.themes)) ? state.themes : [];
+    const match = themes.find((t) => t.id === name || t.name === name);
+    applyTheme(match || name);
+    if (state && state.settings && match) state.settings.theme = match.id;
+    const sel = $("#settingsTheme");
+    if (sel && match) sel.value = match.id;
+  };
+
+  async function initState() {
+    setStatus("Connecting...");
+    wireTauriEvents();
+    try {
+      state = await api().get_state();
+      renderAll();
+      setStatus(state.status || "Ready");
+    } catch (err) {
+      setStatus("Load error: " + String(err));
+    }
+    setInterval(pollLive, 1000);
+  }
+
+  window.addEventListener("pywebviewready", initState);
+
+  document.addEventListener("DOMContentLoaded", () => {
+    applyTheme("Nova Blue");
+    wireStatic();
+    if (isTauri()) {
+      initState();
+    } else if (window.pywebview && window.pywebview.api) {
+      window.dispatchEvent(new Event("pywebviewready"));
+    } else {
+      setStatus("Waiting for Dora Bench bridge...");
+    }
+  });
+})();

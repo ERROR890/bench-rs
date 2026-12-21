@@ -1,0 +1,49 @@
+{
+  "_about": "Shortcuts looked for in a run's game logs (regular expressions, case ignored). Read by fair.ps1 and universal/fair_mode.py.",
+  "cuts": [
+    {
+      "pattern": "kept mip levels: no more than",
+      "what": "texture levels capped"
+    },
+    {
+      "pattern": "RT_FAST_BUILD active",
+      "what": "fast (lower quality) ray tracing builds"
+    },
+    {
+      "pattern": "dropped without a wait",
+      "what": "pipelines dropped while compiling (missing draws)"
+    },
+    {
+      "pattern": "LEAVE_OUT|left out of",
+      "what": "shaders or draws left out"
+    },
+    {
+      "pattern": "strips|vignette .*off|no (dof|lens flare)",
+      "what": "post effects removed"
+    },
+    {
+      "pattern": "object detail distance put back to (?!1\\b|1\\.0)",
+      "what": "distance (LOD) held below the game's"
+    },
+    {
+      "pattern": "texture detail.*(1|2) levels? down",
+      "what": "texture detail lowered"
+    },
+    {
+      "pattern": "(fast.?float|half precision|f16 native)[^=\\n]*\\b(on|live|active)\\b",
+      "what": "shader precision lowered"
+    },
+    {
+      "pattern": "dropped per frame: (0\\.[1-9]|[1-9][0-9.]*) without a host pipeline",
+      "what": "draws dropped while their pipeline is missing"
+    },
+    {
+      "pattern": "stream loads refused [1-9][0-9]* for the title's budget",
+      "what": "texture streaming held back by a budget"
+    },
+    {
+      "pattern": "16-bit|native 16|SHADER_OPT=[1-9]",
+      "what": "shader math lowered (16-bit / fast options)"
+    }
+  ]
+}

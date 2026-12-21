@@ -1,0 +1,161 @@
+{
+  "_about": "The fair test's build switches, set under each of a build's settings prefixes (PREFIX_NAME=value). An empty value removes the variable: the build's own default. Read by fair.ps1 and universal/fair_mode.py.",
+  "switches": [
+    {
+      "name": "FRAME_RATE",
+      "value": "60"
+    },
+    {
+      "name": "UPSCALER",
+      "value": "off"
+    },
+    {
+      "name": "UPSCALER_SCALE",
+      "value": "0.6667"
+    },
+    {
+      "name": "NATIVE_SIZE",
+      "value": ""
+    },
+    {
+      "name": "NATIVE_OUTPUT",
+      "value": ""
+    },
+    {
+      "name": "DLSS",
+      "value": "0"
+    },
+    {
+      "name": "DLSS_MODE",
+      "value": ""
+    },
+    {
+      "name": "FSR",
+      "value": "0"
+    },
+    {
+      "name": "FRAME_GENERATION",
+      "value": "0"
+    },
+    {
+      "name": "FRAME_GENERATOR",
+      "value": ""
+    },
+    {
+      "name": "FRAMEGEN",
+      "value": "0"
+    },
+    {
+      "name": "REFLEX",
+      "value": "off"
+    },
+    {
+      "name": "TEXTURE_DETAIL",
+      "value": "full"
+    },
+    {
+      "name": "KEPT_MIPS_MB",
+      "value": ""
+    },
+    {
+      "name": "LOD_SCALE",
+      "value": ""
+    },
+    {
+      "name": "RT_FAST_BUILD",
+      "value": "off"
+    },
+    {
+      "name": "NV_FAST_FLOAT",
+      "value": "0"
+    },
+    {
+      "name": "F16_NATIVE",
+      "value": "0"
+    },
+    {
+      "name": "INTERP_HIGH_HALF",
+      "value": "0"
+    },
+    {
+      "name": "FP16",
+      "value": "0"
+    },
+    {
+      "name": "NATIVE_FP16",
+      "value": "0"
+    },
+    {
+      "name": "FAST_MATH",
+      "value": "0"
+    },
+    {
+      "name": "NO_VIGNETTE",
+      "value": "0"
+    },
+    {
+      "name": "NO_AIM_VIGNETTE",
+      "value": "0"
+    },
+    {
+      "name": "NO_DOF",
+      "value": "0"
+    },
+    {
+      "name": "NO_LENS_FLARE",
+      "value": "0"
+    },
+    {
+      "name": "NO_SCREEN_OVERLAY",
+      "value": "0"
+    },
+    {
+      "name": "NO_SCREEN_GRADIENT",
+      "value": "0"
+    },
+    {
+      "name": "LEAVE_OUT",
+      "value": ""
+    },
+    {
+      "name": "SKIP_PIPELINES",
+      "value": ""
+    },
+    {
+      "name": "PIPELINE_DROP_MS",
+      "value": ""
+    },
+    {
+      "name": "PIPELINE_WAIT_MS",
+      "value": ""
+    },
+    {
+      "name": "ASYNC_PIPELINES",
+      "value": "0"
+    },
+    {
+      "name": "TITLE_DEFAULTS",
+      "value": "0"
+    },
+    {
+      "name": "TAA_BYPASS",
+      "value": "0"
+    },
+    {
+      "name": "VIGNETTE",
+      "value": "on"
+    },
+    {
+      "name": "DOF",
+      "value": "on"
+    },
+    {
+      "name": "SHADER_OPT",
+      "value": ""
+    }
+  ],
+  "resolution": {
+    "series-s": "1920x1080",
+    "series-x": "3840x2160"
+  }
+}
