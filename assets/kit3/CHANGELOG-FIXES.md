@@ -1,4 +1,4 @@
-# activity-bench-kit — patched release (test-kit-3): fixes + how to use
+# activity-bench-kit, patched release (test-kit-3): fixes + how to use
 
 This folder is a clean copy of the canonical kit source tree with five targeted fixes.
 The goal: a bench run can never silently produce **no frame times** (the FrameView 0-byte bug) and can never
@@ -12,12 +12,12 @@ Intel PresentMon 2.6.1 SHA256: `809C339627136CB618B1C702A330045614D90BED42A9A4C7
 |---|---|---|
 | `config.ps1` | `$BenchPresentMon` resolved from `tools\PresentMon.exe` **or** NVIDIA FrameView `PresentMon_x64.exe`. No validation. | Resolved **only** from `tools\PresentMon.exe` (or an explicit `$BenchPresentMon`, validated). FrameView fallback **removed**. New `Test-IntelPresentMon` / `Assert-PresentMon`: primary gate SHA256 == Intel 2.6.1 hash, else the `--help` first line (stderr) must match `^PresentMon 2\.`; FrameView 1.9 (blank version) is rejected. Fails fast naming the path + hash. Honors `-PresentMonPath` via `$env:BENCH_PRESENTMON` (validated). |
 | `scripts\setup.ps1` (Step 8) | Downloaded PresentMon via `Get-Verified` (hash-checked) but did no post-check. | After the download: verifies `tools\PresentMon.exe` exists, hash == Intel SHA, and passes the Intel 2.x banner check; `Fail`s loudly otherwise. Download stays idempotent (hash-skip in `Get-Verified`). |
-| `Start-Bench.ps1` | Elevation + PresentMon were only **NOTEs** and the bench continued. | Three **hard gates** before pass 1: (1) Elevation — Admin **or** Performance Log Users (S-1-5-32-559) passes; otherwise **one** self-elevating `Start-Process -Verb RunAs` relaunch (guarded by `BENCH_ELEVATED_RETRY=1`), then abort nonzero if still unprivileged / UAC declined. (2) PresentMon — `Assert-PresentMon`; abort if missing/wrong. (3) `fair\switches.json` validator (`Test-BenchSwitches`, `-Path` testable): 38 entries, every string name/value, `FRAME_RATE=60`, `UPSCALER=off`, resolution has `series-s`+`series-x`. Also snapshots switches.json bytes+SHA256 and restores it before each pack and in a `finally` if anything mutated it. Added `-SwitchesPath`/`-PresentMonPath` params; dot-sourcing defines helpers only (no bench run) via an `InvocationName -ne '.'` guard. |
-| `scripts\run_bench.ps1` | Line 37 preload called unquoted (`-File $Preload`) — breaks on paths with spaces. No frame check. | Preload path quoted (`-File ('"' + $Preload + '"')`), matching `bench.ps1:153`. New `Assert-Frames($tag,$outDir)`: requires `<tag>.frames.csv` with >=2 data rows; called after `prologue-warm` and after `prologue`. On failure it **throws** (aborts the whole run, so no frame-less later passes/pack), pointing at `<tag>.presentmon.log` + elevation/PresentMon. A genuine crash / never-reached-world result is logged as a NOTE, not treated as a PresentMon failure. `*_watch.ps1` early-return path is unaffected. |
+| `Start-Bench.ps1` | Elevation + PresentMon were only **NOTEs** and the bench continued. | Three **hard gates** before pass 1: (1) Elevation: Admin **or** Performance Log Users (S-1-5-32-559) passes; otherwise **one** self-elevating `Start-Process -Verb RunAs` relaunch (guarded by `BENCH_ELEVATED_RETRY=1`), then abort nonzero if still unprivileged / UAC declined. (2) PresentMon: `Assert-PresentMon`; abort if missing/wrong. (3) `fair\switches.json` validator (`Test-BenchSwitches`, `-Path` testable): 38 entries, every string name/value, `FRAME_RATE=60`, `UPSCALER=off`, resolution has `series-s`+`series-x`. Also snapshots switches.json bytes+SHA256 and restores it before each pack and in a `finally` if anything mutated it. Added `-SwitchesPath`/`-PresentMonPath` params; dot-sourcing defines helpers only (no bench run) via an `InvocationName -ne '.'` guard. |
+| `scripts\run_bench.ps1` | Line 37 preload called unquoted (`-File $Preload`), which breaks on paths with spaces. No frame check. | Preload path quoted (`-File ('"' + $Preload + '"')`), matching `bench.ps1:153`. New `Assert-Frames($tag,$outDir)`: requires `<tag>.frames.csv` with >=2 data rows; called after `prologue-warm` and after `prologue`. On failure it **throws** (aborts the whole run, so no frame-less later passes/pack), pointing at `<tag>.presentmon.log` + elevation/PresentMon. A genuine crash / never-reached-world result is logged as a NOTE, not treated as a PresentMon failure. `*_watch.ps1` early-return path is unaffected. |
 | `scripts\bench.ps1` | Comment said PresentMon = "NVIDIA FrameView SDK's copy or tools\PresentMon.exe". | Comment corrected to Intel PresentMon 2.x only; summary path (frame_time_source = `none: ...`) kept as-is (run_bench gate is the enforcement). |
-| `scripts\pack_run.ps1` | Shrunk screenshots step-by-step; on failure printed `OVER 20 MB` and shipped a bloated zip. Copies all of `results\<Name>` (incl. any `.dmp`/`.etl`). | Tiered, with a **hard 20 MB cap**: Tier 1 — exclude `*.dmp, *.mdmp, *.etl, *.etl.tmp, *.evtx` from the file walk and the zip (applied automatically when present). Tier 2 fallback — drop non-essential files >1 MB and truncate game logs to 256 KB ends. `*.json`, `*.frames.csv`, `*.log` and screenshots are always kept. If still over the limit after all tiers/steps, the partial zip is **deleted** and it throws (nonzero). Logs which tier/exclusions applied. |
+| `scripts\pack_run.ps1` | Shrunk screenshots step-by-step; on failure printed `OVER 20 MB` and shipped a bloated zip. Copies all of `results\<Name>` (incl. any `.dmp`/`.etl`). | Tiered, with a **hard 20 MB cap**: Tier 1: exclude `*.dmp, *.mdmp, *.etl, *.etl.tmp, *.evtx` from the file walk and the zip (applied automatically when present). Tier 2 fallback: drop non-essential files >1 MB and truncate game logs to 256 KB ends. `*.json`, `*.frames.csv`, `*.log` and screenshots are always kept. If still over the limit after all tiers/steps, the partial zip is **deleted** and it throws (nonzero). Logs which tier/exclusions applied. |
 
-`fair\fair.ps1` was **not** changed — the switches validator lives in `Start-Bench.ps1` (dot-source-safe).
+`fair\fair.ps1` was **not** changed: the switches validator lives in `Start-Bench.ps1` (dot-source-safe).
 
 ## Usage
 
@@ -25,7 +25,7 @@ Intel PresentMon 2.6.1 SHA256: `809C339627136CB618B1C702A330045614D90BED42A9A4C7
    `tools\PresentMon.exe` (Intel 2.6.1) and verifies it. Safe to re-run.
 2. Bench: double-click **`2 - Run bench.cmd`** and answer **Yes** to the admin (UAC) prompt. Or run
    `Start-Bench.ps1 -Code AV-XXXX-XXXX` from an elevated PowerShell. It now **refuses to start** without
-   Administrator **or** "Performance Log Users" membership — frame times via ETW need one of them, and the run
+   Administrator **or** "Performance Log Users" membership, since frame times via ETW need one of them, and the run
    would otherwise record `frame_time_source = none`.
    - Alternative without full admin: add the user to **Performance Log Users** (`net localgroup "Performance Log
      Users" <user> /add`, then sign out/in). PLU alone passes the gate.
@@ -62,7 +62,7 @@ kernel ETW session. When a Find-Culprit probe pass crashes, or `bench.ps1` force
 `Bench_*` sessions starve later passes of DxgKrnl events (millions dropped; `frames.csv` empty even when
 elevated).
 
-**Fix — `Clear-OrphanBenchEtwSessions`.** A never-throwing helper (duplicated in `scripts\bench.ps1` and
+**Fix: `Clear-OrphanBenchEtwSessions`.** A never-throwing helper (duplicated in `scripts\bench.ps1` and
 `Start-Bench.ps1`) that lists `logman query -ets`, matches kernel sessions anchored at line start `^\s*Bench_`
 (never the NT Kernel Logger or any other session), and runs `logman stop <name> -ets`, ignoring a non-zero exit
 (already-closed is fine). It uses `Write-Host` for messages so its return value (the number stopped) is the only
