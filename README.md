@@ -44,9 +44,9 @@ Without the Tauri CLI, run `cargo run -p bench-studio` for a development launch.
 
 Pre-release test builds keep the upcoming stable release number and advance only the pre-release suffix:
 
-`0.1.0-beta -> 0.1.0-rc1 -> 0.1.0-rc2 -> 0.1.0`
+`0.1.1-beta -> 0.1.1-rc1 -> 0.1.1-rc2 -> 0.1.1`
 
-The upcoming pre-release target is `0.1.0-beta`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
+The upcoming pre-release target is `0.1.1-rc1`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
 
 ## Troubleshooting & Notes
 
