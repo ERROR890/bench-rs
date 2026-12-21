@@ -4125,6 +4125,18 @@ fn check_folders_writable(wants: &[(&'static str, PathBuf)]) -> Result<(), Strin
     ))
 }
 
+/// The paths the Standard Kit setup pre-flight must be able to write to: the kit's
+/// builds folder (runner.json, catalog, queue.txt), the kit folder itself (queue.txt
+/// is written directly there, so the folder is probed, never the file), and the work
+/// folder the build's <slug>-src clone is created in.
+fn setup_write_targets(root: &Path, work_dir: &Path, slug: &str) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("the kit's builds folder", root.join("builds")),
+        ("the kit folder (queue.txt)", root.to_path_buf()),
+        ("the build work folder", work_dir.join(slug)),
+    ]
+}
+
 /// True when a failed Standard Kit run may be re-run once with a forced 2048 MB NVIDIA
 /// shader heap. The Alternate Kit retries inside its run_bench.ps1, so its runs are
 /// never retried here. A run that was aborted, cancelled, disk-guard stopped or handed
@@ -5262,11 +5274,7 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
     // Pre-flight write checks before Setup writes the catalog, the build helper script and
     // later runner.json: the kit's builds folder (runner.json, catalog, queue.txt) and the
     // work folder the build's <slug>-src clone is created in.
-    if let Err(message) = check_folders_writable(&[
-        ("the kit's builds folder", root.join("builds")),
-        ("the kit folder (queue.txt)", root.join("queue.txt")),
-        ("the build work folder", work_dir.join(&slug)),
-    ]) {
+    if let Err(message) = check_folders_writable(&setup_write_targets(&root, &work_dir, &slug)) {
         return Ok(json!({"ok": false, "message": message}));
     }
     repair_activity_kit_scripts(&root);
@@ -5833,6 +5841,40 @@ mod tests {
             .filter(|name| name.contains("dora_write_probe"))
             .collect();
         assert!(leftovers.is_empty(), "probe files must be removed, found {:?}", leftovers);
+    }
+
+    #[test]
+    fn setup_write_targets_probe_folders_not_queue_txt_file() {
+        let tmp = TestDir::new("write-preflight-helper");
+        let root = tmp.path().join("activity-bench-kit");
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&root).expect("create kit folder");
+        fs::create_dir_all(&work_dir).expect("create work folder");
+
+        // An existing queue.txt file in the kit folder is normal: the helper must probe
+        // the kit folder itself, so no returned target is a file and pre-flight passes.
+        let queue = root.join("queue.txt");
+        fs::write(&queue, "item|args").expect("write queue.txt");
+        let targets = setup_write_targets(&root, &work_dir, "some-game");
+        assert!(targets.iter().any(|(what, _)| *what == "the kit folder (queue.txt)"));
+        for (_, path) in &targets {
+            assert!(!path.is_file(), "a pre-flight target must not be a file: {}", path.display());
+        }
+        assert!(check_folders_writable(&setup_write_targets(&root, &work_dir, "some-game")).is_ok());
+    }
+
+    #[test]
+    fn folder_target_that_is_a_file_still_blocks_preflight() {
+        let tmp = TestDir::new("write-preflight-file-target");
+        let dir = tmp.path();
+
+        // A folder target that itself exists as a file is a real block and keeps the
+        // explicit is-a-file message.
+        let impostor = dir.join("impostor");
+        fs::write(&impostor, "x").expect("write impostor file");
+        let err = check_folders_writable(&[("the kit's builds folder", impostor)])
+            .expect_err("a file passed as a folder target must block the probe");
+        assert!(err.contains("is a file, not a folder"), "the message must say the path is a file: {}", err);
     }
 
     #[test]
