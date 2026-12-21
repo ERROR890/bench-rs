@@ -992,6 +992,9 @@ mod tests {
     fn same_file_blocks_even_with_different_case() {
         let fx = clean_fixture();
         let upper = fx.game_dir.join("GAME_SCARLETT_MASTER.EXE");
+        if !upper.exists() {
+            fs::hard_link(&fx.game_exe, &upper).unwrap();
+        }
         let findings = run(&upper, &fx.game_exe, None, "larp", None);
         assert_eq!(codes(&findings), vec!["exes_same"]);
         let findings = run(&fx.game_exe, &fx.game_exe, None, "larp", None);

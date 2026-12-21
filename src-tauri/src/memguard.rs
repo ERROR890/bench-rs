@@ -239,7 +239,10 @@ pub const REVIVE_EXE: &str = "ReVIve.exe";
 /// The run's game names plus `REVIVE_EXE`, without duplicates (names compare case-insensitively).
 pub fn with_presenter_names(mut game_names: Vec<String>) -> Vec<String> {
     let revive = normalize_exe_name(REVIVE_EXE);
-    if !game_names.iter().any(|name| normalize_exe_name(name) == revive) {
+    if !game_names
+        .iter()
+        .any(|name| normalize_exe_name(name) == revive)
+    {
         game_names.push(REVIVE_EXE.to_string());
     }
     game_names
@@ -330,7 +333,10 @@ pub fn kill_pids(pids: &[u32], snapshot_before: &[ProcInfo]) -> Vec<KilledProc> 
     let mut killed = Vec::new();
 
     for &pid in pids {
-        let Some(before) = snapshot_before.iter().find(|proc_info| proc_info.pid == pid) else {
+        let Some(before) = snapshot_before
+            .iter()
+            .find(|proc_info| proc_info.pid == pid)
+        else {
             continue;
         };
 
@@ -520,14 +526,8 @@ mod tests {
     #[test]
     fn decider_hard_floor_trips_once_below_hard() {
         let mut decider = Decider::new(MemGuardConfig::default());
-        assert_eq!(
-            decider.observe(450, 0),
-            Some(TripReason::HardFloor)
-        );
-        assert_eq!(
-            decider.observe(499, 10),
-            Some(TripReason::HardFloor)
-        );
+        assert_eq!(decider.observe(450, 0), Some(TripReason::HardFloor));
+        assert_eq!(decider.observe(499, 10), Some(TripReason::HardFloor));
     }
 
     #[test]
@@ -589,7 +589,10 @@ mod tests {
     #[test]
     fn presenter_name_is_added_once_case_insensitively() {
         let names = with_presenter_names(vec!["victory.exe".to_string()]);
-        assert_eq!(names, vec!["victory.exe".to_string(), "ReVIve.exe".to_string()]);
+        assert_eq!(
+            names,
+            vec!["victory.exe".to_string(), "ReVIve.exe".to_string()]
+        );
         let already = with_presenter_names(vec!["revive.EXE".to_string()]);
         assert_eq!(already, vec!["revive.EXE".to_string()]);
     }
@@ -619,7 +622,10 @@ mod tests {
         ];
         assert_eq!(tree_targets(&plain, 100, &names), vec![200]);
         // A ReVIve.exe outside the run's tree is left alone.
-        let outside = vec![proc_info(100, 1, "powershell.exe"), proc_info(900, 1, "ReVIve.exe")];
+        let outside = vec![
+            proc_info(100, 1, "powershell.exe"),
+            proc_info(900, 1, "ReVIve.exe"),
+        ];
         assert!(tree_targets(&outside, 100, &names).is_empty());
     }
 
@@ -695,6 +701,8 @@ mod tests {
     fn process_snapshot_includes_current_process() {
         let current_pid = std::process::id();
         let snapshot = process_snapshot();
-        assert!(snapshot.iter().any(|proc_info| proc_info.pid == current_pid));
+        assert!(snapshot
+            .iter()
+            .any(|proc_info| proc_info.pid == current_pid));
     }
 }

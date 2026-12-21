@@ -1,25 +1,32 @@
 [package]
 name = "bench-studio"
-version = "0.1.2-rc10"
-description = "Dora Bench desktop application"
+version = "0.1.2-rc11"
 license = "GPL-3.0-only"
+description = "Bench Studio desktop shell"
 edition = "2021"
 
-[lib]
-name = "bench_studio_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
-
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
+accesskit = "0.25.2"
+iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced", "canvas"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "fs"] }
 walkdir = "2"
 sha2 = "0.10"
 regex = "1"
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[features]
+debug = ["iced/hot"]
+
+
+[target.'cfg(target_os = "linux")'.dependencies]
+accesskit_unix = "0.24.2"
+
+[target.'cfg(windows)'.dependencies]
+accesskit_windows = "0.35.3"
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_Foundation"] }

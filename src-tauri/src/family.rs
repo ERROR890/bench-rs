@@ -29,8 +29,18 @@ pub const FAMILIES: &[Family] = &[
         name: "larp",
         env_prefix: "LARP_",
         aliases: &[
-            "larp", "mothercore", "soncore", "leonida", "kelvaroq", "ocean-drive", "clancy",
-            "dagorhir", "funk", "kaixabank", "gimzzy", "rafx",
+            "larp",
+            "mothercore",
+            "soncore",
+            "leonida",
+            "kelvaroq",
+            "ocean-drive",
+            "clancy",
+            "dagorhir",
+            "funk",
+            "kaixabank",
+            "gimzzy",
+            "rafx",
         ],
     },
     Family {
@@ -107,7 +117,10 @@ pub const FAMILIES: &[Family] = &[
 
 /// Returns the lowercase file stem of `path`, without directory or extension.
 pub fn exe_stem(path: &str) -> String {
-    let file_name = path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(path);
+    let file_name = path
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(path);
     let stem = match file_name.rfind('.') {
         Some(idx) if idx > 0 => &file_name[..idx],
         _ => file_name,
@@ -333,9 +346,6 @@ mod tests {
             pick_engine_exe(&only_launchers),
             Err("SonCore-launcher.exe is a GUI launcher. Select the game engine executable instead.".to_string())
         );
-        assert_eq!(
-            pick_engine_exe(&[]),
-            Err("no executable found".to_string())
-        );
+        assert_eq!(pick_engine_exe(&[]), Err("no executable found".to_string()));
     }
 }

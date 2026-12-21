@@ -92,7 +92,10 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
                 }
             }
             let status_label = status.as_deref().unwrap_or("UNKNOWN");
-            let detail = info.get("detail").and_then(|v| v.as_str()).and_then(short_detail);
+            let detail = info
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .and_then(short_detail);
             let reason = match detail {
                 Some(detail) => format!("{}: {} {}", gate, status_label, detail),
                 None => format!("{}: {}", gate, status_label),
@@ -254,8 +257,8 @@ pub fn write_ready_marker(
     write_atomic(&sha_path, sha_text.as_bytes())?;
 
     let ready_path = zip.with_extension("ready");
-    let json = serde_json::to_vec_pretty(&marker)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let json =
+        serde_json::to_vec_pretty(&marker).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     write_atomic(&ready_path, &json)?;
 
     Ok(marker)
@@ -269,14 +272,12 @@ pub fn verify_ready_marker(ready: &Path) -> Result<bool, String> {
     let marker: ReadyMarker =
         serde_json::from_str(text).map_err(|e| format!("parse marker failed: {}", e))?;
     let parent = ready.parent().unwrap_or_else(|| Path::new("."));
-    let zip_path = if !marker.zip.is_empty()
-        && !marker.zip.contains('/')
-        && !marker.zip.contains('\\')
-    {
-        parent.join(&marker.zip)
-    } else {
-        ready.with_extension("zip")
-    };
+    let zip_path =
+        if !marker.zip.is_empty() && !marker.zip.contains('/') && !marker.zip.contains('\\') {
+            parent.join(&marker.zip)
+        } else {
+            ready.with_extension("zip")
+        };
     let actual = sha256_file(&zip_path).map_err(|e| format!("hash zip failed: {}", e))?;
     let size = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
     Ok(size == marker.bytes && actual == marker.sha256)
@@ -350,7 +351,10 @@ mod tests {
         assert!(summary.reasons.is_empty());
         assert_eq!(serde_json::to_string(&Verdict::Pass).unwrap(), "\"PASS\"");
         assert_eq!(serde_json::to_string(&Verdict::Hold).unwrap(), "\"HOLD\"");
-        assert_eq!(serde_json::to_string(&Verdict::Reject).unwrap(), "\"REJECT\"");
+        assert_eq!(
+            serde_json::to_string(&Verdict::Reject).unwrap(),
+            "\"REJECT\""
+        );
     }
 
     #[test]
@@ -370,7 +374,9 @@ mod tests {
         fs::write(&path, body).unwrap();
         let summary = read_gate_receipt(&path).expect("summary");
         assert_eq!(summary.overall, Some(Verdict::Hold));
-        assert!(summary.reasons.contains(&"G2: HOLD no telemetry yet".to_string()));
+        assert!(summary
+            .reasons
+            .contains(&"G2: HOLD no telemetry yet".to_string()));
         assert!(summary.reasons.contains(&"G3: FAIL".to_string()));
         assert_eq!(summary.reasons.len(), 2);
     }

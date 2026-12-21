@@ -1,3 +1,11 @@
 [workspace]
 members = ["src-tauri"]
 resolver = "2"
+
+# Dev builds decode and resize large theme art and drive the GPU UI, so keep
+# dependencies fully optimised and the app crate lightly optimised.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.bench-studio]
+opt-level = 1

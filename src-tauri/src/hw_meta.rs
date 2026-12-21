@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -89,7 +90,10 @@ fn parse_number_field(raw: &str) -> Option<f64> {
 /// Parse the CSV output of an `nvidia-smi` power query.
 /// Returns the first GPU name and `[limit, enforced, default, max]` in watts.
 pub fn parse_nvidia_power_csv(output: &str) -> Option<(Option<String>, [Option<f64>; 4])> {
-    let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
     let parts: Vec<&str> = line.split(',').map(str::trim).collect();
     if parts.len() < 5 {
         return None;
@@ -310,7 +314,10 @@ mod tests {
         let line = "NVIDIA GeForce RTX 4070, 200.00, 115.00, 200.00, 215.00\n";
         let parsed = parse_nvidia_power_csv(line).expect("valid line");
         assert_eq!(parsed.0.as_deref(), Some("NVIDIA GeForce RTX 4070"));
-        assert_eq!(parsed.1, [Some(200.0), Some(115.0), Some(200.0), Some(215.0)]);
+        assert_eq!(
+            parsed.1,
+            [Some(200.0), Some(115.0), Some(200.0), Some(215.0)]
+        );
     }
 
     #[test]
@@ -333,7 +340,10 @@ mod tests {
         let output = "\n  \nNVIDIA A, 100.5, 90.5, 100.5, 120.5\nNVIDIA B, 300, 300, 300, 400\n";
         let parsed = parse_nvidia_power_csv(output).expect("valid line");
         assert_eq!(parsed.0.as_deref(), Some("NVIDIA A"));
-        assert_eq!(parsed.1, [Some(100.5), Some(90.5), Some(100.5), Some(120.5)]);
+        assert_eq!(
+            parsed.1,
+            [Some(100.5), Some(90.5), Some(100.5), Some(120.5)]
+        );
     }
 
     #[test]

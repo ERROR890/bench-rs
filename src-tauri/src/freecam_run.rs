@@ -8,7 +8,7 @@ use crate::{audit, preflight};
 const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 
 fn flights_root(project: &Value) -> PathBuf {
-    let work = work_dir(project);
+    let work = crate::paths::builds(project);
     if work.as_os_str().is_empty() { work } else { work.join("freecam") }
 }
 
@@ -16,7 +16,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(|v| v.as_str()).unwrap_or("").trim()
 }
 
-fn log(app: &AppHandle, stream: &str, line: String) {
+fn log(app: &Host, stream: &str, line: String) {
     let _ = app.emit("run:log", json!({"stream": stream, "line": line}));
 }
 
@@ -53,7 +53,7 @@ fn kit_fair_dir(project: &Value) -> Option<PathBuf> {
 
 #[derive(Clone)]
 struct Flight {
-    app: AppHandle,
+    app: Host,
     job_pid: Arc<Mutex<Option<u32>>>,
     job_status: Arc<Mutex<Value>>,
     abort_flag: Arc<Mutex<bool>>,
@@ -290,7 +290,7 @@ impl Flight {
 
 /// Sends each line of a pipe to the Live Console. Reads bytes, so a line that is not UTF-8 cannot
 /// stop the reading and block the child.
-async fn forward(app: AppHandle, pipe: impl tokio::io::AsyncRead + Unpin, stream: &'static str, mut on_line: impl FnMut(&str)) {
+async fn forward(app: Host, pipe: impl tokio::io::AsyncRead + Unpin, stream: &'static str, mut on_line: impl FnMut(&str)) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut lines = BufReader::new(pipe).split(b'\n');
     while let Ok(Some(bytes)) = lines.next_segment().await {
@@ -323,7 +323,6 @@ fn tool_state(project: &Value) -> Value {
     }
 }
 
-#[tauri::command]
 pub(crate) async fn freecam_state() -> Value {
     tokio::task::spawn_blocking(|| {
         let st = read_state();
@@ -334,7 +333,6 @@ pub(crate) async fn freecam_state() -> Value {
     }).await.unwrap_or(Value::Null)
 }
 
-#[tauri::command]
 pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
     let path = path.trim().trim_matches('"').to_string();
     if let Err(message) = freecam::find_tool(Path::new(&path)) { return Ok(json!({"ok": false, "message": message})); }
@@ -346,8 +344,7 @@ pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
 }
 
 /// `consoles`: "series-s", "series-x" or "both". Refuses with a message when something is wrong.
-#[tauri::command]
-pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool) -> Result<Value, String> {
+pub(crate) async fn start_freecam(app: Host, state: &AppState, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool) -> Result<Value, String> {
     let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
     if state.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
     let consoles = match consoles.as_str() {
@@ -392,7 +389,7 @@ impl From<&AppState> for AppStateParts {
     }
 }
 
-fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool) -> Result<Flight, String> {
+fn prepare(app: Host, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool) -> Result<Flight, String> {
     let st = read_state();
     let project = active_project(&st);
     let slug = slug.trim().to_string();
@@ -409,7 +406,7 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
     let game_exe = PathBuf::from(text(project, "game"));
     if !game_exe.is_file() { return Err("Set the game's exe in Settings first.".into()); }
-    let work = work_dir(project);
+    let work = crate::paths::builds(project);
     let root = flights_root(project);
     if root.as_os_str().is_empty() { return Err("Set the build destination in Settings first.".into()); }
     let family = family::resolve_family(&[&family::exe_stem(&build_exe.to_string_lossy()), &slug, &name, &source]);
