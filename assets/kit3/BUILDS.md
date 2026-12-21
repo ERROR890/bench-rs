@@ -41,8 +41,8 @@ like Dora, the git page holds only a launcher and not the source. Those can't be
 1. **Download** its source at the chosen version into `<work folder>\<name>-src` (`git fetch` of just that
    version). The exact commit is recorded.
 2. **Work out what it is** from its `Cargo.toml` files: a **larp-family** build (a `larp` program) or a
-   **VIctory-family** build (a `victory` program). A renamed build (clancy, mothercore) is recognised by its main
-   program and settings names. A build with no program to compile is skipped with a message.
+   **VIctory-family** build (a `victory` program). Anything else is skipped with a message, since the kit
+   doesn't know how to run it yet.
 3. **One change, larp-family builds only.** Some larp builds change your NVIDIA driver settings every time they
    start. The bench never changes driver settings, so where `nvprofile.rs` has this line:
    ```

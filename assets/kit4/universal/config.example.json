@@ -1,0 +1,29 @@
+{
+  "results_dir": "results",
+  "sample_interval_seconds": 1,
+  "runs": [
+    {
+      "id": "example-build",
+      "enabled": true,
+      "cwd": "../builds/example",
+      "platform_commands": {
+        "windows": ["example-game.exe", "--benchmark"],
+        "linux": ["./example-game", "--benchmark"]
+      },
+      "duration_seconds": 300,
+      "gpu_vendor": "auto",
+      "gpu_index": 0,
+      "platform_frame_csv": {
+        "windows": "capture/frames.csv",
+        "linux": "capture/frames.csv"
+      },
+      "platform_capture_tools": {
+        "windows": "PresentMon",
+        "linux": "MangoHud"
+      },
+      "screenshot_interval_seconds": 10,
+      "input_events": [],
+      "environment": {}
+    }
+  ]
+}

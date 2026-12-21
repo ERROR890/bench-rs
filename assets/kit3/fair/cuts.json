@@ -14,15 +14,11 @@
       "what": "pipelines dropped while compiling (missing draws)"
     },
     {
-      "pattern": "draws skipped while their pipeline is made",
-      "what": "draws skipped while their pipeline is made (missing draws)"
-    },
-    {
       "pattern": "LEAVE_OUT|left out of",
       "what": "shaders or draws left out"
     },
     {
-      "pattern": "strips|vignette .*off|no (dof|lens flare)|vignette left out|screen effects left out.*=false",
+      "pattern": "strips|vignette .*off|no (dof|lens flare)",
       "what": "post effects removed"
     },
     {

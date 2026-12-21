@@ -1,5 +1,5 @@
 {
-  "_about": "The fair test's build switches, set under each of a build's settings prefixes (PREFIX_NAME=value). An empty value removes the variable: the build's own default. Read by fair.ps1 and universal/fair_mode.py. The last eight were added on 19 Dec 2026.",
+  "_about": "The fair test's build switches, set under each of a build's settings prefixes (PREFIX_NAME=value). An empty value removes the variable: the build's own default. Read by fair.ps1 and universal/fair_mode.py.",
   "switches": [
     {
       "name": "FRAME_RATE",
@@ -152,38 +152,6 @@
     {
       "name": "SHADER_OPT",
       "value": ""
-    },
-    {
-      "name": "COMPILE_ASYNC",
-      "value": "0"
-    },
-    {
-      "name": "LAZY_PIPELINES",
-      "value": "0"
-    },
-    {
-      "name": "DEPTH_OF_FIELD",
-      "value": "on"
-    },
-    {
-      "name": "AIM_VIGNETTE",
-      "value": "on"
-    },
-    {
-      "name": "DARK_EDGES",
-      "value": "on"
-    },
-    {
-      "name": "HEAT_HAZE",
-      "value": "on"
-    },
-    {
-      "name": "FILM_GRAIN",
-      "value": "on"
-    },
-    {
-      "name": "LENS_FLARES",
-      "value": "on"
     }
   ],
   "resolution": {

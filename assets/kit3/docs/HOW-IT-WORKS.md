@@ -13,9 +13,6 @@ Each build runs twice: once as **Series S** and once as **Series X**. Each of th
 5. If a pass crashes: short 2-minute probe runs find which fair-test setting the build can't take, that one goes
    back to the build's own default (written in `fair.json`), and the pass runs again. If even the console settings
    themselves crash it, the build runs on its own settings, also written down.
-   A pass that only failed because the build was still making its first shaders runs again instead (up to 3 times).
-6. If the build is about to use up the PC's memory, the **memory watchdog** stops it, because that can freeze Windows.
-   That console's result is then "ran out of memory" (`OUT-OF-MEMORY.json`). Limits: `fair\memory.json`.
 
 Every pass starts from a fresh copy of the kit's saves (`saves\`), so your own saves are never touched.
 
@@ -26,7 +23,7 @@ Every pass starts from a fresh copy of the kit's saves (`saves\`), so your own s
 - 60 fps for every build (console runs 30; JAXE patches 60, so every build gets the same cap). Frame generation off.
 - Build-side shortcuts off (`fair\fair.ps1`): no lowered texture levels or texture memory cap, the game's own
   draw distance, full ray tracing builds, the game's own shader precision, every effect on (vignette, depth of
-  field, lens flares, heat haze, film grain...), no draws or pipelines left out, no upscaler of the build's own.
+  field, lens flare...), no draws or pipelines left out, no upscaler of the build's own.
 - A read-back Setup adds to each build: after every settings change the build writes the values it really runs
   with into its log. The bench compares them with the console's (`fair.json`: `consoleValuesHeld`).
 - Picture detail: every screenshot's detail is measured the same way (`*.shots.json`), so the actiVIty team can
@@ -63,10 +60,11 @@ You don't score anything yourself: the site team does it from your zips.
 
 | Part | Weight | From |
 |---|---|---|
-| Performance | 32.5% | Average fps in the Series S open world with ray tracing at its lowest, against 30 fps |
-| Frame pacing | 12.5% | Share of frames under 50 ms (PresentMon) |
-| Stability | 27.5% | Crashes, freezes (5 s+ under 1 fps), and how long it lasted in the world |
-| Fidelity | 27.5% | 100, less points for shortcuts: unfair defaults, console settings not held, switches given back, replacement shaders, effects left off, failed gate checks |
+| Performance | 30% | Average fps in the world, against 30 fps |
+| Frame pacing | 15% | Share of frames under 50 ms (PresentMon) |
+| Stability | 25% | Crashes, freezes (5 s+ under 1 fps), and how long it lasted in the world |
+| Graphics | 20% | Screenshots (broken textures, missing parts, wrong colours), and whether it fits in video memory |
+| Story | 10% | How far the game can be played, from what the build's developer says |
 
 Results only compare directly between runs on the same PC, so the site lists results by PC.
 
@@ -86,7 +84,6 @@ Results only compare directly between runs on the same PC, so the site lists res
 | `scripts\run.ps1` | The friendly front of the bench |
 | `scripts\bench.ps1` | One pass: start, input, sampling, screenshots |
 | `scripts\run_bench.ps1` | One run: preparation, warm-ups, measured passes, ray-tracing-off pass |
-| `scripts\memguard.ps1` | The memory watchdog (runs by itself during a bench) |
 | `scripts\rt_profiles.ps1` | How ray tracing is switched on and off per build family |
 | `scripts\launch_env.ps1` | Hands the console and ray tracing switches to the launcher |
 | `scripts\pack_run.ps1` | Makes the zip |
@@ -95,7 +92,6 @@ Results only compare directly between runs on the same PC, so the site lists res
 | `scripts\code_overlay.ps1` | Shows the run code on the game window |
 | `fair\fair.ps1` | The fair test: console settings, shortcuts off, read-back check, `fair.json` |
 | `fair\switches.json`, `fair\cuts.json` | The fair test's switches and the shortcuts looked for in the logs (both kits read them) |
-| `fair\memory.json` | When the memory watchdog stops a build (both kits read it) |
 | `fair\profiles\` | The console settings (`series-s.ini`, `series-x.ini`) and the values the read-back must show |
 | `universal\` | The same bench in Python (UniversalFAIRkit): for Linux, AMD readings and builds started by a plain command. Same fair test, same zips (`universal\README.md`) |
 | `builds\<build>\` | One launcher per build, with the bench settings |

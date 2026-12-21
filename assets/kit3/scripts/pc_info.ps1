@@ -19,7 +19,7 @@ $info = [ordered]@{
     windows = "$($os.Caption) $($os.Version)"
     laptop = [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
     presentMon = [bool](Test-Path $BenchPresentMon)
-    kitDate = '2026-12-19'
+    kitDate = '2026-12-12'
 }
 New-Item -ItemType Directory -Force (Join-Path $Kit 'results') | Out-Null
 $info | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Kit 'results\pc-info.json') -Encoding ascii

@@ -732,26 +732,28 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|assets| {
-        assets.join("kit3").join("Start-Bench.ps1").is_file()
+        assets.join(STANDARD_KIT_DIR).join("Start-Bench.ps1").is_file()
+            || assets.join(ALTERNATE_KIT_DIR).join("Start-Bench.ps1").is_file()
             || assets.join("activity-bench-kit.zip").is_file()
     }).or_else(embedded_assets_root)
 }
 
-/// The Activity Kit and the build list compiled into the exe, so a downloaded Dora works
-/// without an assets folder next to it.
+/// Both kits and the build list compiled into the exe, so a downloaded Dora works without an
+/// assets folder next to it: activity-bench-kit.zip is kit 4 (Standard Kit), kit3.zip is
+/// kit 3 (Alternate Kit).
 const EMBEDDED_KIT_ZIP: &[u8] = include_bytes!("../../assets/activity-bench-kit.zip");
+const EMBEDDED_KIT3_ZIP: &[u8] = include_bytes!("../../assets/kit3.zip");
 const EMBEDDED_ACTIVITY_BUILDS: &[u8] = include_bytes!("../../assets/activity-builds.json");
-const EMBEDDED_KIT_PREFIX: &str = "activity-bench-kit/";
 
-/// Unpacks the embedded kit once per Dora version into
-/// `<app data>\bundled-assets\<zip hash>` (activity-bench-kit.zip, activity-builds.json and
-/// kit3\, the zip's files) and returns that folder. A `.complete` file marks a finished unpack,
+/// Unpacks the embedded kits once per Dora version into
+/// `<app data>\bundled-assets\<zip hash>` (activity-bench-kit.zip, activity-builds.json,
+/// kit4\ and kit3\) and returns that folder. A `.complete` file marks a finished unpack,
 /// so an interrupted one is redone. Used only when no assets folder is found on disk.
 fn embedded_assets_root() -> Option<PathBuf> {
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         let base = app_data_dir().join("bundled-assets");
-        match unpack_embedded_assets(&base, EMBEDDED_KIT_ZIP, EMBEDDED_ACTIVITY_BUILDS) {
+        match unpack_embedded_assets(&base, EMBEDDED_KIT_ZIP, EMBEDDED_KIT3_ZIP, EMBEDDED_ACTIVITY_BUILDS) {
             Ok(root) => Some(root),
             Err(err) => {
                 eprintln!("[assets] Could not unpack the bundled Activity Kit into {}: {}", base.display(), err);
@@ -761,28 +763,41 @@ fn embedded_assets_root() -> Option<PathBuf> {
     }).clone()
 }
 
-fn unpack_embedded_assets(base: &Path, kit_zip: &[u8], builds_json: &[u8]) -> Result<PathBuf, String> {
-    let digest = Sha256::digest(kit_zip);
-    let stamp: String = digest.iter().take(8).map(|b| format!("{:02x}", b)).collect();
+fn unpack_embedded_assets(base: &Path, kit4_zip: &[u8], kit3_zip: &[u8], builds_json: &[u8]) -> Result<PathBuf, String> {
+    let mut hasher = Sha256::new();
+    hasher.update(kit4_zip);
+    hasher.update(kit3_zip);
+    hasher.update(builds_json);
+    let stamp: String = hasher.finalize().iter().take(8).map(|b| format!("{:02x}", b)).collect();
     let root = base.join(&stamp);
     let done = root.join(".complete");
-    if done.is_file() && root.join("kit3").join("Start-Bench.ps1").is_file() {
+    if done.is_file()
+        && root.join(STANDARD_KIT_DIR).join("Start-Bench.ps1").is_file()
+        && root.join(ALTERNATE_KIT_DIR).join("Start-Bench.ps1").is_file() {
         return Ok(root);
     }
     if root.exists() {
         fs::remove_dir_all(&root).map_err(|e| format!("clear {}: {}", root.display(), e))?;
     }
-    let kit_root = root.join("kit3");
-    fs::create_dir_all(&kit_root).map_err(|e| format!("create {}: {}", kit_root.display(), e))?;
-    fs::write(root.join("activity-bench-kit.zip"), kit_zip).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&root).map_err(|e| format!("create {}: {}", root.display(), e))?;
+    fs::write(root.join("activity-bench-kit.zip"), kit4_zip).map_err(|e| e.to_string())?;
     fs::write(root.join("activity-builds.json"), builds_json).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(kit_zip)).map_err(|e| e.to_string())?;
+    unpack_kit_zip(kit4_zip, "activity-bench-kit", &root.join(STANDARD_KIT_DIR))?;
+    unpack_kit_zip(kit3_zip, "kit3", &root.join(ALTERNATE_KIT_DIR))?;
+    fs::write(&done, &stamp).map_err(|e| e.to_string())?;
+    Ok(root)
+}
+
+/// Extracts the files under `prefix/` in a kit zip into `dest`.
+fn unpack_kit_zip(bytes: &[u8], prefix: &str, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| format!("create {}: {}", dest.display(), e))?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = entry.enclosed_name() else { continue; };
-        let Ok(rel) = rel.strip_prefix(EMBEDDED_KIT_PREFIX.trim_end_matches('/')) else { continue; };
+        let Ok(rel) = rel.strip_prefix(prefix) else { continue; };
         if rel.as_os_str().is_empty() { continue; }
-        let dst = kit_root.join(rel);
+        let dst = dest.join(rel);
         if entry.is_dir() {
             fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
             continue;
@@ -793,8 +808,7 @@ fn unpack_embedded_assets(base: &Path, kit_zip: &[u8], builds_json: &[u8]) -> Re
         let mut out = fs::File::create(&dst).map_err(|e| format!("write {}: {}", dst.display(), e))?;
         std::io::copy(&mut entry, &mut out).map_err(|e| format!("write {}: {}", dst.display(), e))?;
     }
-    fs::write(&done, &stamp).map_err(|e| e.to_string())?;
-    Ok(root)
+    Ok(())
 }
 
 fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool, String> {
@@ -1017,7 +1031,7 @@ fn sync_kit3_tree(src: &Path, dst: &Path) -> Result<(), String> {
         if from.is_dir() {
             if SKIP_TOP.contains(&name_text.as_ref()) { continue; }
             if name_text == "saves" {
-                copy_missing_tree(&from, &to)?;
+                sync_kit_saves(&from, &to)?;
                 continue;
             }
             sync_kit3_tree(&from, &to)?;
@@ -1026,6 +1040,121 @@ fn sync_kit3_tree(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Bundled kit folders under assets: the Standard Kit (main Activity Kit) runs kit 4,
+/// the Alternate Kit runs kit 3.
+const STANDARD_KIT_DIR: &str = "kit4";
+const ALTERNATE_KIT_DIR: &str = "kit3";
+/// Save folders the passes load. Each is replaced whole when it differs from the bundled
+/// copy, so an older kit's save versions never stay next to the current ones.
+const REPLACED_SAVE_DIRS: &[&str] = &["prologue", "openworld"];
+
+fn tree_matches(src: &Path, dst: &Path) -> bool {
+    let list = |root: &Path| -> Option<Vec<(PathBuf, u64)>> {
+        let mut out = Vec::new();
+        for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
+            let entry = entry.ok()?;
+            if entry.file_type().is_file() {
+                let rel = entry.path().strip_prefix(root).ok()?.to_path_buf();
+                out.push((rel, entry.metadata().ok()?.len()));
+            }
+        }
+        Some(out)
+    };
+    match (list(src), list(dst)) {
+        (Some(a), Some(b)) if a == b => a.iter().all(|(rel, _)| fs::read(src.join(rel)).ok() == fs::read(dst.join(rel)).ok()),
+        _ => false,
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {}", dst.display(), e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("Could not read {}: {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(|e| format!("Could not copy {}: {}", from.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Saves of a bundled kit: the pass saves (prologue, openworld) are replaced whole when
+/// they differ; any other save folder (city) is only filled in where files are missing.
+fn sync_kit_saves(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {}", dst.display(), e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("Could not read {}: {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let name = entry.file_name();
+        let to = dst.join(&name);
+        if !from.is_dir() {
+            if !to.exists() { copy_if_changed(&from, &to)?; }
+            continue;
+        }
+        if REPLACED_SAVE_DIRS.contains(&name.to_string_lossy().as_ref()) {
+            if !tree_matches(&from, &to) {
+                if to.exists() {
+                    fs::remove_dir_all(&to).map_err(|e| format!("Could not replace {}: {}", to.display(), e))?;
+                }
+                copy_tree(&from, &to)?;
+            }
+        } else {
+            copy_missing_tree(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Syncs an installed Standard Kit from the bundled kit 4 folder. Skips results, zips, logs
+/// and the other run folders, an existing queue.txt and the per-build folders under
+/// builds\<slug>\ (only the files directly in builds\ and builds\_auto\ are synced). Saves go
+/// through `sync_kit_saves`.
+fn sync_standard_kit_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    const SKIP_TOP: &[&str] = &["results", "zips", "gamelogs", "logs", "out", "failed_runs", "cache", "studio-logs"];
+    fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {}", dst.display(), e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("Could not read {}: {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if name_text == ".gitignore" { continue; }
+        let to = dst.join(&name);
+        if from.is_dir() {
+            match name_text.as_ref() {
+                n if SKIP_TOP.contains(&n) => {}
+                "saves" => sync_kit_saves(&from, &to)?,
+                "builds" => {
+                    fs::create_dir_all(&to).map_err(|e| format!("Could not create {}: {}", to.display(), e))?;
+                    let builds = fs::read_dir(&from).map_err(|e| format!("Could not read {}: {}", from.display(), e))?;
+                    for b in builds.flatten() {
+                        let bfrom = b.path();
+                        let bto = to.join(b.file_name());
+                        if bfrom.is_file() {
+                            copy_if_changed(&bfrom, &bto)?;
+                        } else if b.file_name() == "_auto" {
+                            sync_kit3_tree(&bfrom, &bto)?;
+                        }
+                    }
+                }
+                _ => sync_kit3_tree(&from, &to)?,
+            }
+        } else if !(name_text == "queue.txt" && to.is_file()) {
+            copy_if_changed(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Syncs `root` from the bundled Standard Kit (kit 4) when the assets have one.
+fn sync_standard_kit_from_assets(assets: &Path, root: &Path) -> Result<(), String> {
+    let src = assets.join(STANDARD_KIT_DIR);
+    if !src.join("Start-Bench.ps1").is_file() { return Ok(()); }
+    sync_standard_kit_tree(&src, root)
 }
 
 fn resolve_build_folder(project: &Value, slug: &str, exe_path: &str, folder_override: &str) -> String {
@@ -4409,7 +4538,7 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
 /// refresh only replaces a script that predates the current one, judged by a marker the
 /// current script carries, backs the old copy up first and logs what it did. A missing
 /// script is written from the bundled copy when the kit folder exists and is writable.
-fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>) {
+fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &str) {
     let Some(assets) = assets_root else { return; };
     let checks: &[(&str, &str)] = &[
         ("setup.ps1", "Any other build"),
@@ -4417,7 +4546,7 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>) {
     ];
     for (name, marker) in checks {
         let installed = root.join("scripts").join(name);
-        let bundled = assets.join("kit3").join("scripts").join(name);
+        let bundled = assets.join(kit_dir).join("scripts").join(name);
         if !bundled.is_file() { continue; }
         if !installed.exists() {
             if !root.is_dir() { continue; }
@@ -4930,7 +5059,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
             return prepare_fail(item_id.as_deref(), format!("Could not sync Alternate Kit from bundled assets: {}", err));
         }
         reset_kit_permissions(&kit_permission_reset_paths(true, &root));
-        refresh_stale_kit_scripts(&root, assets_root.as_deref());
+        refresh_stale_kit_scripts(&root, assets_root.as_deref(), ALTERNATE_KIT_DIR);
         repair_activity_kit_scripts(&root);
         refresh_kit_universal_files(&root, assets_root.as_deref());
         guard_stop_root = root.clone();
@@ -5012,6 +5141,9 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
             return prepare_fail(item_id.as_deref(), message);
         }
         if let Some(assets) = &assets_root {
+            if let Err(err) = sync_standard_kit_from_assets(assets, &root) {
+                return prepare_fail(item_id.as_deref(), format!("Could not sync the Standard Kit from bundled assets: {}", err));
+            }
             let src_zip = assets.join("activity-bench-kit.zip");
             if src_zip.is_file() {
                 let dst_zip = app_data_dir().join("kits").join("activity-bench-kit.zip");
@@ -5023,7 +5155,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         if let Err(err) = update_activity_catalog(&root) {
             return prepare_fail(item_id.as_deref(), format!("Could not update Alternate Kit catalog: {}", err));
         }
-        refresh_stale_kit_scripts(&root, assets_root.as_deref());
+        refresh_stale_kit_scripts(&root, assets_root.as_deref(), STANDARD_KIT_DIR);
         repair_activity_kit_scripts(&root);
         refresh_kit_universal_files(&root, assets_root.as_deref());
         if let Err(err) = safeguard::register_installed_activity_build(&root, &project, &target_slug) {
@@ -6064,7 +6196,14 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
         .filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| root.clone());
     let assets_root_opt = find_bundled_assets_root(&project);
     let setup_path = root.join("scripts").join("setup.ps1");
-    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
+    if let Some(assets) = assets_root_opt.as_deref() {
+        if root.is_dir() {
+            if let Err(err) = sync_standard_kit_from_assets(assets, &root) {
+                return Ok(json!({"ok": false, "message": format!("Could not sync the Standard Kit from bundled assets: {}", err)}));
+            }
+        }
+    }
+    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref(), STANDARD_KIT_DIR);
     if !setup_path.is_file() {
         return Ok(json!({"ok": false, "message": format!("Standard kit setup.ps1 was not found in {}", root.display())}));
     }
@@ -6087,7 +6226,7 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
     if let Err(message) = check_folders_writable(&setup_write_targets(&root, &work_dir, &slug)) {
         return Ok(json!({"ok": false, "message": message}));
     }
-    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
+    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref(), STANDARD_KIT_DIR);
     repair_activity_kit_scripts(&root);
     refresh_kit_universal_files(&root, assets_root_opt.as_deref());
     let catalog_path = root.join("builds").join("catalog.txt");
@@ -6540,18 +6679,92 @@ mod tests {
     }
 
     #[test]
-    fn embedded_kit_unpacks_with_setup_and_runner_scripts() {
+    fn embedded_kits_unpack_kit4_as_standard_and_kit3_as_alternate() {
         let tmp = TestDir::new("embedded-assets");
-        let root = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_ACTIVITY_BUILDS).expect("unpack");
-        for rel in ["Start-Bench.ps1", "scripts/setup.ps1", "scripts/run_bench.ps1", "scripts/memguard.ps1",
-                    "tools/PresentMon.exe", "tools/PresentMon-LICENSE.txt", "fair/memory.json"] {
-            assert!(root.join("kit3").join(rel).is_file(), "missing kit3/{}", rel);
+        let root = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_KIT3_ZIP, EMBEDDED_ACTIVITY_BUILDS).expect("unpack");
+        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
+            for rel in ["Start-Bench.ps1", "scripts/setup.ps1", "scripts/run_bench.ps1", "tools/PresentMon.exe", "tools/PresentMon-LICENSE.txt"] {
+                assert!(root.join(kit).join(rel).is_file(), "missing {}/{}", kit, rel);
+            }
         }
+        assert!(root.join(STANDARD_KIT_DIR).join("scripts").join("memguard.ps1").is_file(), "kit 4 is the Standard Kit");
+        assert!(!root.join(ALTERNATE_KIT_DIR).join("scripts").join("memguard.ps1").exists(), "kit 3 is the Alternate Kit");
         assert!(root.join("activity-bench-kit.zip").is_file());
         assert!(root.join("activity-builds.json").is_file());
-        // A second call reuses the finished unpack.
-        let again = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_ACTIVITY_BUILDS).expect("reuse");
+        let again = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_KIT3_ZIP, EMBEDDED_ACTIVITY_BUILDS).expect("reuse");
         assert_eq!(root, again);
+    }
+
+    #[test]
+    fn bundled_zips_match_their_kit_folders() {
+        for (zip_name, prefix, kit) in [("activity-bench-kit.zip", "activity-bench-kit/", STANDARD_KIT_DIR), ("kit3.zip", "kit3/", ALTERNATE_KIT_DIR)] {
+            let mut archive = zip::ZipArchive::new(fs::File::open(repo_assets().join(zip_name)).unwrap()).unwrap();
+            let kit_root = repo_assets().join(kit);
+            let mut on_disk = 0;
+            for entry in walkdir::WalkDir::new(&kit_root) {
+                let entry = entry.unwrap();
+                if !entry.file_type().is_file() || entry.file_name() == ".gitignore" { continue; }
+                on_disk += 1;
+                let rel = entry.path().strip_prefix(&kit_root).unwrap().to_string_lossy().replace('\\', "/");
+                let mut zipped = Vec::new();
+                archive.by_name(&format!("{}{}", prefix, rel)).unwrap_or_else(|_| panic!("{} lacks {}", zip_name, rel))
+                    .read_to_end(&mut zipped).unwrap();
+                assert_eq!(zipped, fs::read(entry.path()).unwrap(), "{} differs from {}/{}", zip_name, kit, rel);
+            }
+            assert_eq!(archive.len(), on_disk, "{} has extra entries", zip_name);
+        }
+    }
+
+    #[test]
+    fn standard_kit_sync_takes_kit4_but_keeps_run_and_build_files() {
+        let tmp = TestDir::new("standard-sync");
+        let src = tmp.path().join("kit4");
+        let dst = tmp.path().join("installed");
+        for dir in ["scripts", "builds/_auto", "builds/shadder", "saves/prologue/v6", "saves/city/v1", "results"] {
+            fs::create_dir_all(src.join(dir)).unwrap();
+        }
+        fs::write(src.join("Start-Bench.ps1"), "kit4 runner").unwrap();
+        fs::write(src.join("scripts/memguard.ps1"), "watchdog").unwrap();
+        fs::write(src.join("builds/catalog.txt"), "kit4 catalog").unwrap();
+        fs::write(src.join("builds/_auto/larp-env.ps1"), "kit4 auto").unwrap();
+        fs::write(src.join("builds/shadder/play.ps1"), "kit4 shadder").unwrap();
+        fs::write(src.join("saves/prologue/v6/0"), "kit4 save").unwrap();
+        fs::write(src.join("saves/city/v1/0"), "bundled city").unwrap();
+        fs::write(src.join("queue.txt"), "bundled queue").unwrap();
+        fs::write(src.join("results/x.json"), "bundled result").unwrap();
+
+        for dir in ["scripts", "builds/dagorhir", "builds/shadder", "saves/prologue/v133", "saves/city/v9", "results"] {
+            fs::create_dir_all(dst.join(dir)).unwrap();
+        }
+        fs::write(dst.join("Start-Bench.ps1"), "kit3 runner").unwrap();
+        fs::write(dst.join("queue.txt"), "my queue").unwrap();
+        fs::write(dst.join("builds/dagorhir/play.ps1"), "my build").unwrap();
+        fs::write(dst.join("builds/shadder/play.ps1"), "my shadder").unwrap();
+        fs::write(dst.join("saves/prologue/v133/0"), "old save").unwrap();
+        fs::write(dst.join("saves/city/v9/0"), "my city").unwrap();
+        fs::write(dst.join("results/run.json"), "my result").unwrap();
+
+        sync_standard_kit_tree(&src, &dst).unwrap();
+
+        let read = |rel: &str| fs::read_to_string(dst.join(rel)).unwrap();
+        assert_eq!(read("Start-Bench.ps1"), "kit4 runner");
+        assert_eq!(read("scripts/memguard.ps1"), "watchdog");
+        assert_eq!(read("builds/catalog.txt"), "kit4 catalog");
+        assert_eq!(read("builds/_auto/larp-env.ps1"), "kit4 auto");
+        assert_eq!(read("queue.txt"), "my queue", "an existing queue.txt is kept");
+        assert_eq!(read("builds/dagorhir/play.ps1"), "my build", "per-build files are kept");
+        assert_eq!(read("builds/shadder/play.ps1"), "my shadder", "per-build files are kept");
+        assert_eq!(read("results/run.json"), "my result");
+        assert!(!dst.join("results/x.json").exists(), "results are never synced");
+        assert_eq!(read("saves/prologue/v6/0"), "kit4 save");
+        assert!(!dst.join("saves/prologue/v133").exists(), "old save versions are removed");
+        assert_eq!(read("saves/city/v9/0"), "my city", "other save folders are only filled in");
+        assert_eq!(read("saves/city/v1/0"), "bundled city");
+
+        // A second sync with matching saves leaves them alone.
+        let stamp = fs::metadata(dst.join("saves/prologue/v6/0")).unwrap().modified().unwrap();
+        sync_standard_kit_tree(&src, &dst).unwrap();
+        assert_eq!(fs::metadata(dst.join("saves/prologue/v6/0")).unwrap().modified().unwrap(), stamp);
     }
 
     #[test]
@@ -6565,7 +6778,8 @@ mod tests {
         assert!(!kit_has_memory_watchdog(&kit), "the watchdog needs its limits file too");
         fs::write(kit.join("fair").join("memory.json"), "{}").unwrap();
         assert!(kit_has_memory_watchdog(&kit));
-        assert!(kit_has_memory_watchdog(&repo_assets().join("kit3")), "the bundled Activity Kit brings its own watchdog");
+        assert!(kit_has_memory_watchdog(&repo_assets().join(STANDARD_KIT_DIR)), "kit 4 brings its own watchdog");
+        assert!(!kit_has_memory_watchdog(&repo_assets().join(ALTERNATE_KIT_DIR)), "kit 3 has none, so Dora's guard runs");
     }
 
     #[test]
@@ -6901,7 +7115,7 @@ mod tests {
         fs::write(root.join("scripts").join("setup.ps1"), old_setup).unwrap();
         fs::write(root.join("scripts").join("run_bench.ps1"), new_run).unwrap();
 
-        refresh_stale_kit_scripts(&root, Some(&assets));
+        refresh_stale_kit_scripts(&root, Some(&assets), ALTERNATE_KIT_DIR);
 
         assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), new_setup,
             "an outdated setup.ps1 must be replaced by the bundled one");
@@ -6919,7 +7133,7 @@ mod tests {
             "the backup must hold the replaced old script");
 
         // A second refresh is a no-op: the refreshed setup now carries the marker.
-        refresh_stale_kit_scripts(&root, Some(&assets));
+        refresh_stale_kit_scripts(&root, Some(&assets), ALTERNATE_KIT_DIR);
         assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), new_setup);
         assert_eq!(backup_names(&root.join("scripts")).len(), 1, "no extra backups without a new refresh");
     }
@@ -6935,13 +7149,13 @@ mod tests {
         // Kit folder exists but has no scripts folder yet: both scripts are written.
         let root = tmp.path().join("kit");
         fs::create_dir_all(&root).unwrap();
-        refresh_stale_kit_scripts(&root, Some(&assets));
+        refresh_stale_kit_scripts(&root, Some(&assets), ALTERNATE_KIT_DIR);
         assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), "# Any other build\n");
         assert_eq!(fs::read_to_string(root.join("scripts").join("run_bench.ps1")).unwrap(), "# BENCH_RESULTS_DIR\n");
 
         // A kit folder that does not exist is never created.
         let absent = tmp.path().join("no-such-kit");
-        refresh_stale_kit_scripts(&absent, Some(&assets));
+        refresh_stale_kit_scripts(&absent, Some(&assets), ALTERNATE_KIT_DIR);
         assert!(!absent.exists());
     }
 

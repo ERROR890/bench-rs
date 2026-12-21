@@ -16,8 +16,8 @@
     <hdrFilmicMode value="true" />
     <gamma value="15" />
     <anisotropicFiltering value="0" />
-    <desiredFPS value="30" />
-    <fsrQuality value="0" />
+    <desiredFPS value="60" />
+    <fsrQuality value="2" />
     <graphicsQualityPreset value="0.000000" />
   </graphics>
   <advancedGraphics>
@@ -25,10 +25,10 @@
     <versionMinor value="0" />
     <asyncComputeEnabled value="true" />
     <damageModelsEnabled value="true" />
-    <decorationResolutionShift value="1" />
+    <decorationResolutionShift value="0" />
     <directionalScreenSpaceShadowQuality value="0.000000" />
     <fsrSharpen value="0.200000" />
-    <grassLod value="0.800000" />
+    <grassLod value="1.000000" />
     <lodScale value="1.000000" />
     <texLodScale_Global value="1.000000" />
     <texLodScale_Mat_High value="0.250000" />
@@ -46,13 +46,13 @@
     <smallCullThreshold value="1.000000" />
     <maxTexUpgradesPerFrame value="5" />
     <lensFlaresScreenResDivExponent value="2" />
-    <motionBlur value="true" />
+    <motionBlur value="false" />
     <motionBlurLimit value="16.000000" />
     <motionBlurScale value="1.000000" />
     <rtLODLightShadows value="false" />
-    <rtDynamicShadows value="true" />
-    <shadowAlphaTintedShadows value="false" />
-    <shadowLongShadows value="false" />
+    <rtDynamicShadows value="false" />
+    <shadowAlphaTintedShadows value="true" />
+    <shadowLongShadows value="true" />
     <shadowParticleShadows value="true" />
     <sharpenEnabled value="true" />
     <sharpenIntensity value="1.000000" />
@@ -60,7 +60,7 @@
     <transferQueuesEnabled value="true" />
     <treeTessellationEnabled value="false" />
     <vehicleLodBias value="0.000000" />
-    <vehicleHDCount value="0" />
+    <vehicleHDCount value="2" />
     <volumetricsRaymarchResolutionUnclamped value="false" />
     <waterReflectionResX value="512" />
     <waterReflectionResY value="256" />
@@ -68,7 +68,7 @@
     <worldHeightShadowQuality value="0.000000" />
     <mapMSAA value="false" />
     <vrsEnabled value="false" />
-    <manualMipBias value="-1.500000" />
+    <manualMipBias value="0.000000" />
   </advancedGraphics>
   <video>
     <versionMajor value="6" />
@@ -85,14 +85,14 @@
       <denominator value="1" />
     </refreshRate>
     <resolutionFullscreen>
-      <width value="1920" />
-      <height value="1080" />
+      <width value="2560" />
+      <height value="1440" />
     </resolutionFullscreen>
     <tripleBuffered value="false" />
-    <frameRateLimit value="30" />
+    <frameRateLimit value="60" />
     <vSync value="2" />
   </video>
-  <videoCardDescription>Xbox Series S</videoCardDescription>
+  <videoCardDescription>Xbox Series X</videoCardDescription>
   <ai>
     <versionMajor value="6" />
     <versionMinor value="0" />

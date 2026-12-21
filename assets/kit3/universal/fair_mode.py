@@ -20,9 +20,6 @@ import json
 import os
 import re
 import shutil
-import sys
-import threading
-import time
 from pathlib import Path
 
 FAIR_STANDARD = "fair test: console settings at 60 fps, shortcuts off"
@@ -302,103 +299,6 @@ def mark_site(run_dir: Path, console: str, rt_kind: str):
     path.write_text(json.dumps(site, indent=4), encoding="ascii")
 
 
-# ---------------------------------------------------------------- memory watchdog
-
-class MemoryRule:
-    """When a build has to stop so it can't freeze the PC (fair\\memory.json; same rule as scripts\\memguard.ps1)."""
-    STEP = 0.5
-
-    def __init__(self, kit_root: Path):
-        self.limits = json.loads((fair_dir(kit_root) / "memory.json").read_text(encoding="utf-8"))
-        self.recent = []
-        self.low_for = 0.0
-
-    def check(self, free: float, left: float):
-        m = self.limits
-        self.recent = (self.recent + [free])[-5:]
-        self.low_for = self.low_for + self.STEP if free < m["free_low_mb"] else 0.0
-        if free < m["free_critical_mb"]:
-            return f"only {int(free)} MB of memory free"
-        if self.low_for >= m["free_low_seconds"]:
-            return f"under {m['free_low_mb']} MB of memory free for {m['free_low_seconds']} s"
-        if free < m["falling_below_mb"]:
-            if left < m["commit_left_mb"]:
-                return f"only {int(free)} MB of memory free and {int(left)} MB left to hand out"
-            if len(self.recent) >= 3:
-                per_second = (self.recent[0] - free) / ((len(self.recent) - 1) * self.STEP)
-                if per_second > 0 and free - per_second * m["falling_look_ahead_seconds"] < 0:
-                    return f"{int(free)} MB of memory free and falling {int(per_second)} MB a second"
-        return None
-
-
-def read_memory():
-    """(free RAM, memory left to hand out) in MB. Windows: the commit limit; elsewhere: RAM plus swap."""
-    if sys.platform == "win32":
-        import ctypes
-
-        class Status(ctypes.Structure):
-            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
-                (n, ctypes.c_ulonglong) for n in ("total", "free", "total_commit", "free_commit", "total_virtual",
-                                                  "free_virtual", "free_extended")]
-        s = Status()
-        s.length = ctypes.sizeof(Status)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
-            return None
-        return s.free / 1048576, s.free_commit / 1048576
-    import psutil
-    free = psutil.virtual_memory().available / 1048576
-    return free, free + psutil.swap_memory().free / 1048576
-
-
-class MemoryGuard:
-    """Watches memory during one pass and stops the build (and what its launcher started) when the rule says so."""
-
-    def __init__(self, kit_root: Path, targets, read=read_memory):
-        self.rule = MemoryRule(kit_root)
-        self.targets = targets          # returns the psutil processes to stop: the game, the launcher
-        self.read = read
-        self.reason = None
-        self.report = ""
-        self._quit = threading.Event()
-        self._thread = threading.Thread(target=self._watch, daemon=True)
-
-    def start(self):
-        self._thread.start()
-
-    def stop(self):
-        self._quit.set()
-        self._thread.join(timeout=10)
-
-    def _watch(self):
-        while not self._quit.wait(MemoryRule.STEP):
-            m = self.read()
-            why = self.rule.check(*m) if m else None
-            if why:
-                self.reason = why
-                names = self._kill()
-                self.report = (f"{time.strftime('%Y-%m-%dT%H:%M:%S')}\nreason: {why}\nfree_ram_mb: {int(m[0])}\n"
-                               f"commit_left_mb: {int(m[1])}\nstopped: {'; '.join(names)}\n")
-                print(f"  STOPPED BY THE MEMORY WATCHDOG: {why}")
-                return
-
-    def _kill(self):
-        names = []
-        for target in self.targets():
-            if target is None:
-                continue
-            try:
-                family = [target] + target.children(recursive=True)
-            except Exception:           # already gone
-                continue
-            for p in family:
-                try:
-                    names.append(f"{p.name()} pid {p.pid}")
-                    p.kill()
-                except Exception:
-                    continue
-        return names
-
-
 # ---------------------------------------------------------------- the passes
 
 class FairRun:
@@ -416,8 +316,6 @@ class FairRun:
         self.restored = [r for r in restore if r]
         self.restores = [{"switch": r, "pass": "all", "why": restore_why} for r in self.restored]
         self.own = False
-        self.oom = None                 # why the memory watchdog stopped this console's run
-        self.compile_retries = 0
 
     def _entry(self, base: dict, tag: str, restore, duration=None, shot=None):
         e = json.loads(json.dumps(base))
@@ -458,9 +356,6 @@ class FairRun:
                     shutil.copyfile(path, Path(entry["_run_dir"]) / dst)
                 except OSError:
                     pass
-        if summary.get("out_of_memory"):
-            self.oom = summary["out_of_memory"]
-            return False, summary
         ok = bool(summary.get("reached_world")) and not summary.get("crashed")
         if ok and is_black(Path(entry["_run_dir"]) / f"shots_{tag}"):
             self.log(f"  {tag} drew a black picture")
@@ -472,7 +367,7 @@ class FairRun:
         if not remaining:
             return None
         i = 0
-        if not self._bench(base, f"{tag}-probe{i}", self.restored + remaining, 120, 120)[0] or self.oom:
+        if not self._bench(base, f"{tag}-probe{i}", self.restored + remaining, 120, 120)[0]:
             return None
         while len(remaining) > 1:
             i += 1
@@ -481,47 +376,18 @@ class FairRun:
                 remaining = half
             else:
                 remaining = [s for s in remaining if s not in half]
-            if self.oom:
-                return None
         return remaining[0]
-
-    def _still_compiling(self, summary: dict, tag: str, run_dir: Path):
-        """Why a failed pass was only its first shaders being made (no switch to blame), or None."""
-        if summary.get("crashed") or self.compile_retries >= 3:
-            return None
-        if summary.get("end") == "never reached the world":
-            path = Path(run_dir) / f"{tag}.game.err.log"
-            started = re.findall(r"compiles: \d+ running.*?(\d+) started", read_log(path)) if path.is_file() else []
-            if started and int(started[-1]) >= 5000:
-                return f"never reached the world while still compiling shaders ({started[-1]} started)"
-        elif summary.get("reached_world") and (summary.get("avg_fps") or 0) < 5:
-            return f"black and under 5 fps ({summary.get('avg_fps')}) while its first shaders are made"
-        return None
 
     def run(self, base: dict):
         tag = base["tag"]
         summary = None
-        _round = 0
-        while _round < 4:
-            _round += 1
+        for _round in range(4):
             ok, summary = self._bench(base, tag, self.restored)
             if ok:
                 return summary
-            if self.oom:
-                self.log(f"{tag} ran the PC out of memory (stopped by the watchdog): that is this console's result, no probes")
-                return summary
-            why = self._still_compiling(summary, tag, base["_run_dir"])
-            if why:
-                self.compile_retries += 1
-                _round -= 1
-                self.log(f"{tag} {why}: cache kept, same pass again (retry {self.compile_retries} of 3, no switch blamed)")
-                continue
             self.log(f"{tag} crashed, never reached the world or drew a black picture: looking for the cause")
             if not self.own:
                 c = self._culprit(base, tag)
-                if self.oom:
-                    self.log("a probe ran the PC out of memory (stopped by the watchdog): that is this console's result")
-                    return summary
                 if c:
                     self.log(f"  it can't take the fair value of {c}: back to the build's own default, pass runs again")
                     self.restored.append(c)
@@ -539,6 +405,3 @@ class FairRun:
     def finish(self, run_dir: Path):
         shot_stats(run_dir)
         write_fair_check(self.kit_root, run_dir, self.console, self.restores, self.own)
-        if self.oom:
-            (Path(run_dir) / "OUT-OF-MEMORY.json").write_text(
-                json.dumps({"console": self.console, "watchdog": self.oom}, indent=2), encoding="ascii")

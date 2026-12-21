@@ -1,0 +1,2 @@
+# Made by Setup from the builds you pick (run "1 - Setup.cmd"). Each line runs on Series S and on Series X.
+# name|play script|process|preparation script or empty|mandatory (1/0)|world timeout s|data env|ray tracing kind
