@@ -106,6 +106,32 @@ function Title($p) {
     $draws = if ($s -match '(\d+(?:\.\d+)?)(k?) (draws|dessins)') { [int]([double]$Matches[1] * $(if ($Matches[2]) { 1000 } else { 1 })) } else { -1 }
     return $fps, $draws
 }
+# ReVIve builds: victory.exe starts ReVIve.exe, which renders and presents the frames, and may close
+# the first ReVIve.exe and start a new one (new pid) in the first ~25 s. Find-ReviveProc returns the
+# newest ReVIve.exe below the launched process tree, or $null. Builds without one never take these paths.
+$ReviveExe = 'ReVIve.exe'; $ReviveGoneSeconds = 60
+function Find-ReviveProc([int]$RootPid) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $kids = @{}
+    foreach ($w in $all) { $pp = [int]$w.ParentProcessId; if (-not $kids.ContainsKey($pp)) { $kids[$pp] = @() }; $kids[$pp] += $w }
+    $seen = @{}; $seen[$RootPid] = $true; $q = New-Object System.Collections.Queue; $q.Enqueue($RootPid); $hit = $null
+    while ($q.Count) {
+        $id = [int]$q.Dequeue()
+        if (-not $kids.ContainsKey($id)) { continue }
+        foreach ($w in $kids[$id]) {
+            $cid = [int]$w.ProcessId
+            if ($seen.ContainsKey($cid)) { continue }
+            $seen[$cid] = $true; $q.Enqueue($cid)
+            if ("$($w.Name)" -ieq $ReviveExe -and (-not $hit -or $w.CreationDate -gt $hit.CreationDate)) { $hit = $w }
+        }
+    }
+    if ($hit) { return Get-Process -Id ([int]$hit.ProcessId) -ErrorAction SilentlyContinue }
+    return $null
+}
+# True once ReVIve.exe has been missing from the tree for the whole grace window ($GoneSince = first miss).
+function Test-ReviveGone($GoneSince, [datetime]$Now, [int]$Seconds = $ReviveGoneSeconds) {
+    return [bool]($GoneSince -and ($Now - [datetime]$GoneSince).TotalSeconds -ge $Seconds)
+}
 function Resolve-WindowedGameProc([int]$RootPid) {
     # Launcher-stub builds: the watched process spawns the real game as a child that owns the game window.
     # BFS descendants (depth <= 5) for a process with a window; prefer a title with fps, else draws.
@@ -322,12 +348,13 @@ $null = $launcher.Handle   # keeps ExitCode readable after the launcher exits
 Remove-Item "Env:$DataEnv"
 foreach ($k in $extra) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
 $pm = $null; $framesCsv = "$Out\$Tag.frames.csv"; Remove-Item $framesCsv -ErrorAction SilentlyContinue
-$start = Get-Date; $p = $null; $idleSince = $null
+$start = Get-Date; $p = $null; $idleSince = $null; $revive = $false; $reviveGoneSince = $null; $reviveLastExit = ''; $nextReviveScan = 0
 while (-not $p -and ((Get-Date) - $start).TotalSeconds -lt $StartTimeout) {
     # The game process itself (`<proc> run ... --execute`), not a short check the launcher starts first.
     $all = @(Get-CimInstance Win32_Process -Filter "Name='$Proc.exe'")
     $c = $all | Where-Object { $_.CommandLine -match '\srun\s.*--execute|\splay\s' } | Select-Object -First 1
     if ($c) { $p = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue }
+    if (-not $p) { $rv = Find-ReviveProc $launcher.Id; if ($rv) { $p = $rv; $revive = $true } }
     if (-not $p) {
         # The launcher runs hidden. Once it has exited and no $Proc process is left, nothing will start the game:
         # stop after 15 s instead of waiting out the whole start timeout.
@@ -366,7 +393,42 @@ $crashed = $false; $reason = 'time'
 $loopStart = Get-Date; $lastOk = $loopStart; $adopted = $false; $fallbackDone = $false; $stubPid = 0; $lastTitle = ''
 try {
 while ($true) {
-    if ($p.HasExited) { $crashed = $true; $reason = "exited code $($p.ExitCode)"; break }
+    # Before the world, for the first 30 s: a victory.exe that starts ReVIve.exe hands the frames to it.
+    if (-not $revive -and -not $world -and ((Get-Date) - $loopStart).TotalSeconds -lt 30 -and ((Get-Date) - $loopStart).TotalSeconds -ge $nextReviveScan) {
+        $nextReviveScan += 2
+        $rv = Find-ReviveProc $launcher.Id
+        if ($rv) {
+            if (-not $stubPid) { $stubPid = $p.Id }
+            $msg = "  following ReVIve.exe pid $($rv.Id) (started by pid $($p.Id) $($p.ProcessName))"; Write-Output $msg; Write-Host $msg
+            $p = $rv; $null = $p.Handle; $revive = $true
+        }
+    }
+    if ($p.HasExited) {
+        if (-not $revive) { $crashed = $true; $reason = "exited code $($p.ExitCode)"; break }
+        # ReVIve.exe can be restarted with a new pid: re-scan the launched tree before calling the game gone.
+        if (-not $reviveGoneSince) { $reviveGoneSince = Get-Date; $reviveLastExit = "$($p.ExitCode)" }
+        $rv = Find-ReviveProc $launcher.Id
+        if ($rv -and $rv.Id -ne $p.Id) {
+            $msg = "  ReVIve.exe restarted: now pid $($rv.Id) (was pid $($p.Id), exit code $reviveLastExit)"; Write-Output $msg; Write-Host $msg
+            $p = $rv; $null = $p.Handle; $reviveGoneSince = $null
+            if ($world) {
+                # Frames from the closed ReVIve.exe are dropped: the measured time starts again in the new one.
+                if ($pm) { try { if (-not $pm.HasExited) { Stop-Process -Id $pm.Id -Force -ErrorAction SilentlyContinue } } catch { }; $pm = $null }
+                Clear-OrphanBenchEtwSessions | Out-Null
+                Remove-Item $framesCsv -ErrorAction SilentlyContinue
+                if ($wDown) { Key 0x57 $false; $wDown = $false }
+                $rows = New-Object Collections.Generic.List[string]; $rows.Add('t,fps,draws')
+                $mrows = New-Object Collections.Generic.List[string]; $mrows.Add('t,game_ws_mb,game_private_mb,system_commit_mb,free_ram_mb')
+                $vrows = New-Object Collections.Generic.List[string]; $vrows.Add('t,used_mb,total_mb')
+                $grows = New-Object Collections.Generic.List[string]; $grows.Add('t,gpu_util_pct,vram_used_mb,vram_total_mb,source,gpu_core_clock_mhz,gpu_mem_clock_mhz,board_power_w,gpu_temp_c,hotspot_temp_c')
+                $world = $null; $nextV = 0; $nextRam = 0; $shotAt = 5; $shotN = 0
+                Write-Output "$Tag : measurement restarted in the new ReVIve.exe"
+            }
+            continue
+        }
+        if (Test-ReviveGone $reviveGoneSince (Get-Date)) { $crashed = $true; $reason = "ReVIve.exe gone for $ReviveGoneSeconds s (last exit code $reviveLastExit)"; break }
+        Start-Sleep -Milliseconds 1000; continue
+    }
     $t = ((Get-Date) - $start).TotalSeconds
     $fps, $draws = Title $p
     $lastTitle = "$($p.MainWindowTitle)"
@@ -458,6 +520,8 @@ while ($true) {
 }
 if ($wDown) { Key 0x57 $false }
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; [void]$p.WaitForExit(15000) }
+# ReVIve builds: victory.exe outlives ReVIve.exe, so close it too (the same name sweep the next run does first).
+if ($revive) { Get-Process $Proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
 if ($stubPid) { try { $sp = Get-Process -Id $stubPid -ErrorAction SilentlyContinue; if ($sp -and -not $sp.HasExited) { Stop-Process -Id $stubPid -Force -ErrorAction SilentlyContinue } } catch { } }
 if (-not $launcher.HasExited) { Stop-Process -Id $launcher.Id -Force -ErrorAction SilentlyContinue }
 if ($ov -and -not $ov.HasExited) { Stop-Process -Id $ov.Id -Force -ErrorAction SilentlyContinue }

@@ -4347,7 +4347,8 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
 /// set up with an older Dora keeps its original scripts forever: a victory-only scanner
 /// then skips builds the current kit runs fine (for example Dagorhir or funk-larp). The
 /// refresh only replaces a script that predates the current one, judged by a marker the
-/// current script carries, backs the old copy up first and logs what it did.
+/// current script carries, backs the old copy up first and logs what it did. A missing
+/// script is written from the bundled copy when the kit folder exists and is writable.
 fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>) {
     let Some(assets) = assets_root else { return; };
     let checks: &[(&str, &str)] = &[
@@ -4357,7 +4358,17 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>) {
     for (name, marker) in checks {
         let installed = root.join("scripts").join(name);
         let bundled = assets.join("kit3").join("scripts").join(name);
-        if !installed.is_file() || !bundled.is_file() { continue; }
+        if !bundled.is_file() { continue; }
+        if !installed.exists() {
+            if !root.is_dir() { continue; }
+            let written = fs::create_dir_all(root.join("scripts")).and_then(|_| fs::copy(&bundled, &installed));
+            match written {
+                Ok(_) => eprintln!("[kit-refresh] Wrote missing scripts\\{} in {} from the bundled kit scripts", name, root.display()),
+                Err(err) => eprintln!("[kit-refresh] Could not write missing scripts\\{} in {}: {}", name, root.display(), err),
+            }
+            continue;
+        }
+        if !installed.is_file() { continue; }
         let (Ok(installed_text), Ok(bundled_text)) = (fs::read_to_string(&installed), fs::read_to_string(&bundled)) else { continue; };
         if installed_text.is_empty() || bundled_text.is_empty() || installed_text.contains(marker) {
             continue;
@@ -5985,6 +5996,7 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
         .filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| root.clone());
     let assets_root_opt = find_bundled_assets_root(&project);
     let setup_path = root.join("scripts").join("setup.ps1");
+    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
     if !setup_path.is_file() {
         return Ok(json!({"ok": false, "message": format!("Standard kit setup.ps1 was not found in {}", root.display())}));
     }
@@ -6813,6 +6825,27 @@ mod tests {
         refresh_stale_kit_scripts(&root, Some(&assets));
         assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), new_setup);
         assert_eq!(backup_names(&root.join("scripts")).len(), 1, "no extra backups without a new refresh");
+    }
+
+    #[test]
+    fn refresh_stale_kit_scripts_writes_missing_scripts_only_into_existing_kit() {
+        let tmp = TestDir::new("kit-refresh-missing");
+        let assets = tmp.path().join("assets");
+        fs::create_dir_all(assets.join("kit3").join("scripts")).unwrap();
+        fs::write(assets.join("kit3").join("scripts").join("setup.ps1"), "# Any other build\n").unwrap();
+        fs::write(assets.join("kit3").join("scripts").join("run_bench.ps1"), "# BENCH_RESULTS_DIR\n").unwrap();
+
+        // Kit folder exists but has no scripts folder yet: both scripts are written.
+        let root = tmp.path().join("kit");
+        fs::create_dir_all(&root).unwrap();
+        refresh_stale_kit_scripts(&root, Some(&assets));
+        assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), "# Any other build\n");
+        assert_eq!(fs::read_to_string(root.join("scripts").join("run_bench.ps1")).unwrap(), "# BENCH_RESULTS_DIR\n");
+
+        // A kit folder that does not exist is never created.
+        let absent = tmp.path().join("no-such-kit");
+        refresh_stale_kit_scripts(&absent, Some(&assets));
+        assert!(!absent.exists());
     }
 
     #[test]

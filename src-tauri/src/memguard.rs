@@ -231,6 +231,20 @@ fn terminate_pid(_pid: u32) -> bool {
     false
 }
 
+/// Presenter process of ReVIve builds: victory.exe starts ReVIve.exe, which renders the frames and
+/// can be restarted with a new pid. Matching is by name below the run's root, so builds that never
+/// start one are unaffected, and a restarted one is found again on the next snapshot.
+pub const REVIVE_EXE: &str = "ReVIve.exe";
+
+/// The run's game names plus `REVIVE_EXE`, without duplicates (names compare case-insensitively).
+pub fn with_presenter_names(mut game_names: Vec<String>) -> Vec<String> {
+    let revive = normalize_exe_name(REVIVE_EXE);
+    if !game_names.iter().any(|name| normalize_exe_name(name) == revive) {
+        game_names.push(REVIVE_EXE.to_string());
+    }
+    game_names
+}
+
 fn normalize_exe_name(name: &str) -> String {
     let lower = name.to_lowercase();
     lower
@@ -413,6 +427,7 @@ pub fn start(
         return MemGuardHandle::inert();
     }
 
+    let game_names = with_presenter_names(game_names);
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let join = thread::Builder::new()
         .name("memguard".to_string())
@@ -569,6 +584,43 @@ mod tests {
             proc_info(20, 10, "helper.exe"),
         ];
         assert!(tree_targets(&snapshot, 10, &["game.exe".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn presenter_name_is_added_once_case_insensitively() {
+        let names = with_presenter_names(vec!["victory.exe".to_string()]);
+        assert_eq!(names, vec!["victory.exe".to_string(), "ReVIve.exe".to_string()]);
+        let already = with_presenter_names(vec!["revive.EXE".to_string()]);
+        assert_eq!(already, vec!["revive.EXE".to_string()]);
+    }
+
+    #[test]
+    fn restarted_revive_is_targeted_by_its_new_pid() {
+        let names = with_presenter_names(vec!["dagorhir.exe".to_string()]);
+        // First ReVIve.exe (pid 300) under victory.exe, with a child of its own.
+        let first = vec![
+            proc_info(100, 1, "powershell.exe"),
+            proc_info(200, 100, "victory.exe"),
+            proc_info(300, 200, "ReVIve.exe"),
+            proc_info(310, 300, "shader-worker.exe"),
+        ];
+        assert_eq!(tree_targets(&first, 100, &names), vec![310, 300]);
+        // victory.exe closed it and started a new one (pid 400): only the new pid is targeted.
+        let restarted = vec![
+            proc_info(100, 1, "powershell.exe"),
+            proc_info(200, 100, "victory.exe"),
+            proc_info(400, 200, "revive.exe"),
+        ];
+        assert_eq!(tree_targets(&restarted, 100, &names), vec![400]);
+        // A build without ReVIve.exe keeps its old targets, and victory.exe itself is never a target here.
+        let plain = vec![
+            proc_info(100, 1, "powershell.exe"),
+            proc_info(200, 100, "dagorhir.exe"),
+        ];
+        assert_eq!(tree_targets(&plain, 100, &names), vec![200]);
+        // A ReVIve.exe outside the run's tree is left alone.
+        let outside = vec![proc_info(100, 1, "powershell.exe"), proc_info(900, 1, "ReVIve.exe")];
+        assert!(tree_targets(&outside, 100, &names).is_empty());
     }
 
     #[test]
