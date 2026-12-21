@@ -4234,6 +4234,48 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
     }
 }
 
+/// Refreshes an old kit's scripts\setup.ps1 and scripts\run_bench.ps1 from the bundled
+/// kit scripts. Linked kit folders are not synced like the Alternate Kit tree, so a kit
+/// set up with an older Dora keeps its original scripts forever: a victory-only scanner
+/// then skips builds the current kit runs fine (for example Dagorhir or funk-larp). The
+/// refresh only replaces a script that predates the current one, judged by a marker the
+/// current script carries, backs the old copy up first and logs what it did.
+fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>) {
+    let Some(assets) = assets_root else { return; };
+    let checks: &[(&str, &str)] = &[
+        ("setup.ps1", "Any other build"),
+        ("run_bench.ps1", "BENCH_RESULTS_DIR"),
+    ];
+    for (name, marker) in checks {
+        let installed = root.join("scripts").join(name);
+        let bundled = assets.join("kit3").join("scripts").join(name);
+        if !installed.is_file() || !bundled.is_file() { continue; }
+        let (Ok(installed_text), Ok(bundled_text)) = (fs::read_to_string(&installed), fs::read_to_string(&bundled)) else { continue; };
+        if installed_text.is_empty() || bundled_text.is_empty() || installed_text.contains(marker) {
+            continue;
+        }
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let backup = installed.with_file_name(format!("{}.bak-{}", name, stamp));
+        let has_backup = backup.parent()
+            .and_then(|parent| fs::read_dir(parent).ok())
+            .map(|entries| entries.flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(&format!("{}.bak-", name))))
+            .unwrap_or(false);
+        if !has_backup {
+            if let Err(err) = fs::copy(&installed, &backup) {
+                eprintln!("[kit-refresh] Could not back up scripts\\{} before the refresh: {}", name, err);
+                continue;
+            }
+        }
+        match fs::copy(&bundled, &installed) {
+            Ok(_) => eprintln!(
+                "[kit-refresh] Refreshed scripts\\{} in {} from the bundled kit scripts; the older copy is backed up at {}",
+                name, root.display(), backup.display()),
+            Err(err) => eprintln!("[kit-refresh] Could not refresh scripts\\{} in {}: {}", name, root.display(), err),
+        }
+    }
+}
+
 fn repair_activity_kit_scripts(root: &Path) {
     fn patch(path: &Path, replacements: &[(&str, &str)]) {
         if !path.is_file() { return; }
@@ -4696,6 +4738,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
             return prepare_fail(item_id.as_deref(), format!("Could not sync Alternate Kit from bundled assets: {}", err));
         }
         reset_kit_permissions(&kit_permission_reset_paths(true, &root));
+        refresh_stale_kit_scripts(&root, assets_root.as_deref());
         repair_activity_kit_scripts(&root);
         refresh_kit_universal_files(&root, assets_root.as_deref());
         guard_stop_root = root.clone();
@@ -4787,6 +4830,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         if let Err(err) = update_activity_catalog(&root) {
             return prepare_fail(item_id.as_deref(), format!("Could not update Alternate Kit catalog: {}", err));
         }
+        refresh_stale_kit_scripts(&root, assets_root.as_deref());
         repair_activity_kit_scripts(&root);
         refresh_kit_universal_files(&root, assets_root.as_deref());
         if let Err(err) = safeguard::register_installed_activity_build(&root, &project, &target_slug) {
@@ -5680,6 +5724,7 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
     if let Err(message) = check_folders_writable(&setup_write_targets(&root, &work_dir, &slug)) {
         return Ok(json!({"ok": false, "message": message}));
     }
+    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
     repair_activity_kit_scripts(&root);
     refresh_kit_universal_files(&root, assets_root_opt.as_deref());
     let catalog_path = root.join("builds").join("catalog.txt");
@@ -6365,6 +6410,45 @@ mod tests {
         assert!(patched_pack.contains("$run = Join-Path $resultsRoot $Name"), "pack patch: {}", patched_pack);
         assert!(!patched_pack.contains("$o\\results\\"), "every pack read must move to $resultsRoot: {}", patched_pack);
         assert_eq!(patch_pack_run_results_dir_text(&patched_pack), patched_pack, "pack patch must be idempotent");
+    }
+
+    #[test]
+    fn refresh_stale_kit_scripts_replaces_only_pre_marker_scripts_with_backup() {
+        let tmp = TestDir::new("kit-refresh");
+        let assets = tmp.path().join("assets");
+        let root = tmp.path().join("kit");
+        fs::create_dir_all(assets.join("kit3").join("scripts")).unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        let new_setup = "# current multi-family scanner\nif ($pkg -in 'larp','victory') {}\n# Any other build (12 Dec)\n";
+        let new_run = "$resultsRoot = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR }\n";
+        fs::write(assets.join("kit3").join("scripts").join("setup.ps1"), new_setup).unwrap();
+        fs::write(assets.join("kit3").join("scripts").join("run_bench.ps1"), new_run).unwrap();
+        // An old victory-only scanner setup.ps1 and an already-current run_bench.ps1.
+        let old_setup = "if ($pkg -ne 'victory') { throw 'no VIctory-family program found in its source' }\n";
+        fs::write(root.join("scripts").join("setup.ps1"), old_setup).unwrap();
+        fs::write(root.join("scripts").join("run_bench.ps1"), new_run).unwrap();
+
+        refresh_stale_kit_scripts(&root, Some(&assets));
+
+        assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), new_setup,
+            "an outdated setup.ps1 must be replaced by the bundled one");
+        assert_eq!(fs::read_to_string(root.join("scripts").join("run_bench.ps1")).unwrap(), new_run,
+            "a script that already carries the current marker must be left alone");
+        let backup_names = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir).unwrap().flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|name| name.starts_with("setup.ps1.bak-"))
+                .collect()
+        };
+        let backups = backup_names(&root.join("scripts"));
+        assert_eq!(backups.len(), 1, "exactly one backup: {:?}", backups);
+        assert_eq!(fs::read_to_string(root.join("scripts").join(backups[0].as_str())).unwrap(), old_setup,
+            "the backup must hold the replaced old script");
+
+        // A second refresh is a no-op: the refreshed setup now carries the marker.
+        refresh_stale_kit_scripts(&root, Some(&assets));
+        assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), new_setup);
+        assert_eq!(backup_names(&root.join("scripts")).len(), 1, "no extra backups without a new refresh");
     }
 
     #[test]
