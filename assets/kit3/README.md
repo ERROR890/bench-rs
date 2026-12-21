@@ -14,6 +14,8 @@ If a build crashes with one of these, the bench gives it its own default for tha
 carries on: the actiVIty team takes points off for it. **Already set up with an older kit? Run `1 - Setup.cmd`
 again** (it only recompiles each build for a few minutes) so your builds get the check.
 
+**This is kit 4 (19 Dec 2026).** What changed is in `CHANGES.md`. Use a new folder: don't unzip it over an older kit.
+
 ---
 
 ## What you need
@@ -104,6 +106,8 @@ with a short message about anything odd you saw (flicker, broken textures, crash
 | Setup: Git or Rust "was installed, but this window cannot see it yet" | Close the window and run Setup again. |
 | Bench: "never started" for a build | Run Setup again (it checks every file), then run the bench again and press C. |
 | Bench: stuck on the game's title screen | Another window took focus. Close it; press C to continue next time. |
+| Bench: "stopped by the memory watchdog" | The build was about to use up your PC's memory, which can freeze Windows. That is its result: send the zip. Close other programs next time. |
+| Bench: "paused" | Drive C: has under 8 GB free. Free some space, then delete the file `PAUSE` in the kit folder. |
 | No frame times in the results | You clicked No to administrator rights. Run the bench again and click Yes. |
 
 Still stuck? Send us a screenshot of the window.
@@ -115,7 +119,7 @@ Still stuck? Send us a screenshot of the window.
 Fine by us. Point it at this folder and tell it: "Read README.md, BUILDS.md and docs\HOW-IT-WORKS.md, then
 help me run `1 - Setup.cmd` and `2 - Run bench.cmd`." Rules for it to keep, so your results count:
 - builds come only from their author's own git page; no exes or zips from Discord or re-uploads;
-- don't change the bench settings (1920x1080, DLSS Quality, frame generation off) or the zips;
+- don't change the fair test (everything in `fair\`) or the zips;
 - for a build Setup can't run by itself, it can write a launcher in `builds\<name>\` (BUILDS.md, last part).
   Tell us what it changed when you send the results.
 

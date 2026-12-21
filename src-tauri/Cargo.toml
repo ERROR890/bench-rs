@@ -1,6 +1,6 @@
 [package]
 name = "bench-studio"
-version = "0.1.2-rc3"
+version = "0.1.2-rc4"
 description = "Dora Bench desktop application"
 license = "GPL-3.0-only"
 edition = "2021"

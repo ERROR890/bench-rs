@@ -140,7 +140,7 @@ function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap) {
     if (Test-Path "$resultsRoot\pc-info.json") { Write-PackScrubbed "$resultsRoot\pc-info.json" "$tmp\pc-info.json" }
     if (Test-Path "$resultsRoot\run-info.json") { Write-PackScrubbed "$resultsRoot\run-info.json" "$tmp\run-info.json" }
     # Which build this was: its source, version and commit, and how the kit ran it (Setup writes it).
-    $bi = Join-Path $BuildsDir ("build-info\" + ($Name -replace '-(ss|sx)$', '') + ".json")
+    $bi = Join-Path $BuildsDir ("build-info\" + ($Name -replace '-(ss|sx)(-[^-]+)?$', '') + ".json")
     if (Test-Path $bi) { Write-PackScrubbed $bi "$tmp\build-info.json" }
     if ($gameLogs.Count) {
         New-Item -ItemType Directory -Force "$tmp\game-logs" | Out-Null

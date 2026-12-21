@@ -4,7 +4,7 @@ Used by `scripts\run_bench.ps1 -NvidiaHeapMb 1024|2048`; `heap_default.nip` rest
 
 ## Basis
 
-- **SettingID: `0x001ABC0F` (decimal `1752079`)** — NVIDIA Profile Inspector `Reference.xml`
+- **SettingID: `0x001ABC0F` (decimal `1752079`)**: NVIDIA Profile Inspector `Reference.xml`
   ("Experimental - The amount of VA space in bytes reserved for the shader heap"). The same DRS setting ID is
   already read by the project's earlier FAIRkit runner (`.orch\kit\run_fairbench.ps1`, `shaderHeapMiB`), where an
   unset value is reported as `default_512`.

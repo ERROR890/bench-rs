@@ -794,6 +794,12 @@ def snapshot(package_dir: Path):
     return items
 
 
+def stop_old_recordings():
+    """A recording session left by a run that was stopped half way makes the next ones lose their events."""
+    for name in re.findall(r"(?m)^(Bench_\S+)\s", command_output(["logman", "query", "-ets"]) or ""):
+        command_output(["logman", "stop", name, "-ets"])
+
+
 def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) -> dict:
     tag = str(entry.get("tag") or entry["id"])
     cwd = (root / entry.get("cwd", ".")).resolve()
@@ -920,6 +926,8 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     pm_started = False
     run_started = time.monotonic()
 
+    guard = fair_mode.MemoryGuard(entry.get("fair_kit_root", root), lambda: (tracked_ps, launcher_ps))
+    guard.start()
     try:
         while True:
             now = time.monotonic()
@@ -955,6 +963,7 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                 if start_now:
                     world_start = now
                     if presentmon and not pm_started:
+                        stop_old_recordings()
                         try:
                             if pm_err is None:
                                 pm_err = presentmon_log.open("w", encoding="utf-8", errors="replace")
@@ -1073,6 +1082,7 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     except KeyboardInterrupt:
         end = "interrupted"
     finally:
+        guard.stop()
         for held in held_keys:
             try:
                 if input_backend == "ydotool":
@@ -1152,6 +1162,9 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
         summary["gpu_util_peak_pct"] = max(utils)
     sources = [r.split(",")[4] for r in grows[1:]]
     summary["gpu_metric_source"] = max(set(sources), key=sources.count) if sources else None
+    if guard.reason:
+        summary["out_of_memory"] = guard.reason
+        (run_dir / f"{tag}.OOM-KILL.txt").write_text(guard.report, encoding="ascii", errors="replace")
     if input_error:
         summary["input_error"] = input_error
     (run_dir / f"{tag}.json").write_text(json.dumps(summary, indent=4), encoding="ascii", errors="replace")
@@ -1429,6 +1442,9 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
     early_stop = bool(config.get("early_stop", True)) and not bool(config.get("mandatory")) \
         and not any(entry.get("mandatory") for entry in entries)
     for entry in entries:
+        if fair_run is not None and fair_run.oom:
+            fair_run.log(f"{entry.get('tag')} skipped: this console already ran out of memory")
+            continue
         if entry.get("preload_before") and entry.get("preload_script"):
             stamp = dt.datetime.now().strftime("%H:%M:%S")
             log_lines.append(f"{stamp} preload")
@@ -1533,7 +1549,7 @@ def run_suite(config: dict, config_path: Path, code: str, only: str | None) -> i
                 print(f"NOTE: {tag} has no save_target: the console settings file can't be written for it")
         log_dir = _resolve_from(root, config.get("fair_game_log_dir", str(kit_root / "gamelogs" / _build)))
         fair_run = fair_mode.FairRun(kit_root, console, prefixes, rt_kind, log_dir, run_pass=None, log=print)
-        config = {**config, "kit": config.get("kit") or "2026-12-12-fair-universal"}
+        config = {**config, "kit": config.get("kit") or "2026-12-19-fair-universal-kit4"}
     _write_suite_info(config, root, results_root, code, started)
     if fair_run is not None:
         info_path = results_root / "run-info.json"
@@ -1589,8 +1605,8 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
         raise SystemExit(f"no queue entry named {only!r}")
     fair = bool(config.get("fair_test", True))
     _write_suite_info(config, kit_root, results_root, code, dt.datetime.now(),
-                      kit=config.get("kit") or ("2026-12-12-fair-universal" if fair else "2026-12-09c"),
-                      kit_date=config.get("kitDate") or "2026-12-12")
+                      kit=config.get("kit") or ("2026-12-19-fair-universal-kit4" if fair else "2026-12-09c"),
+                      kit_date=config.get("kitDate") or "2026-12-19")
     if fair:
         info_path = results_root / "run-info.json"
         run_info = json.loads(info_path.read_text(encoding="ascii"))

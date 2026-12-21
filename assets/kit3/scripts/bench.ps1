@@ -9,7 +9,7 @@
 # every second and GPU telemetry (util, VRAM, clocks, power, temperature) every 1 s, takes 10 screenshots, then closes the game and writes
 # <Out>\<Tag>.csv, <Tag>.vram.csv, <Tag>.mem.csv, <Tag>.frames.csv, <Tag>.json and shots_<Tag>\. Read-only on your game folder.
 # Every run measures frame times, memory and the ray tracing setting (rule since 2026-12-08):
-#   frame times: Intel PresentMon 2.x (tools\PresentMon.exe in the kit; Setup fetches it) records every present of the
+#   frame times: PresentMon (NVIDIA FrameView SDK's copy, or tools\PresentMon.exe in the kit) records every present of the
 #     game from the first world frame. Windows only allows that for an administrator or a member of
 #     "Performance Log Users"; Start-Bench refuses to run without one of those, so a run never records frame_time_source = 'none'.
 #   orphan sessions: a killed or crashed PresentMon leaves its named kernel ETW session (Bench_<Tag>) alive; every
@@ -379,6 +379,7 @@ if (-not $p) {
 }
 $null = $p.Handle
 Write-Output "$Tag : pid $($p.Id)"
+Set-Content (Join-Path $Kit 'memguard.pid') $p.Id -Encoding ascii   # the memory watchdog may stop this one
 # The run code (Start-Bench.ps1 -Code) on top of the game window, so every screenshot carries it.
 $ov = $null
 if ($env:BENCH_RUN_CODE) {
@@ -390,8 +391,6 @@ $vrows = New-Object Collections.Generic.List[string]; $vrows.Add('t,used_mb,tota
 $grows = New-Object Collections.Generic.List[string]; $grows.Add('t,gpu_util_pct,vram_used_mb,vram_total_mb,source,gpu_core_clock_mhz,gpu_mem_clock_mhz,board_power_w,gpu_temp_c,hotspot_temp_c')
 $world = $null; $nextEnter = $EnterAt; $presses = 0; $wDown = $false; $nextV = 0; $nextRam = 0; $shotAt = 5; $shotN = 0
 $crashed = $false; $reason = 'time'
-$loopStart = Get-Date; $lastOk = $loopStart; $adopted = $false; $fallbackDone = $false; $stubPid = 0; $lastTitle = ''
-try {
 while ($true) {
     # Before the world, for the first 30 s: a victory.exe that starts ReVIve.exe hands the frames to it.
     if (-not $revive -and -not $world -and ((Get-Date) - $loopStart).TotalSeconds -lt 30 -and ((Get-Date) - $loopStart).TotalSeconds -ge $nextReviveScan) {
@@ -400,7 +399,7 @@ while ($true) {
         if ($rv) {
             if (-not $stubPid) { $stubPid = $p.Id }
             $msg = "  following ReVIve.exe pid $($rv.Id) (started by pid $($p.Id) $($p.ProcessName))"; Write-Output $msg; Write-Host $msg
-            $p = $rv; $null = $p.Handle; $revive = $true
+            $p = $rv; $null = $p.Handle; $revive = $true; Set-Content (Join-Path $Kit 'memguard.pid') $p.Id -Encoding ascii
         }
     }
     if ($p.HasExited) {
@@ -410,7 +409,7 @@ while ($true) {
         $rv = Find-ReviveProc $launcher.Id
         if ($rv -and $rv.Id -ne $p.Id) {
             $msg = "  ReVIve.exe restarted: now pid $($rv.Id) (was pid $($p.Id), exit code $reviveLastExit)"; Write-Output $msg; Write-Host $msg
-            $p = $rv; $null = $p.Handle; $reviveGoneSince = $null
+            $p = $rv; $null = $p.Handle; $reviveGoneSince = $null; Set-Content (Join-Path $Kit 'memguard.pid') $p.Id -Encoding ascii
             if ($world) {
                 # Frames from the closed ReVIve.exe are dropped: the measured time starts again in the new one.
                 if ($pm) { try { if (-not $pm.HasExited) { Stop-Process -Id $pm.Id -Force -ErrorAction SilentlyContinue } } catch { }; $pm = $null }
@@ -431,46 +430,13 @@ while ($true) {
     }
     $t = ((Get-Date) - $start).TotalSeconds
     $fps, $draws = Title $p
-    $lastTitle = "$($p.MainWindowTitle)"
-    if ($fps -ge 0 -or $draws -ge 0) { $lastOk = Get-Date }
     if (-not $world) {
-        $noParse = ((Get-Date) - $lastOk).TotalSeconds
-        if (-not $adopted -and $noParse -ge 10) {
-            $np = Resolve-WindowedGameProc $p.Id
-            if ($np -and $np.Id -ne $p.Id) {
-                $oldPid = $p.Id; $oldName = $p.ProcessName
-                $stubPid = $oldPid; $p = $np; $null = $p.Handle; $adopted = $true
-                $msg = "  adopted window-owning game process pid $($p.Id) $($p.ProcessName) (launcher stub was pid $oldPid $oldName)"
-                Write-Output $msg; Write-Host $msg
-            }
-        }
-        if (-not $adopted -and $noParse -ge 60 -and -not $fallbackDone -and ((Get-Date) - $loopStart).TotalSeconds -ge 60) {
-            $fallbackDone = $true
-            if ($BuildsDir) {
-                $bd = [IO.Path]::GetFullPath($BuildsDir)
-                $hit = $null
-                foreach ($gp in @(Get-Process -ErrorAction SilentlyContinue)) {
-                    if ($gp.MainWindowHandle -eq [IntPtr]::Zero) { continue }
-                    if ("$($gp.MainWindowTitle)" -notmatch '\d+(\.\d+)?\s+(fps|native)\b') { continue }
-                    $ep = $null
-                    try { $ep = $gp.Path } catch { $ep = $null }
-                    if (-not $ep) { continue }
-                    try {
-                        if ([IO.Path]::GetFullPath($ep).StartsWith($bd, [StringComparison]::OrdinalIgnoreCase)) { $hit = $gp; break }
-                    } catch { }
-                }
-                if ($hit -and $hit.Id -ne $p.Id) {
-                    $oldPid = $p.Id; $oldName = $p.ProcessName
-                    $stubPid = $oldPid; $p = $hit; $null = $p.Handle; $adopted = $true
-                    $msg = "  WARNING: adopted pid $($p.Id) $($p.ProcessName) by title scan under $bd (launcher stub was pid $oldPid $oldName)"
-                    Write-Output $msg; Write-Host $msg
-                }
-            }
-        }
         if ($draws -ge 200) {
             $world = Get-Date; Write-Output ("{0} : in the world after {1:N0} s" -f $Tag, $t)
             # Frame times from here to the end of the measured time.
             if (Test-Path $PresentMon) {
+                # (19 Dec) A recording session of ours left by a run that was stopped half way makes the next ones lose their events.
+                try { logman query -ets 2>$null | ForEach-Object { if ($_ -match '^(Bench_\S+)\s') { logman stop $Matches[1] -ets 2>$null | Out-Null } } } catch {}
                 try {
                     $pm = Start-Process $PresentMon -ArgumentList '--process_id', $p.Id, '--timed', $Seconds, '--terminate_after_timed',
                         '--terminate_on_proc_exit', '--no_console_stats', '--output_file', "`"$framesCsv`"", '--session_name', "Bench_$Tag",
@@ -514,10 +480,7 @@ while ($true) {
     }
     Start-Sleep -Milliseconds 1000
 }
-} finally {
-    if ($pm) { try { if (-not $pm.HasExited) { if (-not $pm.WaitForExit(5000)) { Stop-Process -Id $pm.Id -Force -ErrorAction SilentlyContinue } } } catch { } }
-    Clear-OrphanBenchEtwSessions | Out-Null
-}
+Remove-Item (Join-Path $Kit 'memguard.pid') -Force -ErrorAction SilentlyContinue
 if ($wDown) { Key 0x57 $false }
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; [void]$p.WaitForExit(15000) }
 # ReVIve builds: victory.exe outlives ReVIve.exe, so close it too (the same name sweep the next run does first).
@@ -526,7 +489,6 @@ if ($stubPid) { try { $sp = Get-Process -Id $stubPid -ErrorAction SilentlyContin
 if (-not $launcher.HasExited) { Stop-Process -Id $launcher.Id -Force -ErrorAction SilentlyContinue }
 if ($ov -and -not $ov.HasExited) { Stop-Process -Id $ov.Id -Force -ErrorAction SilentlyContinue }
 if ($pm) { if (-not $pm.WaitForExit(15000)) { Stop-Process -Id $pm.Id -Force -ErrorAction SilentlyContinue } }
-Clear-OrphanBenchEtwSessions | Out-Null
 $rows | Set-Content "$Out\$Tag.csv" -Encoding ascii
 $vrows | Set-Content "$Out\$Tag.vram.csv" -Encoding ascii
 $grows | Set-Content "$Out\$Tag.gpu.csv" -Encoding ascii
@@ -534,7 +496,7 @@ $grows | Set-Content "$Out\$Tag.gpu.csv" -Encoding ascii
 $scene = @($rows | Select-Object -Skip 1 | ForEach-Object { $a = $_ -split ','; [pscustomobject]@{ f = [double]$a[1]; d = [double]$a[2] } } |
     Where-Object { $_.f -ge 0 -and $_.d -ge 1000 })
 $f = @($scene | ForEach-Object { $_.f }); $d = @($scene | ForEach-Object { $_.d })
-$sum = [ordered]@{ tag = $Tag; run_code = $env:BENCH_RUN_CODE; started = $start.ToString('s'); reached_world = [bool]$world; crashed = $crashed; end = $reason; samples = $f.Count; watched_pid = $(if ($p) { $p.Id } else { 0 }); watched_proc = $(if ($p) { "$($p.ProcessName)" } else { '' }); last_title = $(if ($lastTitle) { $lastTitle } else { '' }) }
+$sum = [ordered]@{ tag = $Tag; run_code = $env:BENCH_RUN_CODE; started = $start.ToString('s'); reached_world = [bool]$world; crashed = $crashed; end = $reason; samples = $f.Count }
 $sum.world_seconds = if ($world) { [int][math]::Min($Seconds, [math]::Ceiling($lastW)) } else { 0 }   # time in the world until the end or a crash
 # Freezes: 5+ seconds in a row under 1 fps.
 $freezes = 0; $run = 0

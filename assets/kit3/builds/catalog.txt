@@ -3,15 +3,24 @@
 #
 # name|display name|source (git URL)|version|graphics cards|launcher
 #   version   a tag (v1.0) or a commit; empty = the newest tag, or the newest commit when the build has no tags.
-#             Builds the actiVIty site has benched are pinned to the version it benched.
+#             (19 Dec 2026) Builds still being updated are left empty: only the newest version counts. clancy-larp is
+#             pinned because its old date tag (v2026.12.06) would be taken for the newest; SHADDER because its v11 and
+#             v11.5 tags point at the v10.0 source (the newer source is only a file on its release page).
 #   launcher  auto = Setup works out how to run it (any build: its program, settings names and launch style come from its source);
 #             anything else = the hand-made launcher in builds\<launcher>\.
 # Only official sources: the build author's own git page, as the actiVIty site lists it.
 vicious|VIcious Cycle|https://github.com/BvtterFvcker/VIcious-Cycle|v1.0|NVIDIA|vicious
 minixs|MiniXS|https://github.com/Androtim/MiniXS|v2.1.1-rc.4|NVIDIA, AMD|minixs
-shadder|SHADDER|https://github.com/shadder6/SHADDER|v9.0|NVIDIA, AMD|shadder
+shadder|SHADDER|https://github.com/shadder6/SHADDER|v10.0|NVIDIA, AMD|shadder
 dilih|DropItLikeItsHot|https://github.com/RicerBoy/DropItLikeItsHot|22fded6be9ec0c59bef55829756ea38977ca58f6|NVIDIA, AMD|auto
-vodka|vodka|https://github.com/skuza-oss/vodka|v0.7.5|NVIDIA|auto
+vodka|vodka|https://github.com/skuza-oss/vodka||NVIDIA, AMD|auto
+tequila|tequila|https://github.com/recompdev/tequila||NVIDIA|auto
+larp-more-better|larp-more-better|https://git.gtahub.st/larp-more-better/larp-more-better||NVIDIA, AMD|auto
+mothercore|mothercore|https://github.com/motherforge/mothercore||NVIDIA, AMD|auto
+clancy-larp|clancy-larp|https://github.com/ka1qux/clancy-larp|v1.10.0|NVIDIA, AMD|auto
+dagorhir|dagorhir|https://github.com/dagorhir-larpiest/dagorhir||NVIDIA, AMD|auto
+funk|funk|https://github.com/funkyraptorzz/funk-larp||NVIDIA|auto
+kaixabank|kaixabank|https://github.com/kaix777/kaixabank||NVIDIA, AMD|auto
 oceandrive|OceanDrive|https://oceanport.site/SpaYco/OceanDrive|v0.9.13|NVIDIA|auto
 jaxe|JAXE|https://github.com/example/MrEikka/jaxe||NVIDIA, AMD|auto
 darner|Darner|https://github.com/example/TrustNo1/Darner||NVIDIA|auto

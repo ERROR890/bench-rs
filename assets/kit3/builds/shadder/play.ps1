@@ -1,4 +1,4 @@
-# SHADDER v9.0 (github.com/shadder6/SHADDER, tag v9.0 + the kit's one-line patch, BUILDS.md), built from source; shadder.exe and the shared
+# SHADDER v10.0 (github.com/shadder6/SHADDER, tag v10.0 + the kit's one-line patch, BUILDS.md), built from source; shadder.exe and the shared
 # runtimes in <BuildsDir>\shadder-run. Save folder: the copy the bench passes in SHADDER_DATA_DIR; ray tracing comes
 # from its settings.ini (larp-ini).
 . (Join-Path $PSScriptRoot 'env.ps1')

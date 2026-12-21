@@ -83,6 +83,9 @@ files, so both kits always run the same test:
   the build can't take (each probe restores half of those left); that switch gets the build's default back and the
   pass runs again. If it crashes with every switch restored, it runs on its own settings; if it crashes on those
   too, that crash is the result;
+- a pass that only failed because the build was still making its first shaders runs again (up to 3 times, no switch blamed);
+- a build about to use up the PC's memory is stopped (`fair\memory.json`, same rule as `scripts\memguard.ps1`): that
+  console's other passes are skipped and `OUT-OF-MEMORY.json` says why;
 - `fair.json`: did the console values hold (the read-back Setup adds to each build), shortcuts found in the game
   logs (`fair\cuts.json`), what was restored, black pictures, picture detail (`<tag>.shots.json`, needs Pillow).
 
@@ -120,5 +123,6 @@ Fair test (12 Dec 2026, no game run): the switches, the forced list and the cons
 identical to `fair.ps1`'s; `fair.json` from the logs of six real runs matched the PowerShell check exactly (black
 check aside: Pillow was not installed); the crash search, the fall-back to the build's own settings, both
 consoles of a queue run and the zips were checked with a stand-in for the game. Not yet run on a real build.
+Kit 4 (19 Dec 2026): the watchdog, the shader retry and the new switches were checked with stand-ins, not in a game.
 
 The renamed runner was smoke-run on Windows 11 with both NVIDIA- and AMD-selected configurations. Both runs produced the same CSV columns and frame-time summary; NVIDIA telemetry was available and AMD telemetry was unavailable on this host. This validates schema parity, not AMD sensor readings. The `fairkit` profile was also run end to end against a synthetic benchmark and compared key by key with an upstream `bandaid-ss.zip`: `openworld.json`, `site.json` (including `frameTime`, `memory`, `rayTracing`, and `memoryTimeline`), `pc-info.json`, and `run-info.json` matched with no missing or extra keys. Recomputing every pass summary and `site.json` from the real `results/bandaid-ss` CSV files matched the upstream JSON values exactly. Synthetic no-world runs confirmed the warm-up early stop, and PresentMon resolution found the FrameView SDK copy on this host. A synthetic Windows queue run (fake kit, PowerShell `play.ps1` starting a tracked fake game, both consoles) verified queue parsing, preloads, fresh save copies, `done.txt` resume, `STOP`, code validation, tracked-process window/measurement, and both zips. Linux hardware was not available in this environment. The collector emits nulls instead of substituting a different metric when a sensor is unavailable.

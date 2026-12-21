@@ -49,14 +49,17 @@ function Reset-BenchAttemptState {
     $script:deviceRemovedHits = 0
     $script:failFast = $false
     $script:compileRetries = 0
+    $script:oom = $null
 }
 function Pre {
-    if ($Preload) {
+    if ($Preload -and -not $script:oom) {
+        Start-MemGuard; Remove-Item $oomFile -ErrorAction SilentlyContinue
         "$(Get-Date -Format HH:mm:ss) preload"
         $preRes = Invoke-HiddenProcess -FilePath 'powershell' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $Preload) -TimeoutMs 0
         if ($preRes) {
             @(($preRes.StdOut -split "`r?`n"); ($preRes.StdErr -split "`r?`n")) | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { Write-Output $_ }
         }
+        [void](Read-Oom 'preload')
     }
 }
 # Opt-in (-WipeShaderCache): clear the driver shader caches so pass 0 compiles cold, as the old FairBench kit did
@@ -237,11 +240,30 @@ function Assert-Frames([string]$tag, [string]$outDir) {
         throw $msg
     }
 }
+# Memory watchdog (scripts\memguard.ps1): started here when it isn't running. It stops the build when it is about to
+# use up the PC's memory and writes OOM-KILL; that console's result is then "ran out of memory", with no probe runs.
+$script:oom = $null; $script:compileRetries = 0
+$oomFile = Join-Path $Kit 'OOM-KILL'; $hb = Join-Path $Kit 'memguard.alive'
+function Test-MemGuard { (Test-Path $hb) -and ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds -lt 10 }
+function Start-MemGuard {
+    if (Test-MemGuard) { return }
+    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'memguard.ps1')`"", '-ParentPid', $PID
+    for ($i = 0; $i -lt 40 -and -not (Test-MemGuard); $i++) { Start-Sleep -Milliseconds 500 }
+    if (-not (Test-MemGuard)) { throw 'The memory watchdog did not start, so the bench stops here: without it a build can freeze the PC.' }
+    "$(Get-Date -Format HH:mm:ss) memory watchdog running"
+}
+function Read-Oom([string]$tag) {
+    if (-not (Test-Path $oomFile)) { return $false }
+    $script:oom = (Get-Content $oomFile -Raw) -replace '\r?\n', ' | '
+    Move-Item $oomFile "$out\$tag.OOM-KILL.txt" -Force
+    Write-Host "  $tag STOPPED BY THE MEMORY WATCHDOG: $script:oom"; $true
+}
 
 # One pass. The console's own ray tracing in the measured passes (plus the build's switch turned on, for builds
 # that have one); the -Low pass turns it to its lowest.
 function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]$Low, [string[]]$Restore) {
     if ($null -eq $Restore) { $Restore = @($restored) }
+    Start-MemGuard | Out-Host; Remove-Item $oomFile -ErrorAction SilentlyContinue
     $dd = "$out\data_$($tag -replace '-probe\d+$', '')"
     $null = Invoke-HiddenProcess -FilePath 'robocopy' -Arguments @($src, $dd, '/MIR', '/NJH', '/NJS', '/NFL', '/NDL') -TimeoutMs 0
     Remove-Item "$out\shots_$tag" -Recurse -Force -ErrorAction SilentlyContinue
@@ -256,6 +278,7 @@ function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]
     Copy-Item "$logDir\play.log" "$out\$tag.game.log" -Force -ErrorAction SilentlyContinue
     Copy-Item "$logDir\play.log.err" "$out\$tag.game.err.log" -Force -ErrorAction SilentlyContinue
     $r = Get-Content "$out\$tag.json" -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    if (Read-Oom $tag) { return $false }
     if ($r) { Register-DeviceRemoved $r }
     # A black picture is a failure too (the switch behind it is looked for as for a crash).
     if ($r -and $r.reached_world -and -not $r.crashed -and (Test-FairBlack "$out\shots_$tag")) { Write-Host "  $tag drew a black picture"; return $false }
@@ -267,19 +290,21 @@ function Find-Culprit([string]$src, [string]$tag) {
     if (-not $list.Count) { return $null }
     $i = 0
     if (-not (Bench $src "$tag-probe$i" 120 120 -Restore (@($restored) + $list))) { return $null }
-    if ($script:failFast) { return $null }
+    if ($script:failFast -or $script:oom) { return $null }
     while ($list.Count -gt 1) {
         $i++; $half = @($list[0..([math]::Floor($list.Count / 2) - 1)])
         if (Bench $src "$tag-probe$i" 120 120 -Restore (@($restored) + $half)) { $list = $half } else { $list = @($list | Where-Object { $_ -notin $half }) }
-        if ($script:failFast) { return $null }
+        if ($script:failFast -or $script:oom) { return $null }
     }
     $list[0]
 }
 function Pass([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]$Low) {
+    if ($script:oom) { "$(Get-Date -Format HH:mm:ss) $tag skipped: this console already ran out of memory"; return }
     if ($script:failFast) { return }
     $script:deviceRemovedHits = 0
     for ($round = 1; $round -le 4; $round++) {
         if (Bench $src $tag $secs $shotEvery -Low:$Low) { return }
+        if ($script:oom) { "$(Get-Date -Format HH:mm:ss) $tag ran the PC out of memory (stopped by the watchdog): that is this console's result, no probes"; return }
         if ($script:failFast) { return }
         # Still compiling shaders when the world timeout ran out (vigilante, GimzzyLarp: ~70,000 pipelines on the first start)
         # is not a crash: the cache is kept, so the pass runs again (up to 3 times) before any fair switch is blamed.
@@ -290,9 +315,17 @@ function Pass([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]$
             "$(Get-Date -Format HH:mm:ss) $tag never reached the world while still compiling shaders ($($cl.Matches[0].Groups[2].Value) started): cache kept, same pass again (retry $script:compileRetries of 3, no switch blamed)"
             $round--; continue
         }
+        # (19 Dec, Vertex) In the world but black and under 5 fps: its first frames still wait for shaders (seconds a frame).
+        # Not a switch's fault either: the cache is kept and the same pass runs again (same limit of 3).
+        if ($j -and -not $j.crashed -and $j.reached_world -and [double]$j.avg_fps -lt 5 -and $script:compileRetries -lt 3) {
+            $script:compileRetries++
+            "$(Get-Date -Format HH:mm:ss) $tag black and under 5 fps ($($j.avg_fps)) while its first shaders are made: cache kept, same pass again (retry $script:compileRetries of 3, no switch blamed)"
+            $round--; continue
+        }
         "$(Get-Date -Format HH:mm:ss) $tag crashed, never reached the world or drew a black picture: looking for the cause"
         if (-not $script:own) {
             $c = Find-Culprit $src $tag
+            if ($script:oom) { "$(Get-Date -Format HH:mm:ss) a probe ran the PC out of memory (stopped by the watchdog): that is this console's result"; return }
             if ($script:failFast) { return }
             if ($c) {
                 "  it can't take the fair value of ${c}: back to the build's own default, pass runs again"
@@ -458,6 +491,7 @@ if (-not $script:failFast) { Pass $srcCity 'city' 300 10 }
 # Picture detail and the fair check.
 & (Join-Path $Kit 'fair\shot_stats.ps1') -Run $out
 Write-FairCheck $out $Console $restores $script:own
+if ($script:oom) { [ordered]@{ console = $Console; watchdog = $script:oom } | ConvertTo-Json | Set-Content "$out\OUT-OF-MEMORY.json" -Encoding ascii }
 # The website's parts: frame times and memory from the open-world run, ray tracing console vs lowest.
 $j = { param($t) Get-Content "$out\$t.json" -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json }
 $main = & $j 'openworld'; $off = & $j 'openworld-rtoff'

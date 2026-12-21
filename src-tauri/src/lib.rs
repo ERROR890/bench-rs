@@ -734,7 +734,67 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
     candidates.into_iter().find(|assets| {
         assets.join("kit3").join("Start-Bench.ps1").is_file()
             || assets.join("activity-bench-kit.zip").is_file()
-    })
+    }).or_else(embedded_assets_root)
+}
+
+/// The Activity Kit and the build list compiled into the exe, so a downloaded Dora works
+/// without an assets folder next to it.
+const EMBEDDED_KIT_ZIP: &[u8] = include_bytes!("../../assets/activity-bench-kit.zip");
+const EMBEDDED_ACTIVITY_BUILDS: &[u8] = include_bytes!("../../assets/activity-builds.json");
+const EMBEDDED_KIT_PREFIX: &str = "activity-bench-kit/";
+
+/// Unpacks the embedded kit once per Dora version into
+/// `<app data>\bundled-assets\<zip hash>` (activity-bench-kit.zip, activity-builds.json and
+/// kit3\, the zip's files) and returns that folder. A `.complete` file marks a finished unpack,
+/// so an interrupted one is redone. Used only when no assets folder is found on disk.
+fn embedded_assets_root() -> Option<PathBuf> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let base = app_data_dir().join("bundled-assets");
+        match unpack_embedded_assets(&base, EMBEDDED_KIT_ZIP, EMBEDDED_ACTIVITY_BUILDS) {
+            Ok(root) => Some(root),
+            Err(err) => {
+                eprintln!("[assets] Could not unpack the bundled Activity Kit into {}: {}", base.display(), err);
+                None
+            }
+        }
+    }).clone()
+}
+
+fn unpack_embedded_assets(base: &Path, kit_zip: &[u8], builds_json: &[u8]) -> Result<PathBuf, String> {
+    let digest = Sha256::digest(kit_zip);
+    let stamp: String = digest.iter().take(8).map(|b| format!("{:02x}", b)).collect();
+    let root = base.join(&stamp);
+    let done = root.join(".complete");
+    if done.is_file() && root.join("kit3").join("Start-Bench.ps1").is_file() {
+        return Ok(root);
+    }
+    if root.exists() {
+        fs::remove_dir_all(&root).map_err(|e| format!("clear {}: {}", root.display(), e))?;
+    }
+    let kit_root = root.join("kit3");
+    fs::create_dir_all(&kit_root).map_err(|e| format!("create {}: {}", kit_root.display(), e))?;
+    fs::write(root.join("activity-bench-kit.zip"), kit_zip).map_err(|e| e.to_string())?;
+    fs::write(root.join("activity-builds.json"), builds_json).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(kit_zip)).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name() else { continue; };
+        let Ok(rel) = rel.strip_prefix(EMBEDDED_KIT_PREFIX.trim_end_matches('/')) else { continue; };
+        if rel.as_os_str().is_empty() { continue; }
+        let dst = kit_root.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = fs::File::create(&dst).map_err(|e| format!("write {}: {}", dst.display(), e))?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| format!("write {}: {}", dst.display(), e))?;
+    }
+    fs::write(&done, &stamp).map_err(|e| e.to_string())?;
+    Ok(root)
 }
 
 fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool, String> {
@@ -5231,7 +5291,10 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     }
     let child_pid = child.id().map(|p| p.to_string()).unwrap_or_default();
     let memguard_reason = Arc::new(Mutex::new(None::<String>));
-    let memguard = child.id().filter(|_| !prepared.game_names.is_empty()).map(|root_pid| {
+    // A kit with its own memory watchdog (scripts\memguard.ps1, limits in fair\memory.json) decides
+    // alone: its stop marks the console "ran out of memory" in the results, so Dora's guard stays off.
+    let kit_has_watchdog = kit_has_memory_watchdog(&prepared.guard_stop_root);
+    let memguard = child.id().filter(|_| !prepared.game_names.is_empty() && !kit_has_watchdog).map(|root_pid| {
         let app_mg = app_handle.clone();
         let reason_mg = memguard_reason.clone();
         memguard::start(
@@ -5302,6 +5365,11 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     let handoff = elevated_handoff.lock().ok().and_then(|g| g.clone());
     let _ = prepared;
     FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel, guard_reason, elevated_handoff: handoff }
+}
+
+/// True when the kit runs its own memory watchdog during a bench.
+fn kit_has_memory_watchdog(kit_root: &Path) -> bool {
+    kit_root.join("scripts").join("memguard.ps1").is_file() && kit_root.join("fair").join("memory.json").is_file()
 }
 
 fn memguard_message(report: &memguard::MemGuardReport) -> String {
@@ -6469,6 +6537,35 @@ mod tests {
         let entries_after = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap().len();
         assert_eq!(entries_before, entries_after);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_kit_unpacks_with_setup_and_runner_scripts() {
+        let tmp = TestDir::new("embedded-assets");
+        let root = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_ACTIVITY_BUILDS).expect("unpack");
+        for rel in ["Start-Bench.ps1", "scripts/setup.ps1", "scripts/run_bench.ps1", "scripts/memguard.ps1",
+                    "tools/PresentMon.exe", "tools/PresentMon-LICENSE.txt", "fair/memory.json"] {
+            assert!(root.join("kit3").join(rel).is_file(), "missing kit3/{}", rel);
+        }
+        assert!(root.join("activity-bench-kit.zip").is_file());
+        assert!(root.join("activity-builds.json").is_file());
+        // A second call reuses the finished unpack.
+        let again = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_ACTIVITY_BUILDS).expect("reuse");
+        assert_eq!(root, again);
+    }
+
+    #[test]
+    fn dora_memory_guard_steps_aside_for_a_kit_watchdog() {
+        let tmp = TestDir::new("kit-watchdog");
+        let kit = tmp.path().join("kit");
+        fs::create_dir_all(kit.join("scripts")).unwrap();
+        fs::create_dir_all(kit.join("fair")).unwrap();
+        assert!(!kit_has_memory_watchdog(&kit));
+        fs::write(kit.join("scripts").join("memguard.ps1"), "# watchdog").unwrap();
+        assert!(!kit_has_memory_watchdog(&kit), "the watchdog needs its limits file too");
+        fs::write(kit.join("fair").join("memory.json"), "{}").unwrap();
+        assert!(kit_has_memory_watchdog(&kit));
+        assert!(kit_has_memory_watchdog(&repo_assets().join("kit3")), "the bundled Activity Kit brings its own watchdog");
     }
 
     #[test]
