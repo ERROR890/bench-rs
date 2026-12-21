@@ -328,7 +328,9 @@ function Clear-OrphanBenchEtwSessions {
     }
     return $stopped
 }
-$snap = { Get-ChildItem -LiteralPath $pkg -Recurse -Force -File | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } | Sort-Object }
+# A game exe at a drive root (D:\) would scan the whole drive, and protected folders such as
+# D:\$RECYCLE.BIN throw PermissionDenied: skip the scan there (a fixed line, so the compare below still binds) and ignore unreadable folders.
+$snap = { if ([IO.Path]::GetPathRoot($pkg) -eq $pkg.TrimEnd('\') + '\') { return 'drive root: not scanned' }; Get-ChildItem -LiteralPath $pkg -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } | Sort-Object }
 $before = & $snap
 Get-Process $Proc -ErrorAction SilentlyContinue | Stop-Process -Force
 # A crashed game can take a while to go (crash dump): wait until none is left, so this run never

@@ -6136,7 +6136,7 @@ fn port_setup_script(source: &str) -> Result<String, String> {
     s = s.replace(target, "Set-Content -LiteralPath $env:DORA_BUILD_QUEUE");
     let rl_start = s.find("function Read-Line([string]$p)").ok_or_else(|| "Setup script Read-Line helper was not found.".to_string())?;
     let rl_end = s[rl_start..].find('\n').map(|i| rl_start + i + 1).unwrap_or(s.len());
-    s.replace_range(rl_start..rl_end, "function Read-Line([string]$p) { if ($p -match \"Continue anyway\\?\") { return \"y\" }; throw \"Setup needs attention: $p. Review the prerequisite above and retry.\" }\n");
+    s.replace_range(rl_start..rl_end, "function Read-Line([string]$p) { if ($p -match \"Continue anyway\\?\") { return \"y\" }; if ($p -match \"Press Enter to use .+, or type another folder\") { return \"\" }; throw \"Setup needs attention: $p. Review the prerequisite above and retry.\" }\n");
     if let Some(next_pos) = s.find("Write-Host '  Next:'") {
         s.truncate(next_pos);
     }
@@ -6790,6 +6790,16 @@ mod tests {
             }
             assert_eq!(archive.len(), on_disk, "{} has extra entries", zip_name);
         }
+    }
+
+    #[test]
+    fn ported_kit4_setup_accepts_the_default_work_folder() {
+        let source = fs::read_to_string(repo_assets().join("kit4").join("scripts").join("setup.ps1")).unwrap();
+        assert!(source.contains("Press Enter to use $BuildsDir, or type another folder"));
+        let ported = port_setup_script(&source).unwrap();
+        let read_line = ported.lines().find(|l| l.starts_with("function Read-Line(")).unwrap();
+        assert!(read_line.contains(r#"if ($p -match "Press Enter to use .+, or type another folder") { return "" }"#), "{}", read_line);
+        assert!(read_line.contains("throw \"Setup needs attention: $p."));
     }
 
     #[test]
