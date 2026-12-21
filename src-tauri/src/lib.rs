@@ -611,8 +611,25 @@ fn active_project<'a>(state: &'a Value) -> &'a Value {
     state["projects"].get(idx).unwrap_or(&state["projects"][0])
 }
 
+/// The kit folder of a project. With no root set (the default Standard Kit), this is the
+/// kit4 folder shipped next to bench-studio.exe in the release zip, used in place.
 fn project_root(project: &Value) -> PathBuf {
-    PathBuf::from(project.get("root").and_then(|v| v.as_str()).unwrap_or(""))
+    let root = project.get("root").and_then(|v| v.as_str()).unwrap_or("");
+    if root.trim().is_empty() {
+        return standard_kit_next_to_exe().unwrap_or_default();
+    }
+    PathBuf::from(root)
+}
+
+/// `<exe folder>\kit4` when it holds a kit (the release zip layout).
+fn standard_kit_next_to_exe() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    standard_kit_in(&exe_dir)
+}
+
+fn standard_kit_in(dir: &Path) -> Option<PathBuf> {
+    let kit = dir.join(STANDARD_KIT_DIR);
+    kit.join("Start-Bench.ps1").is_file().then_some(kit)
 }
 
 const RUN_GROWTH_LIMIT_GB: f64 = 20.0;
@@ -721,6 +738,8 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| cwd.clone());
+    // The release zip puts kit4\ and kit3\ right next to the exe.
+    candidates.push(exe_dir.clone());
     for base in [cwd, exe_dir] {
         let mut cursor = Some(base.as_path());
         for _ in 0..6 {
@@ -1174,6 +1193,10 @@ fn ensure_standard_kit_root_in(root: &Path, assets: &Path, kits_base: &Path) -> 
 fn sync_standard_kit_from_assets(assets: &Path, root: &Path) -> Result<(), String> {
     let src = assets.join(STANDARD_KIT_DIR);
     if !src.join("Start-Bench.ps1").is_file() { return Ok(()); }
+    // The kit next to the exe is used in place: never sync a folder onto itself.
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(&src), fs::canonicalize(root)) {
+        if a == b { return Ok(()); }
+    }
     sync_standard_kit_tree(&src, root)
 }
 
@@ -1198,8 +1221,9 @@ fn resolve_build_folder(project: &Value, slug: &str, exe_path: &str, folder_over
         return String::new();
     }
     let mut kit_roots: Vec<PathBuf> = Vec::new();
-    if let Some(root) = project.get("root").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-        kit_roots.push(PathBuf::from(root));
+    let root = project_root(project);
+    if !root.as_os_str().is_empty() {
+        kit_roots.push(root);
     }
     if let Some(kit3) = find_kit3_root(project) {
         kit_roots.push(kit3);
@@ -2853,7 +2877,7 @@ fn settings_data(state: &Value, project: &Value) -> Value {
     let kit_root = if kit3_kit {
         find_kit3_root(project).map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
     } else {
-        project.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        project_root(project).to_string_lossy().to_string()
     };
     let fields = [
         ("build_dir", "Build destination", "Build output folder"),
@@ -4611,6 +4635,9 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &
 }
 
 fn standard_setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: &[String]) -> String {
+    if root.as_os_str().is_empty() {
+        return "Standard Kit folder not found. Unzip the whole Dora Bench release and keep the kit4 folder next to the Dora Bench exe".to_string();
+    }
     let mut message = format!("Standard kit setup.ps1 was not found in {}", root.display());
     if !write_errors.is_empty() {
         message.push_str(&format!(". {}", write_errors.join(". ")));
@@ -6763,6 +6790,25 @@ mod tests {
             }
             assert_eq!(archive.len(), on_disk, "{} has extra entries", zip_name);
         }
+    }
+
+    #[test]
+    fn kit4_next_to_the_exe_is_used_in_place() {
+        let tmp = TestDir::new("kit4-in-place");
+        let release = tmp.path().join("Dora Bench");
+        assert!(standard_kit_in(&release).is_none());
+        let kit = release.join("kit4");
+        fs::create_dir_all(kit.join("scripts")).unwrap();
+        fs::write(kit.join("Start-Bench.ps1"), "# kit 4\n").unwrap();
+        fs::write(kit.join("scripts").join("setup.ps1"), "# setup\n").unwrap();
+        assert_eq!(standard_kit_in(&release), Some(kit.clone()));
+
+        // The exe folder is the assets root and the kit root at once: the sync is a no-op.
+        sync_standard_kit_from_assets(&release, &kit).unwrap();
+        assert_eq!(fs::read_to_string(kit.join("scripts").join("setup.ps1")).unwrap(), "# setup\n");
+
+        let message = standard_setup_missing_message(Path::new(""), None, &[]);
+        assert!(message.contains("kit4 folder next to the Dora Bench exe"));
     }
 
     #[test]
