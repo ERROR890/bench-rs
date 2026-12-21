@@ -1,8 +1,8 @@
 name: Release
 
-# Push a v* tag to test, build and publish a GitHub Release. The tag must match the version in
-# src-tauri/Cargo.toml and follow the release order in .githooks/check-tag-flow.sh.
-# Tags with a suffix (-beta, -rc1) are published as pre-releases.
+# Push a new release candidate tag (vX.Y.Z-rcN) to test, build and publish a GitHub pre-release.
+# Other tags publish nothing. The tag must match the version in src-tauri/Cargo.toml and follow
+# the release order in .githooks/check-tag-flow.sh, and must not already have a release.
 # Notes are docs/releases/<tag>.md, when it exists, followed by a changelog of the commits
 # since the previous tag (.github/changelog.sh), also attached as CHANGELOG.md.
 # Running the workflow by hand builds any branch into artifacts and publishes nothing.
@@ -10,7 +10,7 @@ name: Release
 "on":
   push:
     tags:
-      - "v*"
+      - "v[0-9]*-rc*"
   workflow_dispatch:
     inputs:
       branch:
@@ -57,6 +57,17 @@ jobs:
             exit 1
           fi
           sh .githooks/check-tag-flow.sh "$TAG"
+
+      - name: Only a new release candidate
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG already has a release. Bump the version and tag a new RC."
+            exit 1
+          fi
 
       - name: Tracked file guards
         env:
@@ -182,7 +193,5 @@ jobs:
           sh .github/changelog.sh "$TAG" >> notes.md
           cp notes.md dist/CHANGELOG.md
           { printf '\n## SHA-256\n\n```\n'; cat dist/SHA256SUMS.txt; printf '```\n'; } >> notes.md
-          flags=()
-          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" dist/* --verify-tag --title "Dora Bench $TAG" \
-            --notes-file notes.md "${flags[@]}"
+            --notes-file notes.md --prerelease
