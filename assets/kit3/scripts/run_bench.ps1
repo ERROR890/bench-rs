@@ -13,7 +13,8 @@ param(
     [string]$DataEnv = 'BENCH_DATA_DIR', [int]$WorldTimeout = 2400, [string]$Preload, [switch]$Mandatory,
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s', [string]$Rt = 'none',
     [string[]]$Restore = @(), [string]$RestoreWhy = 'found on an earlier run',   # switches already known to fail: their default from the start
-    [switch]$WipeShaderCache   # opt-in: clear the driver shader caches before pass 0 (locked files are skipped, never abort)
+    [switch]$WipeShaderCache,  # opt-in: clear the driver shader caches before pass 0 (locked files are skipped, never abort)
+    [ValidateSet(0, 1024, 2048)][int]$NvidiaHeapMb = 0   # NVIDIA DRS shader heap override via NPI: 0 = default/off, 1024 or 2048 MiB
 )
 . (Join-Path $PSScriptRoot '..\config.ps1')
 . (Join-Path $PSScriptRoot 'rt_profiles.ps1')
@@ -36,7 +37,16 @@ $restores = [System.Collections.Generic.List[object]]::new()
 $script:own = $false
 $script:deviceRemovedHits = 0
 $script:failFast = $false
-foreach ($r in $Restore) { if ($r) { $restored.Add($r); $restores.Add([ordered]@{ switch = $r; pass = 'all'; why = $RestoreWhy }) } }
+$script:compileRetries = 0
+function Reset-BenchAttemptState {
+    $restored.Clear()
+    $restores.Clear()
+    foreach ($r in $Restore) { if ($r) { $restored.Add($r); $restores.Add([ordered]@{ switch = $r; pass = 'all'; why = $RestoreWhy }) } }
+    $script:own = $false
+    $script:deviceRemovedHits = 0
+    $script:failFast = $false
+    $script:compileRetries = 0
+}
 function Pre {
     if ($Preload) {
         "$(Get-Date -Format HH:mm:ss) preload"
@@ -71,6 +81,119 @@ function Clear-ShaderCaches {
         }
     }
     "$(Get-Date -Format HH:mm:ss) shader cache wipe (-WipeShaderCache): $cleared file(s) cleared, $skipped skipped (locked)"
+}
+
+# NVIDIA DRS shader heap override (-NvidiaHeapMb 1024|2048), applied with NVIDIA Profile Inspector and the .nip
+# templates in <kit>\profiles (SettingID 0x001ABC0F = 1752079 = shader heap size in bytes). The templates target
+# the global Base Profile and are imported with -silentImport -mergeImport so only that setting changes (plain
+# -silentImport is Replace and would reset the Base Profile). heap_default.nip (value 0 = driver default) is always
+# imported in the finally block so the override never leaks to another build. Best effort: never fails the run.
+$script:nvidiaHeapProfilesDir = Join-Path $Kit 'profiles'
+$script:nvidiaHeapExe = $null
+$script:nvidiaHeapApplied = $false
+$script:nvidiaHeapAppliedMb = 0
+function Test-NvidiaGpuPresent {
+    $names = @()
+    try { $names = @(Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { "$($_.Name)" }) }
+    catch { try { $names = @(Get-WmiObject Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)" }) } catch { } }
+    if (@($names | Where-Object { $_ -match 'NVIDIA' }).Count -gt 0) { return $true }
+    # WMI unavailable/empty: nvidia-smi is another reliable sign of an NVIDIA GPU/driver.
+    return [bool](Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue)
+}
+function Find-NvidiaProfileInspector {
+    $candidates = @()
+    if ($env:BENCH_NPI_EXE) { $candidates += $env:BENCH_NPI_EXE }
+    $candidates += @(
+        (Join-Path $Kit 'tools\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit 'tools\NVIDIA Profile Inspector\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit 'tools\nvidiaProfileInspector\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit 'tools\NPI\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit '..\..\tools\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit '..\..\tools\nvidiaProfileInspector\nvidiaProfileInspector.exe'),
+        (Join-Path $PSScriptRoot '..\..\..\tools\nvidiaProfileInspector.exe')
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return (Resolve-Path -LiteralPath $c).Path }
+    }
+    $toolsDir = Join-Path $Kit 'tools'
+    if (Test-Path -LiteralPath $toolsDir -PathType Container) {
+        $found = Get-ChildItem -LiteralPath $toolsDir -Recurse -Filter 'nvidiaProfileInspector.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    $cmd = Get-Command 'nvidiaProfileInspector.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    return $null
+}
+function Invoke-NvidiaProfileImport {
+    param([string]$Exe, [string]$ProfilePath)
+    if (-not $Exe -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+        return [pscustomobject]@{ Ok = $false; Reason = 'nvidiaProfileInspector.exe not found' }
+    }
+    if (-not $ProfilePath -or -not (Test-Path -LiteralPath $ProfilePath -PathType Leaf)) {
+        return [pscustomobject]@{ Ok = $false; Reason = "profile not found: $ProfilePath" }
+    }
+    $res = Invoke-HiddenProcess -FilePath $Exe -Arguments @('-silentImport', '-mergeImport', $ProfilePath) -TimeoutMs 60000
+    if (-not $res) { return [pscustomobject]@{ Ok = $false; Reason = 'nvidiaProfileInspector.exe did not finish within 60 s' } }
+    if ($res.ExitCode -ne 0) {
+        $said = @(($res.StdOut -split "`r?`n"); ($res.StdErr -split "`r?`n")) | Where-Object { $_.Trim() } | Select-Object -First 1
+        $reason = "exit $($res.ExitCode)"
+        if ($said) { $reason += ": $($said.Trim())" }
+        return [pscustomobject]@{ Ok = $false; Reason = $reason }
+    }
+    return [pscustomobject]@{ Ok = $true; Reason = '' }
+}
+function Enable-NvidiaHeapOverride {
+    param([int]$HeapMb)
+    if ($HeapMb -eq 0) { return }   # default heap: nothing to override
+    if ($HeapMb -notin @(1024, 2048)) {
+        Write-Warning "NVIDIA heap override skipped: unsupported -NvidiaHeapMb $HeapMb (allowed: 0, 1024, 2048)."
+        return
+    }
+    $npi = Find-NvidiaProfileInspector
+    $hasNvidia = Test-NvidiaGpuPresent
+    if (-not $hasNvidia -or -not $npi) {
+        $why = @()
+        if (-not $hasNvidia) { $why += 'no NVIDIA GPU detected' }
+        if (-not $npi) { $why += 'nvidiaProfileInspector.exe not found' }
+        Write-Warning "NVIDIA heap override (-NvidiaHeapMb $HeapMb) skipped: $($why -join '; ')."
+        return
+    }
+    $profilePath = Join-Path $script:nvidiaHeapProfilesDir "heap_$HeapMb.nip"
+    if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
+        Write-Warning "NVIDIA heap override (-NvidiaHeapMb $HeapMb) skipped: profile not found: $profilePath"
+        return
+    }
+    $r = Invoke-NvidiaProfileImport -Exe $npi -ProfilePath $profilePath
+    if (-not $r.Ok) {
+        Write-Warning "NVIDIA heap override (-NvidiaHeapMb $HeapMb) skipped: import failed: $($r.Reason)"
+        return
+    }
+    $script:nvidiaHeapExe = $npi
+    $script:nvidiaHeapApplied = $true
+    $script:nvidiaHeapAppliedMb = $HeapMb
+    "$(Get-Date -Format HH:mm:ss) NVIDIA shader heap override: heap_$HeapMb.nip (${HeapMb} MiB) imported for this run"
+}
+function Test-NvidiaHeapRetryAvailable {
+    # One auto-retry to 2048 MB is possible only on an NVIDIA GPU with Profile Inspector and the 2048 template present.
+    try {
+        if (-not (Test-NvidiaGpuPresent)) { return $false }
+        if (-not (Find-NvidiaProfileInspector)) { return $false }
+        $retryProfile = Join-Path $script:nvidiaHeapProfilesDir 'heap_2048.nip'
+        return [bool](Test-Path -LiteralPath $retryProfile -PathType Leaf)
+    } catch { return $false }
+}
+function Restore-NvidiaHeapDefault {
+    if (-not $script:nvidiaHeapApplied) { return }
+    $script:nvidiaHeapApplied = $false
+    $script:nvidiaHeapAppliedMb = 0
+    $defaultPath = Join-Path $script:nvidiaHeapProfilesDir 'heap_default.nip'
+    try {
+        $r = Invoke-NvidiaProfileImport -Exe $script:nvidiaHeapExe -ProfilePath $defaultPath
+        if ($r.Ok) { "$(Get-Date -Format HH:mm:ss) NVIDIA shader heap override restored: heap_default.nip" }
+        else { Write-Warning "NVIDIA shader heap restore failed: $($r.Reason). Re-import $defaultPath with NVIDIA Profile Inspector." }
+    } catch {
+        Write-Warning "NVIDIA shader heap restore failed: $($_.Exception.Message). Re-import $defaultPath with NVIDIA Profile Inspector."
+    }
 }
 function Test-DeviceRemoved([object]$j) {
     if (-not $j -or -not $j.crashed) { return $false }
@@ -246,6 +369,9 @@ function Write-WarnOnlyAudit {
             runDir = "results\$Name"
             overall = $overall
             runStatus = 'COMPLETED'
+            heap_retry_used = [bool]$script:heapRetryUsed
+            applied_nvidia_heap_mb = [int]$script:nvidiaHeapAppliedMb
+            initial_exit_code = $script:initialExitCode
             gates = $gates
             parity = [ordered]@{ consoleValuesHeld = $parityHeld; findings = $findings; warnings = @($parityIssues) }
         }
@@ -258,6 +384,9 @@ function Write-WarnOnlyAudit {
             finishedUtc = $now
             gateOverall = $overall
             consoleValuesHeld = $parityHeld
+            heap_retry_used = [bool]$script:heapRetryUsed
+            applied_nvidia_heap_mb = [int]$script:nvidiaHeapAppliedMb
+            initial_exit_code = $script:initialExitCode
             warnings = @($warnLines)
             passes = $passRows
         }
@@ -271,8 +400,9 @@ function Write-WarnOnlyAudit {
 
 New-Item -ItemType Directory -Force $out | Out-Null
 $script:runStartedUtc = [DateTime]::UtcNow.ToString('o')
-"$(Get-Date -Format HH:mm:ss) START $Name (fair test: $Console console settings at 60 fps, shortcuts off; settings names $($prefixes -join ', '); ray tracing switch $Rt)"
 if ($Play -like '*_watch.ps1') { & $Play -Out $out; "$(Get-Date -Format HH:mm:ss) TEST DONE: $out"; return }
+function Invoke-BenchAttempt {
+"$(Get-Date -Format HH:mm:ss) START $Name (fair test: $Console console settings at 60 fps, shortcuts off; settings names $($prefixes -join ', '); ray tracing switch $Rt)"
 if ($WipeShaderCache) { "$(Get-Date -Format HH:mm:ss) wiping shader caches (-WipeShaderCache)"; Clear-ShaderCaches }
 if (-not $script:failFast) { Pre }
 if (-not $script:failFast) { Pass $srcPro 'prologue-warm' 180 60 }
@@ -321,3 +451,40 @@ foreach ($t in 'prologue', 'openworld') { & (Join-Path $PSScriptRoot 'sheet.ps1'
     if ($r) { "$_ rt=$($r.ray_tracing) world=$($r.reached_world) avg=$($r.avg_fps) max=$($r.max_fps) freezes=$($r.freezes) crashed=$($r.crashed) p99=$($r.p99_ms) ms frames=$($r.frame_time_source) vram=$($r.vram_peak_mb) MB" } }
 
 "$(Get-Date -Format HH:mm:ss) TEST DONE: $out"
+}
+$script:heapRetryUsed = $false
+$script:initialExitCode = $null
+$attempt = 0
+$attemptHeap = $NvidiaHeapMb
+$heapPreapplied = $false
+try {
+    while ($attempt -lt 2) {
+        $attempt++
+        Reset-BenchAttemptState
+        if (-not $heapPreapplied) { Enable-NvidiaHeapOverride -HeapMb $attemptHeap }
+        $heapPreapplied = $false
+        $attemptExitCode = 0
+        $attemptError = $null
+        try {
+            Invoke-BenchAttempt
+        } catch {
+            $attemptError = $_
+            $attemptExitCode = if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } else { 1 }
+        }
+        if (-not $attemptError) { break }
+        if ($script:heapRetryUsed -or $NvidiaHeapMb -ge 2048 -or -not (Test-NvidiaHeapRetryAvailable)) { throw $attemptError }
+        # Strictly one auto-retry per build: apply 2048 MB before rerunning, and only rerun if it took effect.
+        Enable-NvidiaHeapOverride -HeapMb 2048
+        if ($script:nvidiaHeapAppliedMb -ne 2048) {
+            Write-Warning "NVIDIA shader heap auto-retry skipped: heap_2048.nip could not be applied."
+            throw $attemptError
+        }
+        $script:heapRetryUsed = $true
+        $script:initialExitCode = $attemptExitCode
+        Write-Warning "Build run failed (exit $attemptExitCode); retrying this build once with a 2048 MB heap (NVIDIA shader heap override; initial -NvidiaHeapMb $NvidiaHeapMb)."
+        $attemptHeap = 2048
+        $heapPreapplied = $true
+    }
+} finally {
+    Restore-NvidiaHeapDefault
+}

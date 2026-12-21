@@ -201,6 +201,7 @@
         return res;
       },
       add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
+      save_build_settings: async (slug, payload) => await tauriInvoke("save_build_settings", { slug, payload }),
       catalog_rows: async () => await tauriInvoke("list_catalog_rows"),
       add_catalog_rows: async (slugs, queue) => await tauriInvoke("add_catalog_rows", { slugs, queue }),
       enqueue_build: async (slug) => await tauriInvoke("enqueue_build", { slug }),
@@ -743,10 +744,78 @@
     }
   }
 
+  function nvidiaHeapSelectValue(raw) {
+    if (raw === null || raw === undefined || raw === "") return "";
+    const mb = Number(raw);
+    return mb === 1024 || mb === 2048 ? String(mb) : "";
+  }
+
+  function nvidiaHeapPayloadValue(raw) {
+    const text = String(raw ?? "");
+    if (text === "1024") return 1024;
+    if (text === "2048") return 2048;
+    return null;
+  }
+
+  function selectedBuildCardForConfig() {
+    const builds = Array.isArray(state && state.builds) ? state.builds : [];
+    return builds.find((card) => card && card.slug === selectedBuildSlug) || null;
+  }
+
+  function renderBuildConfigPanel() {
+    const card = selectedBuildCardForConfig();
+    const heapValue = nvidiaHeapSelectValue(card ? card.nvidia_heap_mb : null);
+    const target = card ? (card.name || card.slug) : "No build selected";
+    const targetMeta = card ? card.slug : "Select an added build row in the catalog.";
+    return `<div class="build-config-head">
+        <h2>Build Configuration</h2>
+        <span class="build-config-target" title="${esc(targetMeta)}">${esc(target)}</span>
+      </div>
+      <div class="build-config-field">
+        <label class="field-label" for="buildNvidiaHeap" title="NVIDIA driver heap offer used when this build runs">NVIDIA Heap Profile</label>
+        <div class="select-wrap build-config-select">
+          <select id="buildNvidiaHeap" ${card ? "" : "disabled"} aria-label="NVIDIA Heap Profile" title="NVIDIA driver heap offer for the selected build">
+            <option value="" ${heapValue === "" ? "selected" : ""}>Default</option>
+            <option value="1024" ${heapValue === "1024" ? "selected" : ""}>1024 MB</option>
+            <option value="2048" ${heapValue === "2048" ? "selected" : ""}>2048 MB</option>
+          </select>
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+      </div>`;
+  }
+
+  function wireBuildConfigPanel() {
+    const panel = $("#buildConfigPanel");
+    if (!panel) return;
+    panel.innerHTML = renderBuildConfigPanel();
+    const select = $("#buildNvidiaHeap", panel);
+    if (select) {
+      select.dataset.previous = select.value;
+      select.onfocus = () => { select.dataset.previous = select.value; };
+      select.onchange = async () => {
+        const slug = selectedBuildSlug;
+        if (!slug) return;
+        const previous = select.dataset.previous || select.value;
+        const next = select.value;
+        select.disabled = true;
+        const result = await call("save_build_settings", slug, { nvidia_heap_mb: nvidiaHeapPayloadValue(next) });
+        if (!result || result.ok === false) {
+          select.value = previous;
+          select.dataset.previous = previous;
+          select.disabled = false;
+          return;
+        }
+        select.dataset.previous = next;
+        if (!result.state) await refreshState();
+      };
+    }
+  }
+
   function renderBuilds() {
     const total = catalogMergedRows().length;
     return `<div class="view builds-view">
       <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
+      <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
       <div class="glass-card catalog-card" id="catalogPanel">
         <div class="builds-head catalog-head">
           <h2>Build Catalog</h2><span class="build-count" id="catalogCount">${catalogFilteredRows().length}/${total}</span>
@@ -789,8 +858,10 @@
         $$("tr[data-build-row]", $("#viewRoot")).forEach((other) => {
           other.classList.toggle("selected", other.dataset.buildRow === selectedBuildSlug);
         });
+        wireBuildConfigPanel();
       };
     });
+    wireBuildConfigPanel();
     const run = $("#runSelectedBuild");
     if (run) run.onclick = () => {
       if (!selectedBuildSlug) {
@@ -1027,6 +1098,208 @@
 
   const runHasData = (run) => Boolean(run && (run.hasScreen || run.hasSummary));
 
+  // Optional heap auto-retry fields from newer backends. Old result JSON lacks them.
+  const HEAP_RETRY_BADGE = "2048 MB heap needed (auto-retried)";
+  const HEAP_RETRY_OK_NOTE = "Initial run failed; retry succeeded with 2048 MB heap.";
+  const HEAP_RETRY_FAILED_NOTE = "Retried with 2048 MB heap (failed)";
+
+  function heapRetrySources(run) {
+    const list = [];
+    const add = (value) => {
+      if (value && typeof value === "object" && !Array.isArray(value)) list.push(value);
+    };
+    add(run);
+    const screen = run && run.screen;
+    add(screen);
+    for (const key of ["results", "settings", "summary", "runSummary", "run_summary", "runInfo", "run_info", "heapRetry", "heap_retry", "retry", "meta", "metadata", "result"]) {
+      add(screen && screen[key]);
+    }
+    for (const key of ["summary", "runSummary", "run_summary", "runInfo", "run_info", "result", "heapRetry", "heap_retry", "retry", "meta", "metadata"]) {
+      add(run && run[key]);
+    }
+    return list;
+  }
+
+  function heapRetryValue(run, names) {
+    const sources = heapRetrySources(run);
+    const nested = [];
+    for (const obj of sources) {
+      for (const key of ["heapRetry", "heap_retry", "autoRetry", "auto_retry", "retry"]) {
+        const value = obj[key];
+        if (value && typeof value === "object" && !Array.isArray(value)) nested.push(value);
+      }
+    }
+    for (const obj of sources.concat(nested)) {
+      for (const name of names) {
+        if (!Object.prototype.hasOwnProperty.call(obj, name)) continue;
+        const value = obj[name];
+        if (value !== undefined && value !== null) return value;
+      }
+    }
+    return undefined;
+  }
+
+  function heapRetryBool(value) {
+    if (value === true || value === false) return value;
+    if (typeof value === "string") {
+      const text = value.trim().toLowerCase();
+      if (text === "true" || text === "yes" || text === "1") return true;
+      if (text === "false" || text === "no" || text === "0") return false;
+    }
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return null;
+  }
+
+  function heapRetryMarkedAuto(run) {
+    const flagNames = [
+      "auto_retry", "autoRetry", "auto_retry_used", "autoRetryUsed",
+      "is_auto_retry", "isAutoRetry", "auto_retried", "autoRetried",
+      "initial_run_failed", "initialRunFailed", "first_attempt_failed", "firstAttemptFailed",
+      "retried_after_failure", "retriedAfterFailure",
+    ];
+    for (const name of flagNames) {
+      if (heapRetryBool(heapRetryValue(run, [name])) === true) return true;
+    }
+    const reasonNames = [
+      "retry_reason", "retryReason", "heap_retry_reason", "heapRetryReason",
+      "retry_cause", "retryCause", "auto_retry_reason", "autoRetryReason",
+    ];
+    for (const name of reasonNames) {
+      const value = heapRetryValue(run, [name]);
+      if (typeof value === "string" && /heap|2048|nvidia|auto/i.test(value)) return true;
+    }
+    const modeNames = ["retry_mode", "retryMode", "retry_kind", "retryKind", "retry_type", "retryType"];
+    for (const name of modeNames) {
+      const value = heapRetryValue(run, [name]);
+      if (typeof value === "string" && /auto|heap/i.test(value)) return true;
+    }
+    for (const name of ["heap_retry_attempt", "heapRetryAttempt"]) {
+      const attempt = Number(heapRetryValue(run, [name]));
+      if (Number.isFinite(attempt) && attempt > 0) return true;
+    }
+    for (const name of ["heap_retry_count", "heapRetryCount", "auto_retry_count", "autoRetryCount"]) {
+      const count = Number(heapRetryValue(run, [name]));
+      if (Number.isFinite(count) && count > 0) return true;
+    }
+    return false;
+  }
+
+  function heapRetryStatusIsFailure(text) {
+    const s = String(text ?? "").trim().toUpperCase();
+    if (!s) return false;
+    return /(^|[^A-Z])(FAIL|FAILED|FAILURE|CRASHED|CRASH|CANCELLED|CANCELED|ERROR|TIMEOUT|TIMED_OUT|ABORTED|REJECTED|KILLED)([^A-Z]|$)/.test(s);
+  }
+
+  function heapRetryStatusIsSuccess(text) {
+    const s = String(text ?? "").trim().toUpperCase();
+    if (!s) return false;
+    return /(^|[^A-Z])(SUCCESS|SUCCEEDED|SUCCESSFUL|PASS|PASSED|OK|COMPLETED|COMPLETE)([^A-Z]|$)/.test(s);
+  }
+
+  function heapRetryExitIsFailure(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    if (!Number.isFinite(n)) return null;
+    return n !== 0;
+  }
+
+  function heapRetryExplicitOutcome(run) {
+    const boolKeys = [
+      "heap_retry_succeeded", "heapRetrySucceeded",
+      "heap_retry_success", "heapRetrySuccess",
+      "heap_retry_ok", "heapRetryOk",
+      "retry_succeeded", "retrySucceeded",
+      "retry_success", "retrySuccess",
+      "retry_ok", "retryOk",
+    ];
+    for (const key of boolKeys) {
+      const flag = heapRetryBool(heapRetryValue(run, [key]));
+      if (flag !== null) return flag ? "success" : "failure";
+    }
+    const outcomeKeys = [
+      "heap_retry_outcome", "heapRetryOutcome",
+      "heap_retry_result", "heapRetryResult",
+      "heap_retry_status", "heapRetryStatus",
+      "retry_outcome", "retryOutcome",
+      "retry_status", "retryStatus",
+    ];
+    for (const key of outcomeKeys) {
+      const value = heapRetryValue(run, [key]);
+      if (typeof value !== "string") continue;
+      if (heapRetryStatusIsFailure(value)) return "failure";
+      if (heapRetryStatusIsSuccess(value)) return "success";
+    }
+    const exitKeys = ["heap_retry_exit_code", "heapRetryExitCode", "retry_exit_code", "retryExitCode"];
+    for (const key of exitKeys) {
+      const failed = heapRetryExitIsFailure(heapRetryValue(run, [key]));
+      if (failed !== null) return failed ? "failure" : "success";
+    }
+    return "";
+  }
+
+  function heapRetryHasFailureStatus(run) {
+    const sources = heapRetrySources(run);
+    const statusKeys = [
+      "overallStatus", "overall_status", "runStatus", "run_status",
+      "resultStatus", "result_status", "outcomeStatus", "outcome_status",
+      "attemptStatus", "attempt_status", "status",
+    ];
+    for (const obj of sources) {
+      for (const key of statusKeys) {
+        const value = obj[key];
+        if (typeof value === "string" && heapRetryStatusIsFailure(value)) return true;
+      }
+    }
+    for (const row of runPassRows(run)) {
+      if (row && typeof row.status === "string" && heapRetryStatusIsFailure(row.status)) return true;
+    }
+    const exitKeys = [
+      "exit_code", "exitCode", "process_exit_code", "processExitCode",
+      "runner_exit_code", "runnerExitCode", "heap_retry_exit_code", "heapRetryExitCode",
+    ];
+    for (const obj of sources) {
+      for (const key of exitKeys) {
+        if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+        if (heapRetryExitIsFailure(obj[key]) === true) return true;
+      }
+    }
+    return false;
+  }
+
+  function heapRetryInfo(run) {
+    if (!run) return null;
+    const used = heapRetryBool(heapRetryValue(run, ["heap_retry_used", "heapRetryUsed"]));
+    const heapMb = toNum(heapRetryValue(run, ["applied_nvidia_heap_mb", "appliedNvidiaHeapMb"]));
+    let retried = false;
+    if (used === true) retried = true;
+    else if (used === false) retried = false; // explicitly manual result, never relabel it
+    else if (heapMb === 2048 && heapRetryMarkedAuto(run)) retried = true;
+    if (!retried) return null;
+    const explicit = heapRetryExplicitOutcome(run);
+    const failed = explicit ? explicit === "failure" : heapRetryHasFailureStatus(run);
+    return {
+      label: HEAP_RETRY_BADGE,
+      subtitle: failed ? HEAP_RETRY_FAILED_NOTE : HEAP_RETRY_OK_NOTE,
+      failed,
+    };
+  }
+
+  function heapRetryNotice(run) {
+    const info = heapRetryInfo(run);
+    if (!info) return "";
+    return `<div class="heap-retry-note">
+        <span class="pill heap-retry-pill" title="${esc(info.subtitle)}">${esc(info.label)}</span>
+        <span class="heap-retry-sub">${esc(info.subtitle)}</span>
+      </div>`;
+  }
+
+  function heapRetryRankNote(run) {
+    const info = heapRetryInfo(run);
+    if (!info) return "";
+    return `<div class="rank-sub heap-retry-rank" title="${esc(info.subtitle)}"><span class="pill heap-retry-pill">${esc(info.label)}</span></div>`;
+  }
+
   function runTime(run) {
     const stored = Date.parse(run.date || "");
     return Number.isFinite(stored) ? stored : toNum(run.timestamp);
@@ -1234,7 +1507,7 @@
               <td class="num mono">${esc(oneDecimal(run.low01Fps))}</td>
               <td class="num mono">${esc(frameTime)}</td>
               <td class="num mono">${rankDelta(run, top)}</td>
-              <td>${pill(run.status || "-", runStatusClass(run))}<div class="rank-sub mono">${esc(runDateText(run) || "no date")}</div></td>
+              <td>${pill(run.status || "-", runStatusClass(run))}<div class="rank-sub mono">${esc(runDateText(run) || "no date")}</div>${heapRetryRankNote(run)}</td>
               <td class="row-actions" data-run-actions>
                 <button class="btn btn-sm" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
                 <button class="icon-btn" data-run-folder="${esc(run.id)}" aria-label="Show ZIP in folder" ${zipButtonAttrs(run, "Show in folder")}>${FOLDER_ICON}</button>
@@ -1309,7 +1582,7 @@
         ? "No results screen or pass summary could be read from this ZIP."
         : `${NO_ZIP} at ${run.importPath || "the imported path"}. It was moved or deleted, so this run has no metrics to show.`;
       return `<div class="glass-card">
-        <div class="section-head"><h2>${esc(run.label || "Run")}</h2>${pill(run.status || "-", runStatusClass(run))}</div>
+        <div class="section-head"><h2>${esc(run.label || "Run")}</h2><div class="run-head-side">${heapRetryNotice(run)}${pill(run.status || "-", runStatusClass(run))}</div></div>
         <div class="empty-state">${esc(reason)}</div>
       </div>`;
     }
@@ -1341,7 +1614,10 @@
         <div class="section-head" style="justify-content:space-between;">
           <div><h2>${esc(screen.runId || run.label || "Benchmark Result")}</h2>
           <span class="hint">${esc(hint)}</span></div>
-          <div class="run-head-side">${pill(run.status || "-", runStatusClass(run))}<button class="link-btn" id="jumpToRanking">Jump to ranking</button></div>
+          <div class="run-head-side">
+            ${heapRetryNotice(run)}
+            <div class="run-head-controls">${pill(run.status || "-", runStatusClass(run))}<button class="link-btn" id="jumpToRanking">Jump to ranking</button></div>
+          </div>
         </div>
         <div class="results-tabs">${tabs}</div>
         <div class="results-grid">

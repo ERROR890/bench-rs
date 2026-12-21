@@ -860,7 +860,13 @@ code { font-size: 12px; }
 .run-picker { flex: 1 1 380px; min-width: 0; }
 .run-picker .select-wrap select { font-size: 14px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; }
 .results-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.run-head-side { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.run-head-side { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; flex-shrink: 0; }
+.run-head-controls { display: inline-flex; align-items: center; gap: 8px; }
+.heap-retry-note { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; text-align: right; }
+.heap-retry-pill { background: rgba(245, 158, 11, 0.10); color: #FCD34D; border: 1px solid rgba(245, 158, 11, 0.32); letter-spacing: 0; }
+.heap-retry-sub { font-size: 11.5px; color: var(--muted); white-space: normal; }
+.heap-retry-rank { white-space: normal; margin-top: 5px; }
+.heap-retry-rank .pill { white-space: normal; text-align: left; }
 
 /* Results: comparison / ranking table */
 .rank-card { scroll-margin-top: 92px; }
@@ -1185,6 +1191,45 @@ html, body { background-color: #070a0f !important; }
 
 /* Builds page: single full-height catalog list */
 .builds-view .catalog-card { flex: 1 1 auto; min-height: 0; }
+.build-config-card {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 12px;
+}
+.build-config-head {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+}
+.build-config-head h2 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.build-config-target {
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.build-config-field {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.build-config-field .field-label { margin: 0; white-space: nowrap; }
+.build-config-select { flex: 0 0 132px; }
+.build-config-select select:disabled { opacity: 0.55; cursor: not-allowed; }
 .catalog-controls .btn { padding: 5px 9px; font-size: 12px; }
 .build-table.catalog-table th:nth-child(1) { width: 34px; }
 .build-table.catalog-table th:nth-child(2) { width: 22%; }

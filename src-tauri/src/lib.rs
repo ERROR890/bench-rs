@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -322,6 +323,142 @@ fn normalize_profile(value: &str) -> String {
     } else {
         "series-s".to_string()
     }
+}
+
+/// Per-build configuration persisted in projects.json (run_queue items,
+/// local_builds items and build_registry records).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct BuildConfig {
+    /// NVIDIA shader heap size in MB for this build: Default (None), 1024 or 2048.
+    #[serde(default)]
+    nvidia_heap_mb: Option<u32>,
+}
+
+fn normalize_nvidia_heap_mb(value: Option<u32>) -> Option<u32> {
+    match value {
+        Some(1024) => Some(1024),
+        Some(2048) => Some(2048),
+        _ => None,
+    }
+}
+
+impl BuildConfig {
+    fn sanitized(mut self) -> Self {
+        self.nvidia_heap_mb = normalize_nvidia_heap_mb(self.nvidia_heap_mb);
+        self
+    }
+}
+
+fn json_u32(value: Option<&Value>) -> Option<u32> {
+    match value? {
+        Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+/// Reads the per-build key directly from a JSON container. Returns None when
+/// the key is absent (legacy config), Some(None) for an explicit default.
+fn extract_nvidia_heap_mb(container: &Value) -> Option<Option<u32>> {
+    for key in ["nvidia_heap_mb", "nvidiaHeapMb"] {
+        if let Some(value) = container.get(key) {
+            if value.is_null() {
+                return Some(None);
+            }
+            return Some(normalize_nvidia_heap_mb(json_u32(Some(value))));
+        }
+    }
+    None
+}
+
+fn build_config_from_value(container: &Value) -> BuildConfig {
+    let mut config: BuildConfig = serde_json::from_value(container.clone()).unwrap_or_default();
+    if let Some(value) = extract_nvidia_heap_mb(container) {
+        config.nvidia_heap_mb = value;
+    } else if let Some(profile) = container.get("bench_profile").or_else(|| container.get("benchProfile")) {
+        if let Some(value) = extract_nvidia_heap_mb(profile) {
+            config.nvidia_heap_mb = value;
+        }
+    }
+    config.sanitized()
+}
+
+fn resolve_build_config(project: &Value, item: &Value, slug: &str) -> BuildConfig {
+    if let Some(value) = extract_nvidia_heap_mb(item) {
+        return BuildConfig { nvidia_heap_mb: value };
+    }
+    if let Some(record) = project.get("build_registry").and_then(|v| v.get(slug)) {
+        if let Some(value) = extract_nvidia_heap_mb(record) {
+            return BuildConfig { nvidia_heap_mb: value };
+        }
+        if let Some(profile) = record.get("bench_profile").or_else(|| record.get("benchProfile")) {
+            if let Some(value) = extract_nvidia_heap_mb(profile) {
+                return BuildConfig { nvidia_heap_mb: value };
+            }
+        }
+    }
+    if let Some(profile) = item.get("bench_profile").or_else(|| item.get("benchProfile"))
+        .or_else(|| project.get("bench_profile"))
+        .or_else(|| project.get("benchProfile"))
+    {
+        if let Some(value) = extract_nvidia_heap_mb(profile) {
+            return BuildConfig { nvidia_heap_mb: value };
+        }
+    }
+    BuildConfig::default()
+}
+
+/// Writes a per-build configuration onto matching queue/local entries and the
+/// project's build_registry record. Returns true when at least one record was updated.
+fn write_build_config_to_state(state: &mut Value, idx: usize, slug: &str, config: &BuildConfig) -> bool {
+    let Some(project) = state.get_mut("projects").and_then(|v| v.get_mut(idx)) else {
+        return false;
+    };
+    let heap = normalize_nvidia_heap_mb(config.nvidia_heap_mb);
+    let matches = |entry: &Value| entry.get("slug").and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case(slug))
+        .unwrap_or(false);
+    let mut changed = false;
+    for key in ["run_queue", "local_builds"] {
+        if let Some(entries) = project.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for entry in entries.iter_mut() {
+                if matches(entry) {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("nvidia_heap_mb".to_string(), json!(heap));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if !project.get("build_registry").map(|v| v.is_object()).unwrap_or(false) {
+        project["build_registry"] = json!({});
+    }
+    if let Some(registry) = project.get_mut("build_registry").and_then(|v| v.as_object_mut()) {
+        let registry_key = registry.keys().find(|k| k.eq_ignore_ascii_case(slug)).cloned()
+            .unwrap_or_else(|| slug.to_string());
+        let record = registry.entry(registry_key).or_insert_with(|| json!({"slug": slug}));
+        if let Some(obj) = record.as_object_mut() {
+            obj.insert("nvidia_heap_mb".to_string(), json!(heap));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Appends the runner's NVIDIA heap option when a valid heap size is configured.
+fn append_nvidia_heap_args(args: &mut Vec<String>, nvidia_heap_mb: Option<u32>) {
+    if let Some(mb) = normalize_nvidia_heap_mb(nvidia_heap_mb) {
+        args.push("-NvidiaHeapMb".to_string());
+        args.push(mb.to_string());
+    }
+}
+
+/// Builds the runner CLI arguments for a selected build, preserving -Only.
+fn runner_args_for_build(slug: &str, nvidia_heap_mb: Option<u32>) -> Vec<String> {
+    let mut args = vec!["-Only".to_string(), slug.to_string()];
+    append_nvidia_heap_args(&mut args, nvidia_heap_mb);
+    args
 }
 
 fn read_state() -> Value {
@@ -856,7 +993,7 @@ fn project_builds(project: &Value) -> Vec<Value> {
     let mut seen: HashSet<String> = HashSet::new();
     let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let mut add_card = |seen: &mut HashSet<String>, slug: &str, name: &str, revision: &str, exe_path: &str, status: &str, status_class: &str,
-                        queued: bool, queue_id: &str, folder_override: &str| {
+                        queued: bool, queue_id: &str, folder_override: &str, nvidia_heap_mb: Option<u32>| {
         if slug.is_empty() || !seen.insert(slug.to_string()) { return; }
         let folder = resolve_build_folder(project, slug, exe_path, folder_override);
         let folder_available = !folder.is_empty();
@@ -882,6 +1019,7 @@ fn project_builds(project: &Value) -> Vec<Value> {
             "queueItem": queue_id,
             "blocked": blocked,
             "unsafeReason": unsafe_reason_text,
+            "nvidia_heap_mb": nvidia_heap_mb,
         }));
     };
     for item in &queue {
@@ -917,7 +1055,8 @@ fn project_builds(project: &Value) -> Vec<Value> {
                 status_class = "not-built";
             }
         }
-        add_card(&mut seen, slug, name, &revision, &exe_path, status, status_class, true, qid, "");
+        let heap = resolve_build_config(project, item, slug).nvidia_heap_mb;
+        add_card(&mut seen, slug, name, &revision, &exe_path, status, status_class, true, qid, "", heap);
     }
     for local in project.get("local_builds").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
         let slug = local.get("slug").and_then(|v| v.as_str()).unwrap_or("");
@@ -925,9 +1064,10 @@ fn project_builds(project: &Value) -> Vec<Value> {
         let rev = local.get("version").or_else(|| local.get("commit")).and_then(|v| v.as_str()).unwrap_or("local");
         let exe = local.get("exe").and_then(|v| v.as_str()).unwrap_or("");
         let queued_item = queue.iter().find(|q| q.get("slug").and_then(|v| v.as_str()) == Some(slug));
+        let heap = resolve_build_config(project, &local, slug).nvidia_heap_mb;
         add_card(&mut seen, slug, name, rev, exe, "LOCAL", "local", queued_item.is_some(),
                  queued_item.and_then(|q| q.get("id")).and_then(|v| v.as_str()).unwrap_or(""),
-                 local.get("root").and_then(|v| v.as_str()).unwrap_or(""));
+                 local.get("root").and_then(|v| v.as_str()).unwrap_or(""), heap);
     }
     if work.is_dir() {
         if let Ok(entries) = fs::read_dir(work.join("build-info")) {
@@ -954,9 +1094,10 @@ fn project_builds(project: &Value) -> Vec<Value> {
                             let name = info.get("display").and_then(|v| v.as_str()).unwrap_or(&slug);
                             let rev = info.get("version").and_then(|v| v.as_str()).unwrap_or("latest");
                             let has_exe = !exe_path.is_empty() && Path::new(&exe_path).is_file();
+                            let heap = resolve_build_config(project, &json!({"slug": slug}), &slug).nvidia_heap_mb;
                             add_card(&mut seen, &slug, name, rev, &exe_path,
                                      if has_exe { "INSTALLED" } else { "NOT_BUILT" },
-                                     if has_exe { "installed" } else { "not-built" }, false, "", "");
+                                     if has_exe { "installed" } else { "not-built" }, false, "", "", heap);
                         }
                     }
                 }
@@ -991,6 +1132,7 @@ fn queue_rows(project: &Value) -> Vec<Value> {
                 "status": status,
                 "lastResult": item.get("last_result").and_then(|v| v.as_str()).unwrap_or(""),
                 "paused": paused,
+                "nvidia_heap_mb": resolve_build_config(project, &item, item.get("slug").and_then(|v| v.as_str()).unwrap_or("")).nvidia_heap_mb,
             })
         }).collect()
 }
@@ -1169,6 +1311,88 @@ fn json_text(value: Option<&Value>) -> String {
     }
 }
 
+/// Retry metadata the PowerShell runner records in run_summary.json when an
+/// automatic NVIDIA heap retry happens. Old result JSON without these
+/// properties deserializes to defaults (no retry, no applied heap).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RunRetryMetadata {
+    /// True when the runner retried a failed build with an NVIDIA heap.
+    #[serde(default, alias = "heapRetryUsed")]
+    heap_retry_used: Option<bool>,
+    /// Heap size in MB that was actually applied for the successful retry.
+    #[serde(default, alias = "appliedNvidiaHeapMb")]
+    applied_nvidia_heap_mb: Option<u32>,
+    /// Exit code of the first attempt before the automatic retry.
+    #[serde(default, alias = "initialExitCode")]
+    initial_exit_code: Option<i32>,
+}
+
+impl RunRetryMetadata {
+    fn merge(&mut self, other: RunRetryMetadata) {
+        if self.heap_retry_used.is_none() {
+            self.heap_retry_used = other.heap_retry_used;
+        }
+        if self.applied_nvidia_heap_mb.is_none() {
+            self.applied_nvidia_heap_mb = other.applied_nvidia_heap_mb;
+        }
+        if self.initial_exit_code.is_none() {
+            self.initial_exit_code = other.initial_exit_code;
+        }
+    }
+
+    fn payload(&self) -> Value {
+        json!({
+            "heap_retry_used": self.heap_retry_used.unwrap_or(false),
+            "applied_nvidia_heap_mb": self.applied_nvidia_heap_mb,
+            "initial_exit_code": self.initial_exit_code,
+        })
+    }
+}
+
+fn json_bool(value: Option<&Value>) -> Option<bool> {
+    match value? {
+        Value::Bool(value) => Some(*value),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => number.as_i64().map(|value| value != 0),
+        _ => None,
+    }
+}
+
+fn json_i32(value: Option<&Value>) -> Option<i32> {
+    match value? {
+        Value::Number(number) => number.as_i64().and_then(|value| i32::try_from(value).ok()),
+        Value::String(text) => text.trim().parse::<i32>().ok(),
+        _ => None,
+    }
+}
+
+fn first_present<'a>(container: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| container.get(*key).filter(|value| !value.is_null()))
+}
+
+fn retry_metadata_from_container(container: &Value) -> RunRetryMetadata {
+    RunRetryMetadata {
+        heap_retry_used: json_bool(first_present(container, &["heap_retry_used", "heapRetryUsed"])),
+        applied_nvidia_heap_mb: json_u32(first_present(container, &["applied_nvidia_heap_mb", "appliedNvidiaHeapMb"]))
+            .filter(|mb| *mb > 0),
+        initial_exit_code: json_i32(first_present(container, &["initial_exit_code", "initialExitCode"])),
+    }
+}
+
+fn extract_retry_metadata(value: &Value) -> RunRetryMetadata {
+    let mut metadata = retry_metadata_from_container(value);
+    for key in ["run_summary", "runSummary", "summary", "metadata", "retry", "heap_retry", "heapRetry"] {
+        if let Some(inner) = value.get(key) {
+            metadata.merge(retry_metadata_from_container(inner));
+        }
+    }
+    metadata
+}
+
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
@@ -1229,6 +1453,7 @@ struct ResultZip {
     passes: Vec<PassData>,
     run: Value,
     run_summary: Value,
+    retry_metadata: RunRetryMetadata,
     run_info: Value,
     build_info: Value,
     pc_info: Value,
@@ -1239,6 +1464,25 @@ struct ResultZip {
 impl ResultZip {
     fn runtime_summaries(&self) -> impl Iterator<Item = &Value> {
         self.passes.iter().map(|p| &p.summary).chain(std::iter::once(&self.run))
+    }
+
+    /// Retry metadata gathered from every parsed result JSON in this ZIP or
+    /// results folder. Top-level metadata wins over nested copies.
+    fn retry_metadata(&self) -> RunRetryMetadata {
+        let mut metadata = self.retry_metadata.clone();
+        for source in [
+            &self.run_summary, &self.run, &self.summary, &self.screen,
+            &self.gate, &self.fair, &self.run_info, &self.build_info, &self.pc_info,
+        ] {
+            metadata.merge(extract_retry_metadata(source));
+        }
+        for pass in &self.passes {
+            metadata.merge(extract_retry_metadata(&pass.summary));
+        }
+        for metric in &self.metrics {
+            metadata.merge(extract_retry_metadata(metric));
+        }
+        metadata
     }
 }
 
@@ -1297,6 +1541,7 @@ fn order_result_passes(discovered: Vec<PassData>, run_summary: &Value) -> Vec<Pa
 }
 
 fn apply_result_json(data: &mut ResultZip, base: &str, val: Value, discovered: &mut Vec<PassData>, seen: &mut HashSet<String>) {
+    data.retry_metadata.merge(extract_retry_metadata(&val));
     let lower = base.to_ascii_lowercase();
     match lower.as_str() {
         "results_screen.json" => data.screen = val,
@@ -1610,7 +1855,7 @@ fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
     let gate_status = |key: &str| -> Value {
         data.gate.pointer(&format!("/gates/{}/status", key)).cloned().unwrap_or(Value::Null)
     };
-    json!({
+    let mut screen = json!({
         "runId": stem,
         "synthesized": true,
         "results": {
@@ -1634,7 +1879,15 @@ fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
             "Item 5": gate_status("Item5"),
             "consoleValuesHeld": data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool()),
         },
-    })
+    });
+    if let Some(obj) = screen.as_object_mut() {
+        if let Some(meta_obj) = data.retry_metadata().payload().as_object() {
+            for (key, value) in meta_obj {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    screen
 }
 
 /// One entry of `results.runs`: what the Results selector, detail view and ranking need for a readable ZIP.
@@ -1657,6 +1910,7 @@ fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value
     // Without a P99 the closest figure is the frame time of the 1% Low; the UI marks it as derived.
     let frame_time = p99.or_else(|| low1.filter(|fps| *fps > 0.0).map(|fps| round2(1000.0 / fps)));
     let zip_path = display_path(path);
+    let retry = data.retry_metadata();
     json!({
         "id": run_id,
         "label": stem,
@@ -1678,6 +1932,9 @@ fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value
         "low01Fps": json_num(screen.pointer("/results/0.1% Low FPS")),
         "frameTimeMs": frame_time,
         "frameTimeDerived": p99.is_none() && frame_time.is_some(),
+        "heap_retry_used": retry.heap_retry_used.unwrap_or(false),
+        "applied_nvidia_heap_mb": retry.applied_nvidia_heap_mb,
+        "initial_exit_code": retry.initial_exit_code,
         "screen": screen,
         "gateReceipt": if data.gate.is_null() { json!({}) } else { data.gate.clone() },
         "fair": if data.fair.is_null() { json!({}) } else { data.fair.clone() },
@@ -1713,6 +1970,9 @@ fn unavailable_run_entry(run_id: &str, path: &Path) -> Value {
         "low01Fps": null,
         "frameTimeMs": null,
         "frameTimeDerived": false,
+        "heap_retry_used": false,
+        "applied_nvidia_heap_mb": null,
+        "initial_exit_code": null,
         "screen": {},
         "gateReceipt": {},
         "fair": {},
@@ -1734,6 +1994,7 @@ fn results_data(project: &Value) -> Value {
     let mut screen_label = String::new();
     let mut latest_has_screen = false;
     let mut latest_gates = Value::Object(Default::default());
+    let mut latest_retry = RunRetryMetadata::default();
     let imports = project.get("imports").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     // newest last; process in order so latest screen/gate override
     for import in &imports {
@@ -1759,6 +2020,7 @@ fn results_data(project: &Value) -> Value {
         let crashed = summary.get("crashed").and_then(|v| v.as_bool()).unwrap_or(false);
         let gate_overall = data.gate.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let held = data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool());
+        let retry = data.retry_metadata();
         let row = json!({
             "label": label,
             "scope": "Imported",
@@ -1770,11 +2032,15 @@ fn results_data(project: &Value) -> Value {
             "ram": ram,
             "gateOverall": gate_overall,
             "consoleValuesHeld": held,
+            "heap_retry_used": retry.heap_retry_used.unwrap_or(false),
+            "applied_nvidia_heap_mb": retry.applied_nvidia_heap_mb,
+            "initial_exit_code": retry.initial_exit_code,
         });
         if seen_runs.insert(run_id.clone()) {
             runs.push(result_run_entry(&run_id, &p, &data, &row));
         }
         history.push(row);
+        latest_retry = retry;
         latest_label = label.clone();
         latest_has_screen = !data.screen.is_null();
         if !data.screen.is_null() || !data.gate.is_null() {
@@ -1797,6 +2063,9 @@ fn results_data(project: &Value) -> Value {
         "gateOverall": gate_overall,
         "consoleValuesHeld": latest_held,
         "gates": latest_gates,
+        "heap_retry_used": latest_retry.heap_retry_used.unwrap_or(false),
+        "applied_nvidia_heap_mb": latest_retry.applied_nvidia_heap_mb,
+        "initial_exit_code": latest_retry.initial_exit_code,
         "count": history.len(),
         "runs": runs,
     })
@@ -1832,6 +2101,7 @@ fn failed_runs(project: &Value) -> Vec<Value> {
         for code in ["4101", "0x887a0005", "0xc0000005"] {
             if blob.contains(code) { push_code(code.to_uppercase()); }
         }
+        let retry = extract_retry_metadata(&summary);
         rows.push(json!({
             "name": path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
             "path": path.to_string_lossy(),
@@ -1839,6 +2109,9 @@ fn failed_runs(project: &Value) -> Vec<Value> {
             "failureKind": summary.get("failureKind").and_then(|v| v.as_str()).unwrap_or("CANCELLED"),
             "reason": summary.get("stopReason").and_then(|v| v.as_str()).unwrap_or(""),
             "codes": if codes.is_empty() { "-".to_string() } else { codes.join(", ") },
+            "heap_retry_used": retry.heap_retry_used.unwrap_or(false),
+            "applied_nvidia_heap_mb": retry.applied_nvidia_heap_mb,
+            "initial_exit_code": retry.initial_exit_code,
         }));
     }
     rows.sort_by(|a, b| b["name"].as_str().unwrap_or("").cmp(a["name"].as_str().unwrap_or("")));
@@ -2239,6 +2512,7 @@ fn add_catalog_rows(slugs: Vec<String>, queue: bool) -> Result<Value, String> {
                     "paused": false,
                     "status": "queued",
                     "last_result": "",
+                    "nvidia_heap_mb": resolve_build_config(&project, &json!({}), slug).nvidia_heap_mb,
                 });
                 if let Some(queue_items) = st["projects"][idx]["run_queue"].as_array_mut() {
                     queue_items.push(item);
@@ -2473,6 +2747,26 @@ fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<V
 }
 
 #[tauri::command]
+fn save_build_settings(slug: String, payload: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    let slug = slug.trim().to_string();
+    if slug.is_empty() {
+        return Ok(json!({"ok": false, "message": "Select a build first."}));
+    }
+    let config = build_config_from_value(&payload);
+    let mut st = read_state();
+    let idx = active_index(&st);
+    if !write_build_config_to_state(&mut st, idx, &slug, &config) {
+        return Ok(json!({"ok": false, "message": format!("Build not found: {}", slug)}));
+    }
+    write_state(&st)?;
+    let label = config.nvidia_heap_mb.map(|mb| format!("{} MB", mb)).unwrap_or_else(|| "Default".to_string());
+    let msg = format!("Build settings saved for {}: NVIDIA heap {}", slug, label);
+    let project = active_project(&st);
+    let state_data = full_state(project, &st, live_status(&state, project), &msg);
+    Ok(json!({"ok": true, "state": state_data, "message": msg}))
+}
+
+#[tauri::command]
 fn get_telemetry_enabled() -> Value {
     let st = read_state();
     json!({"ok": true, "enabled": telemetry_enabled(&st)})
@@ -2608,6 +2902,7 @@ fn add_builds_batch(text: String) -> Result<Value, String> {
                 "paused": false,
                 "status": "queued",
                 "last_result": "",
+                "nvidia_heap_mb": null,
             });
             if let Some(queue) = project["run_queue"].as_array_mut() {
                 queue.push(item);
@@ -2672,7 +2967,8 @@ fn import_local_build(path: String) -> Result<Value, String> {
     let item = json!({
         "id": next_id(), "slug": slug, "name": name, "revision": "local",
         "test_kit": kit, "source": "", "exe_path": exe.to_string_lossy(),
-        "paused": false, "status": "queued", "last_result": ""
+        "paused": false, "status": "queued", "last_result": "",
+        "nvidia_heap_mb": null
     });
     let idx2 = active_index(&st);
     if let Some(queue) = st["projects"][idx2]["run_queue"].as_array_mut() {
@@ -3235,6 +3531,34 @@ fn patch_start_bench_text(original: &str) -> Result<String, String> {
     Ok(updated)
 }
 
+/// Extends the installed Start-Bench.ps1 with the optional NVIDIA heap argument and
+/// forwards it to scripts/run_bench.ps1. Idempotent and anchor-based; unchanged files
+/// without the expected anchors are left alone.
+fn patch_start_bench_nvidia_heap_text(original: &str) -> String {
+    let normalized = original.replace("\r\n", "\n");
+    let mut text = normalized.clone();
+    let param_anchor = "    [string]$PresentMonPath = ''              # PresentMon override, validated by the Intel check; test hook\n)";
+    let param_replacement = "    [string]$PresentMonPath = '',             # PresentMon override, validated by the Intel check; test hook\n    [ValidateSet(0, 1024, 2048)][int]$NvidiaHeapMb = 0   # NVIDIA shader heap override in MiB: 0 = default\n)";
+    if text.contains(param_anchor) {
+        text = text.replacen(param_anchor, param_replacement, 1);
+    }
+    let env_anchor = "$env:BENCH_RUN_CODE = $Code\n";
+    let env_replacement = "$env:BENCH_RUN_CODE = $Code\nif ($NvidiaHeapMb -gt 0) { $env:BENCH_NVIDIA_HEAP_MB = [string]$NvidiaHeapMb }\n";
+    if !text.contains("BENCH_NVIDIA_HEAP_MB") && text.contains(env_anchor) {
+        text = text.replacen(env_anchor, env_replacement, 1);
+    }
+    let hashtable_anchor = "        $a = @{ Name = $next.Name; Play = (Resolve-Kit $f[1]); Proc = $f[2]; WorldTimeout = [int]$f[5]; Console = $next.Console }\n";
+    let hashtable_replacement = "        $nvHeapMb = if ($NvidiaHeapMb -gt 0) { [int]$NvidiaHeapMb } elseif ($env:BENCH_NVIDIA_HEAP_MB) { [int]$env:BENCH_NVIDIA_HEAP_MB } else { 0 }\n        $a = @{ Name = $next.Name; Play = (Resolve-Kit $f[1]); Proc = $f[2]; WorldTimeout = [int]$f[5]; Console = $next.Console; NvidiaHeapMb = $nvHeapMb }\n";
+    if text.contains(hashtable_anchor) {
+        text = text.replacen(hashtable_anchor, hashtable_replacement, 1);
+    }
+    if original.contains("\r\n") {
+        text.replace('\n', "\r\n")
+    } else {
+        text
+    }
+}
+
 fn kit3_wrapper_script() -> String {
     let mut script = String::new();
     script.push_str("param(\n    [string]$Runner = '',\n    [string]$KitRoot = '',\n    [Parameter(ValueFromRemainingArguments=$true)]\n    [string[]]$RunnerArgs = @()\n)\n$ErrorActionPreference = 'Continue'\n");
@@ -3498,7 +3822,7 @@ fn repair_activity_kit_scripts(root: &Path) {
         let mut text = original.replace("SetConsoleMode(h, m & ~0x0040)", "SetConsoleMode(h, m & ~0x40u)");
         match patch_start_bench_text(&text) {
             Ok(updated) => {
-                text = updated;
+                text = patch_start_bench_nvidia_heap_text(&updated);
                 if script_has_permission_reset(&start_bench) || text_has_permission_reset(&text) {
                     eprintln!("[permission-reset] Start-Bench.ps1: script patch active ({})", start_bench.display());
                 } else {
@@ -3655,6 +3979,7 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
         .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or("standard");
     let game_exe = project.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let bench_profile = resolve_bench_profile(&project, &item, &target_slug);
+    let build_config = resolve_build_config(&project, &item, &target_slug);
     let explicit_profile = bench_profile.as_ref()
         .and_then(|p| p.get("profile").or_else(|| p.get("kit_profile")).or_else(|| p.get("kitProfile")))
         .and_then(|v| v.as_str())
@@ -3714,7 +4039,9 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
             cmd.arg(&runner);
         }
         if !target_slug.is_empty() {
-            cmd.arg("-Only").arg(&target_slug);
+            let mut runner_args = vec!["-Only".to_string(), target_slug.clone()];
+            append_nvidia_heap_args(&mut runner_args, build_config.nvidia_heap_mb);
+            cmd.args(&runner_args);
         }
         if let Some(profile_key) = explicit_profile.as_deref() {
             cmd.env("BENCH_PROFILE", profile_key);
@@ -3726,6 +4053,9 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
            .env("BENCH_BUILD_SLUG", &target_slug)
            .env("BENCH_COMMIT_ID", &revision)
            .env("BENCH_EXTRA_ENV", studio_extra_env(&extra_existing));
+        if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
+            cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
+        }
         if let Some(build_dir) = project.get("build_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
             cmd.env("BENCH_BUILD_DIR", build_dir);
         }
@@ -3767,10 +4097,10 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
             runner.display()
         );
         let mut cmd = tokio::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner)
-           .arg("-Only").arg(&target_slug);
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner);
+        cmd.args(runner_args_for_build(&target_slug, build_config.nvidia_heap_mb));
         hide_powershell_console(&mut cmd);
-        // Start-Bench.ps1 only accepts -Only; pass selected build paths through environment.
+        // Pass selected build paths through environment; Start-Bench.ps1 reads them.
         if let Some(profile_key) = explicit_profile.as_deref() {
             cmd.env("BENCH_PROFILE", profile_key);
         }
@@ -3781,6 +4111,9 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
            .env("BENCH_BUILD_SLUG", &target_slug)
            .env("BENCH_COMMIT_ID", &revision)
            .env("BENCH_EXTRA_ENV", studio_extra_env(&extra_existing));
+        if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
+            cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
+        }
         cmd.current_dir(&root);
         cmd
     };
@@ -4330,6 +4663,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
         "paused": false,
         "status": "queued",
         "last_result": "",
+        "nvidia_heap_mb": resolve_build_config(&project, &json!({}), &slug).nvidia_heap_mb,
     });
     if !st["projects"][idx].get("run_queue").map(|v| v.is_array()).unwrap_or(false) {
         st["projects"][idx]["run_queue"] = json!([]);
@@ -4859,6 +5193,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_project_state,
             save_project_settings,
+            save_build_settings,
             reuse_saved_paths,
             get_telemetry_enabled,
             set_telemetry_enabled,
@@ -5560,5 +5895,272 @@ exit 0
         );
         assert!(stdout.contains("VIOLATIONS=0"), "unexpected AST check output:\n{}\n{}", stdout, stderr);
         assert!(stdout.contains("PARSE_ERRORS=0"), "unexpected AST check output:\n{}\n{}", stdout, stderr);
+    }
+
+    #[test]
+    fn build_config_nvidia_heap_mb_serde_round_trips_default_and_sizes() {
+        for (value, expected) in [
+            (None, json!({"nvidia_heap_mb": null})),
+            (Some(1024), json!({"nvidia_heap_mb": 1024})),
+            (Some(2048), json!({"nvidia_heap_mb": 2048})),
+        ] {
+            let config = BuildConfig { nvidia_heap_mb: value };
+            let encoded = serde_json::to_value(&config).expect("serialize build config");
+            assert_eq!(encoded, expected, "serialized JSON key must be nvidia_heap_mb");
+            let decoded: BuildConfig = serde_json::from_value(encoded).expect("deserialize build config");
+            assert_eq!(decoded, config);
+            let text = serde_json::to_string(&config).expect("serialize build config text");
+            let from_text: BuildConfig = serde_json::from_str(&text).expect("deserialize build config text");
+            assert_eq!(from_text, config);
+        }
+        let legacy: BuildConfig = serde_json::from_str("{}").expect("legacy config without field");
+        assert_eq!(legacy.nvidia_heap_mb, None, "missing legacy field loads as Default");
+        let explicit_null: BuildConfig = serde_json::from_str(r#"{"nvidia_heap_mb": null}"#).expect("null config");
+        assert_eq!(explicit_null.nvidia_heap_mb, None);
+        assert_eq!(normalize_nvidia_heap_mb(Some(4096)), None, "only 1024 and 2048 are offered");
+    }
+
+    #[test]
+    fn build_config_persists_on_queue_entries_registry_and_ui_state() {
+        let mut state = json!({
+            "active": 0,
+            "projects": [{
+                "name": "Kit",
+                "run_queue": [{
+                    "id": "q1", "slug": "alpha", "name": "Alpha", "revision": "latest",
+                    "test_kit": "kit3", "exe_path": "", "paused": false,
+                    "status": "queued", "last_result": "", "nvidia_heap_mb": null
+                }],
+                "local_builds": [],
+                "build_registry": {}
+            }]
+        });
+        let config = BuildConfig { nvidia_heap_mb: Some(2048) };
+        assert!(write_build_config_to_state(&mut state, 0, "alpha", &config));
+        assert_eq!(state["projects"][0]["run_queue"][0]["nvidia_heap_mb"], json!(2048));
+        assert_eq!(state["projects"][0]["build_registry"]["alpha"]["nvidia_heap_mb"], json!(2048));
+
+        let text = serde_json::to_string(&state_for_save(&state)).expect("save state JSON");
+        let mut loaded: Value = serde_json::from_str(&text).expect("load state JSON");
+        let project = active_project(&loaded).clone();
+        assert_eq!(
+            resolve_build_config(&project, &project["run_queue"][0], "alpha").nvidia_heap_mb,
+            Some(2048)
+        );
+        let cards = project_builds(&project);
+        let card = cards.iter().find(|card| card["slug"] == "alpha").expect("build card");
+        assert_eq!(card["nvidia_heap_mb"], json!(2048), "UI build card exposes nvidia_heap_mb");
+        let rows = queue_rows(&project);
+        assert_eq!(rows[0]["nvidia_heap_mb"], json!(2048), "UI queue row exposes nvidia_heap_mb");
+
+        assert!(write_build_config_to_state(&mut loaded, 0, "alpha", &BuildConfig::default()));
+        assert_eq!(loaded["projects"][0]["run_queue"][0]["nvidia_heap_mb"], Value::Null);
+        assert_eq!(loaded["projects"][0]["build_registry"]["alpha"]["nvidia_heap_mb"], Value::Null);
+
+        let legacy_project = json!({
+            "run_queue": [{"slug": "legacy"}],
+            "build_registry": {"legacy": {"nvidia_heap_mb": 1024}}
+        });
+        assert_eq!(
+            resolve_build_config(&legacy_project, &legacy_project["run_queue"][0], "legacy").nvidia_heap_mb,
+            Some(1024),
+            "registry value is used when a legacy queue item lacks the field"
+        );
+    }
+
+    #[test]
+    fn runner_args_include_nvidia_heap_only_when_configured() {
+        let strings = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        assert_eq!(runner_args_for_build("alpha", None), strings(&["-Only", "alpha"]));
+        assert_eq!(
+            runner_args_for_build("alpha", Some(1024)),
+            strings(&["-Only", "alpha", "-NvidiaHeapMb", "1024"])
+        );
+        assert_eq!(
+            runner_args_for_build("alpha", Some(2048)),
+            strings(&["-Only", "alpha", "-NvidiaHeapMb", "2048"])
+        );
+        assert_eq!(
+            runner_args_for_build("alpha", Some(4096)),
+            strings(&["-Only", "alpha"]),
+            "unsupported values behave like Default and omit the flag"
+        );
+    }
+
+    #[test]
+    fn start_bench_nvidia_heap_patch_accepts_and_forwards_argument_idempotently() {
+        let path = repo_assets().join("kit3").join("Start-Bench.ps1");
+        let base = fs::read_to_string(&path).expect("read bundled Start-Bench.ps1");
+        let with_permissions = apply_runtime_start_bench_patches(&base);
+        let patched = patch_start_bench_nvidia_heap_text(&with_permissions);
+        assert!(text_has_permission_reset(&patched), "permission reset patch must be kept");
+        assert!(patched.contains("[ValidateSet(0, 1024, 2048)][int]$NvidiaHeapMb = 0"));
+        assert!(patched.contains("$env:BENCH_NVIDIA_HEAP_MB = [string]$NvidiaHeapMb"));
+        assert!(patched.contains("NvidiaHeapMb = $nvHeapMb"), "run_bench.ps1 must receive NvidiaHeapMb");
+        assert_eq!(patch_start_bench_nvidia_heap_text(&patched), patched, "second patch must be a no-op");
+    }
+
+    #[test]
+    fn heap_retry_metadata_defaults_for_normal_pass_without_retry() {
+        let tmp = TestDir::new("heap-normal");
+        let zip_path = tmp.path().join("normal-ss.zip");
+        let pass = json!({
+            "reached_world": true, "crashed": false, "avg_fps": 60.0,
+            "total_frames": 600, "world_seconds": 10.0,
+        }).to_string();
+        let run_summary = json!({
+            "overallStatus": "COMPLETED",
+            "passes": [
+                {"pass": "prologue", "reachedWorld": true, "crashed": false, "avgFps": 60.0},
+            ],
+        }).to_string();
+        write_test_zip(&zip_path, &[
+            ("run_summary.json", run_summary),
+            ("prologue.json", pass),
+        ]);
+        let data = read_result_zip(&zip_path).expect("read normal result zip");
+        let retry = data.retry_metadata();
+        assert_eq!(retry, RunRetryMetadata::default(), "normal pass must not invent retry metadata");
+        assert_eq!(retry.heap_retry_used, None);
+        assert_eq!(retry.applied_nvidia_heap_mb, None);
+        assert_eq!(retry.initial_exit_code, None);
+
+        let project = json!({"imports": [zip_path.to_string_lossy()]});
+        let results = results_data(&project);
+        assert_eq!(results["heap_retry_used"], json!(false));
+        assert_eq!(results["applied_nvidia_heap_mb"], Value::Null);
+        assert_eq!(results["initial_exit_code"], Value::Null);
+        assert_eq!(results["runs"][0]["heap_retry_used"], json!(false));
+        assert_eq!(results["runs"][0]["applied_nvidia_heap_mb"], Value::Null);
+        assert_eq!(results["runs"][0]["initial_exit_code"], Value::Null);
+        assert_eq!(results["history"][0]["heap_retry_used"], json!(false));
+        assert_eq!(results["history"][0]["applied_nvidia_heap_mb"], Value::Null);
+        assert_eq!(results["history"][0]["initial_exit_code"], Value::Null);
+        assert_eq!(results["runs"][0]["screen"]["heap_retry_used"], json!(false));
+    }
+
+    #[test]
+    fn heap_retry_metadata_missing_for_failed_run_without_nvidia() {
+        let tmp = TestDir::new("heap-no-nvidia");
+        let zip_path = tmp.path().join("failed-ss.zip");
+        let failed_pass = json!({
+            "reached_world": false, "crashed": true, "avg_fps": 0.0,
+            "total_frames": 0, "world_seconds": 0.0,
+        }).to_string();
+        let run_summary = json!({
+            "overallStatus": "FAILED",
+            "failureKind": "CRASH",
+            "stopReason": "GPU device removed",
+            "passes": [
+                {"pass": "prologue", "reachedWorld": false, "crashed": true, "avgFps": 0.0},
+            ],
+        }).to_string();
+        write_test_zip(&zip_path, &[
+            ("run_summary.json", run_summary),
+            ("prologue.json", failed_pass),
+        ]);
+        let data = read_result_zip(&zip_path).expect("read failed result zip");
+        let retry = data.retry_metadata();
+        assert_eq!(retry, RunRetryMetadata::default(), "failed run without NVIDIA retry has no retry metadata");
+        assert_eq!(retry.heap_retry_used, None);
+        assert_eq!(retry.applied_nvidia_heap_mb, None);
+        assert_eq!(retry.initial_exit_code, None);
+
+        let project = json!({"imports": [zip_path.to_string_lossy()]});
+        let results = results_data(&project);
+        assert_eq!(results["heap_retry_used"], json!(false));
+        assert_eq!(results["applied_nvidia_heap_mb"], Value::Null);
+        assert_eq!(results["initial_exit_code"], Value::Null);
+        assert_eq!(results["runs"][0]["heap_retry_used"], json!(false));
+        assert_eq!(results["runs"][0]["applied_nvidia_heap_mb"], Value::Null);
+        assert_eq!(results["history"][0]["heap_retry_used"], json!(false));
+
+        let legacy: RunRetryMetadata = serde_json::from_value(json!({"overallStatus": "FAILED"}))
+            .expect("old summary JSON without retry fields loads cleanly");
+        assert_eq!(legacy, RunRetryMetadata::default());
+        let explicit_false: RunRetryMetadata = serde_json::from_value(json!({"heap_retry_used": false}))
+            .expect("explicit false retry flag loads");
+        assert_eq!(explicit_false.heap_retry_used, Some(false));
+        assert_eq!(explicit_false.applied_nvidia_heap_mb, None);
+        assert_eq!(explicit_false.initial_exit_code, None);
+    }
+
+    #[test]
+    fn heap_retry_metadata_auto_retry_with_2048_heap_exposes_and_round_trips() {
+        let tmp = TestDir::new("heap-retry-2048");
+        let zip_path = tmp.path().join("retry-ss.zip");
+        let pass = json!({
+            "reached_world": true, "crashed": false, "avg_fps": 60.0,
+            "total_frames": 600, "world_seconds": 10.0,
+        }).to_string();
+        let run_summary_value = json!({
+            "overallStatus": "COMPLETED",
+            "heap_retry_used": true,
+            "applied_nvidia_heap_mb": 2048,
+            "initial_exit_code": -1073741819,
+            "passes": [
+                {"pass": "prologue", "reachedWorld": true, "crashed": false, "avgFps": 60.0},
+            ],
+        });
+        write_test_zip(&zip_path, &[
+            ("run_summary.json", run_summary_value.to_string()),
+            ("prologue.json", pass.clone()),
+        ]);
+        let data = read_result_zip(&zip_path).expect("read retried result zip");
+        let retry = data.retry_metadata();
+        assert_eq!(data.run_summary.get("heap_retry_used"), Some(&json!(true)), "summary JSON keeps retry metadata");
+        assert_eq!(data.run_summary.get("applied_nvidia_heap_mb"), Some(&json!(2048)));
+        assert_eq!(data.run_summary.get("initial_exit_code"), Some(&json!(-1073741819)));
+        assert_eq!(retry.heap_retry_used, Some(true));
+        assert_eq!(retry.applied_nvidia_heap_mb, Some(2048));
+        assert_eq!(retry.initial_exit_code, Some(-1073741819));
+
+        let encoded = serde_json::to_value(&retry).expect("serialize retry metadata");
+        assert_eq!(encoded, json!({
+            "heap_retry_used": true,
+            "applied_nvidia_heap_mb": 2048,
+            "initial_exit_code": -1073741819,
+        }));
+        let decoded: RunRetryMetadata = serde_json::from_value(encoded).expect("deserialize retry metadata");
+        assert_eq!(decoded, retry, "retry metadata round-trips through JSON");
+
+        let project = json!({"imports": [zip_path.to_string_lossy()]});
+        let results = results_data(&project);
+        let expected_fields = |entry: &Value| {
+            assert_eq!(entry["heap_retry_used"], json!(true));
+            assert_eq!(entry["applied_nvidia_heap_mb"], json!(2048));
+            assert_eq!(entry["initial_exit_code"], json!(-1073741819));
+        };
+        expected_fields(&results["runs"][0]);
+        expected_fields(&results["history"][0]);
+        expected_fields(&results);
+        assert_eq!(results["runs"][0]["screen"]["heap_retry_used"], json!(true));
+        assert_eq!(results["runs"][0]["screen"]["applied_nvidia_heap_mb"], json!(2048));
+        assert_eq!(results["runs"][0]["screen"]["initial_exit_code"], json!(-1073741819));
+
+        let camel_zip = tmp.path().join("retry-camel-ss.zip");
+        let camel_summary = json!({
+            "overallStatus": "COMPLETED",
+            "heapRetryUsed": true,
+            "appliedNvidiaHeapMb": 2048,
+            "initialExitCode": 3,
+            "passes": [
+                {"pass": "prologue", "reachedWorld": true, "crashed": false, "avgFps": 60.0},
+            ],
+        }).to_string();
+        write_test_zip(&camel_zip, &[
+            ("run_summary.json", camel_summary),
+            ("prologue.json", pass),
+        ]);
+        let camel_data = read_result_zip(&camel_zip).expect("read camelCase retry summary");
+        let camel_retry = camel_data.retry_metadata();
+        assert_eq!(camel_retry.heap_retry_used, Some(true));
+        assert_eq!(camel_retry.applied_nvidia_heap_mb, Some(2048));
+        assert_eq!(camel_retry.initial_exit_code, Some(3));
+        let camel_project = json!({"imports": [camel_zip.to_string_lossy()]});
+        let camel_results = results_data(&camel_project);
+        assert_eq!(camel_results["runs"][0]["heap_retry_used"], json!(true));
+        assert_eq!(camel_results["runs"][0]["applied_nvidia_heap_mb"], json!(2048));
+        assert_eq!(camel_results["runs"][0]["initial_exit_code"], json!(3));
     }
 }
