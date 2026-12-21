@@ -1,0 +1,40 @@
+{
+  "id": "relay",
+  "name": "Relay",
+  "vars": {
+    "--bg-base": "#061315",
+    "--bg-panel": "#0c2225db",
+    "--bg-sidebar": "#08191cef",
+    "--glass-strong": "#102629",
+    "--accent": "#73f3cc",
+    "--accent-bright": "#bcffe6",
+    "--accent-soft": "#46bc9f30",
+    "--muted": "#accbc8",
+    "--cta-text": "#03251d",
+    "--radius-card": "10px",
+    "--radius-ctrl": "6px"
+  },
+  "assets": {
+    "pulse": "relay/pulse.svg",
+    "trace": "relay/trace.svg",
+    "normal": "relay/key.svg",
+    "lit": "relay/lit.svg",
+    "grid": "relay/grid.svg"
+  },
+  "logo": "pulse",
+  "sidebar": "grid",
+  "splash": "trace",
+  "loadingTitle": "Dora Bench · Relay",
+  "loadingCaption": "Preparing the workspace",
+  "buttons": {
+    "primary": {"normal": "normal", "hover": "lit", "pressed": "normal"}
+  },
+  "pages": {
+    "benchmarks": {"header": "trace", "icon": "pulse", "wallpaper": "grid"},
+    "builds": {"illustration": "pulse", "height": 85},
+    "results": {"header": "trace", "vars": {"--chart-current": "#73f3cc", "--chart-reference": "#ffb567"}},
+    "gates": {"illustration": "pulse", "height": 96, "align": "left"},
+    "director": {"wallpaper": "trace"},
+    "settings": {"illustration": "pulse", "height": 80}
+  }
+}
