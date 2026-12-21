@@ -464,6 +464,65 @@ fn append_nvidia_heap_args(args: &mut Vec<String>, nvidia_heap_mb: Option<u32>) 
     }
 }
 
+/// The NVIDIA shader heap profile a build runs with: an explicit configuration wins,
+/// and an unset profile defaults to 2048 MB on machines with an NVIDIA GPU. A
+/// default-sized shader heap can crash the NVIDIA driver (nvlddmkm Event 153) about
+/// 90 seconds into a run, which takes Dora down with it, so NVIDIA builds no longer
+/// run unset.
+const NVIDIA_HEAP_DEFAULT_MB: u32 = 2048;
+
+/// Resolves the heap profile for a run: an explicit setting (user choice or the heap
+/// retry override) always wins; an unset one defaults to 2048 MB only when an NVIDIA
+/// GPU is present, and stays unset (no heap flag) on machines without one.
+fn effective_nvidia_heap_mb(configured: Option<u32>, nvidia_gpu: bool) -> Option<u32> {
+    if configured.is_some() {
+        return configured;
+    }
+    if nvidia_gpu {
+        return Some(NVIDIA_HEAP_DEFAULT_MB);
+    }
+    None
+}
+
+/// True when the machine has an NVIDIA GPU. Checked once per process: the standard
+/// driver installs nvidia-smi.exe into System32, then the PATH is scanned, then a
+/// one-shot WMI query asks Win32_VideoController.
+fn nvidia_gpu_detected() -> bool {
+    static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NVIDIA.get_or_init(detect_nvidia_gpu)
+}
+
+fn detect_nvidia_gpu() -> bool {
+    if Path::new(r"C:\Windows\System32\nvidia-smi.exe").is_file() {
+        return true;
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join("nvidia-smi.exe").is_file() {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name",
+        ]);
+        no_window(&mut cmd);
+        if let Ok(output) = cmd.output() {
+            return String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .to_ascii_lowercase()
+                .contains("nvidia");
+        }
+    }
+    false
+}
+
 /// Builds the runner CLI arguments for a selected build, preserving -Only.
 fn runner_args_for_build(slug: &str, nvidia_heap_mb: Option<u32>) -> Vec<String> {
     let mut args = vec!["-Only".to_string(), slug.to_string()];
@@ -955,16 +1014,39 @@ fn log_permission_reset_warning(message: impl AsRef<str>) {
     eprintln!("[permission-reset] Warning: {}", message.as_ref());
 }
 
-fn reset_kit_permissions(paths: &[PathBuf]) {
+/// The account this process runs as, as USERDOMAIN\USERNAME (or USERNAME when no domain
+/// is set), so icacls grant lines can name the interactive user.
+fn current_user_account() -> Option<String> {
+    std::env::var("USERDOMAIN").ok()
+        .map(|domain| domain.trim().to_string())
+        .filter(|domain| !domain.is_empty())
+        .zip(std::env::var("USERNAME").ok().map(|user| user.trim().to_string()).filter(|user| !user.is_empty()))
+        .map(|(domain, user)| format!("{}\\{}", domain, user))
+        .or_else(|| std::env::var("USERNAME").ok().map(|user| user.trim().to_string()).filter(|user| !user.is_empty()))
+}
+
+/// The inline PowerShell script the non-elevated reset runs: takeown without /A (only when
+/// the process is already elevated, so a non-elevated call stays quiet) plus an explicit
+/// full-control grant to this process's account. takeown /A hands ownership to the
+/// Administrators group and a plain icacls /reset only restores inherited ACLs, which is
+/// how the kit folders got locked before; /reset stays as the fallback for the rare case
+/// where no account is known.
+fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let existing: Vec<String> = paths.iter()
         .filter(|path| path.exists())
         .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
         .collect();
-    if existing.is_empty() { return; }
-    let script = format!(
-        "$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    if ($admin) {{ try {{ takeown /F $p /R /A /D Y 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ icacls $p /reset /T /C /Q 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
-        existing.join(",")
-    );
+    if existing.is_empty() { return String::new(); }
+    format!(
+        "$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    if ($admin) {{ try {{ takeown /F $p /R /D Y 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
+        existing.join(","),
+        elevated_repair_grant_line(account)
+    )
+}
+
+fn reset_kit_permissions(paths: &[PathBuf]) {
+    let script = reset_kit_permissions_script(paths, current_user_account().as_deref());
+    if script.is_empty() { return; }
     match no_window(&mut Command::new("powershell"))
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(script)
@@ -1065,12 +1147,7 @@ fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
 fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     // The grant must name the interactive user's account, not the elevated window's
     // account, so it is captured from this non-elevated process before elevating.
-    let account = std::env::var("USERDOMAIN").ok()
-        .map(|domain| domain.trim().to_string())
-        .filter(|domain| !domain.is_empty())
-        .zip(std::env::var("USERNAME").ok().map(|user| user.trim().to_string()).filter(|user| !user.is_empty()))
-        .map(|(domain, user)| format!("{}\\{}", domain, user))
-        .or_else(|| std::env::var("USERNAME").ok().map(|user| user.trim().to_string()).filter(|user| !user.is_empty()));
+    let account = current_user_account();
     let inner = elevated_repair_script(paths, account.as_deref());
     let outer = format!(
         "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'",
@@ -4556,8 +4633,8 @@ fn setup_write_targets(root: &Path, work_dir: &Path, slug: &str) -> Vec<(&'stati
 /// True when a failed Standard Kit run may be re-run once with a forced 2048 MB NVIDIA
 /// shader heap. The Alternate Kit retries inside its run_bench.ps1, so its runs are
 /// never retried here. A run that was aborted, cancelled, disk-guard stopped or handed
-/// off to an elevated window is not retried, nor is a run whose build already offers a
-/// 2048 MB heap profile, and only one retry happens per run.
+/// off to an elevated window is not retried, nor is a run whose build already offered
+/// or defaulted to a 2048 MB heap profile, and only one retry happens per run.
 fn standard_heap_retry_eligible(
     use_kit3: bool,
     exit_code: i32,
@@ -4703,8 +4780,13 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let game_exe = project.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let bench_profile = resolve_bench_profile(&project, &item, &target_slug);
     let build_config = resolve_build_config(&project, &item, &target_slug);
-    let configured_heap_mb = build_config.nvidia_heap_mb;
-    let build_config = BuildConfig { nvidia_heap_mb: heap_override.or(configured_heap_mb) };
+    // An unset heap profile runs at the 2048 MB default on NVIDIA GPUs so the default
+    // shader heap cannot crash the driver about 90 seconds into a run. The effective
+    // value also feeds the heap retry decision: a run that already used 2048 MB,
+    // whether chosen or defaulted, has no reason to retry at the same size.
+    let requested_heap_mb = heap_override.or(build_config.nvidia_heap_mb);
+    let configured_heap_mb = effective_nvidia_heap_mb(requested_heap_mb, nvidia_gpu_detected());
+    let build_config = BuildConfig { nvidia_heap_mb: configured_heap_mb };
     let explicit_profile = bench_profile.as_ref()
         .and_then(|p| p.get("profile").or_else(|| p.get("kit_profile")).or_else(|| p.get("kitProfile")))
         .and_then(|v| v.as_str())
@@ -6325,10 +6407,10 @@ mod tests {
     #[test]
     fn elevated_repair_takes_ownership_without_admin_group_and_grants_the_user() {
         let paths = vec![PathBuf::from(r"C:\kit\results")];
-        let script = elevated_repair_script(&paths, Some(r"DESKTOP\b0ltg"));
+        let script = elevated_repair_script(&paths, Some(r"DESKTOP\tester"));
         assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\b0ltg:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
@@ -6339,6 +6421,21 @@ mod tests {
         // An account with an apostrophe must stay a valid single-quoted PowerShell string.
         let odd = elevated_repair_script(&paths, Some("O'BRIEN\\user"));
         assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /Q"), "escaped account: {}", odd);
+    }
+
+    #[test]
+    fn non_elevated_reset_script_skips_admin_group_and_grants_the_user() {
+        let paths = vec![std::env::temp_dir()];
+        let script = reset_kit_permissions_script(&paths, Some(r"DESKTOP\tester"));
+        assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
+        assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
+
+        // Without an account (no USERNAME env), the script falls back to the old reset.
+        let fallback = reset_kit_permissions_script(&paths, None);
+        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
+        assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
     }
 
     #[test]
@@ -6508,6 +6605,26 @@ mod tests {
         assert!(!retry(false, 1, None, false, false, true, false, false));
         assert!(!retry(false, 1, None, false, false, false, true, false));
         assert!(!retry(false, 1, None, false, false, false, false, true));
+    }
+
+    #[test]
+    fn unset_nvidia_heap_defaults_to_2048_only_on_nvidia_gpus() {
+        // No explicit profile: NVIDIA machines run 2048 MB, others run without the flag.
+        assert_eq!(effective_nvidia_heap_mb(None, true), Some(2048));
+        assert_eq!(effective_nvidia_heap_mb(None, false), None);
+        // An explicit profile (user choice or heap retry override) always wins.
+        assert_eq!(effective_nvidia_heap_mb(Some(1024), true), Some(1024));
+        assert_eq!(effective_nvidia_heap_mb(Some(2048), true), Some(2048));
+        assert_eq!(effective_nvidia_heap_mb(Some(1024), false), Some(1024));
+    }
+
+    #[test]
+    fn heap_retry_skips_runs_that_already_defaulted_to_2048() {
+        // A run whose unset profile defaulted to 2048 MB already ran at the retry size.
+        let effective = effective_nvidia_heap_mb(None, true);
+        assert!(!standard_heap_retry_eligible(
+            false, 1, effective, false, false, None, None, false,
+        ));
     }
 
     #[test]

@@ -855,10 +855,10 @@
         <span class="build-config-target" title="${esc(targetMeta)}">${esc(target)}</span>
       </div>
       <div class="build-config-field">
-        <label class="field-label" for="buildNvidiaHeap" title="NVIDIA driver heap offer used when this build runs">NVIDIA Heap Profile</label>
+        <label class="field-label" for="buildNvidiaHeap" title="NVIDIA driver heap offer used when this build runs; Auto runs 2048 MB on NVIDIA GPUs">NVIDIA Heap Profile</label>
         <div class="select-wrap build-config-select">
           <select id="buildNvidiaHeap" ${card ? "" : "disabled"} aria-label="NVIDIA Heap Profile" title="NVIDIA driver heap offer for the selected build">
-            <option value="" ${heapValue === "" ? "selected" : ""}>Default</option>
+            <option value="" ${heapValue === "" ? "selected" : ""} title="Runs at 2048 MB automatically on NVIDIA GPUs">Auto (2048 MB)</option>
             <option value="1024" ${heapValue === "1024" ? "selected" : ""}>1024 MB</option>
             <option value="2048" ${heapValue === "2048" ? "selected" : ""}>2048 MB</option>
           </select>
