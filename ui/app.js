@@ -50,7 +50,15 @@
       ev.listen("run:log", (event) => {
         const payload = event.payload || {};
         const prefix = payload.stream === "stderr" ? "[stderr] " : "";
-        pushLiveLog(prefix + (payload.line ?? ""));
+        const line = String(payload.line ?? "");
+        pushLiveLog(prefix + line);
+        // The Alternate Kit's own pre-flight prints its STOP block to the console before
+        // it exits, so the queue row never becomes a failed run. Surface the same yellow
+        // banner with the Fix Permissions (Admin) button for those blocks too.
+        if (/STOP:/i.test(line) && PERM_BLOCK_RE.test(line)) {
+          benchNotice = line;
+          renderAll();
+        }
       });
       ev.listen("run:status", (event) => {
         const payload = event.payload || {};
@@ -168,7 +176,9 @@
       set_test_kit: async (label) => await tauriInvoke("save_project_settings", { payload: { test_kit: label } }),
       open_build_folder: async (slug) => await tauriInvoke("open_build_folder", { slug }),
       open_elevated_logs_folder: async () => await tauriInvoke("open_elevated_logs_folder"),
-      repair_results_permissions: async () => await tauriInvoke("repair_results_permissions", {}),
+      repair_results_permissions: async (paths) => await tauriInvoke("repair_results_permissions", {
+        paths: Array.isArray(paths) && paths.length ? paths.map(String) : null,
+      }),
       open_kit_zips_folder: async () => await tauriInvoke("open_kit_zips_folder"),
       open_kit_folder: async () => await tauriInvoke("open_folder", {
         path: state?.settings?.kitRoot || state?.project?.root || "",
@@ -372,6 +382,34 @@
     }
   }
 
+  // A write-permission block: the Rust pre-flight ("Access is denied. (os error 5)") or
+  // the kit script's own STOP ("the bench cannot write to ..."). Both get the banner
+  // button, since the elevated reset is the fix for both.
+  const PERM_BLOCK_RE = /access is denied|os error 5|cannot write/i;
+
+  // Pulls the blocked folder paths back out of a STOP message so the repair targets the
+  // exact folders named in the error instead of guessing kit roots. Matches both message
+  // shapes: "STOP: cannot write to <path> (needed for ..." (Rust and kit script).
+  function blockedPathsFromText(text) {
+    const paths = [];
+    if (!text) return paths;
+    const re = /cannot write to (.+?) \(needed for /g;
+    let match;
+    while ((match = re.exec(String(text))) !== null) {
+      const path = match[1].trim();
+      if (path && !paths.includes(path)) paths.push(path);
+    }
+    return paths;
+  }
+
+  // The banner and the failed-run rows share this button; the blocked paths travel in a
+  // data attribute so the elevated reset repairs exactly what the message names.
+  function permFixButtonHtml(text) {
+    const paths = blockedPathsFromText(text);
+    const data = paths.length ? ` data-fix-perms-paths="${esc(JSON.stringify(paths))}"` : "";
+    return `<button class="btn btn-sm btn-primary" data-fix-perms="1"${data}>Fix Permissions (Admin)</button>`;
+  }
+
   // Runs the elevated permission reset for kit folders a non-elevated run cannot write
   // to, then refreshes the state so the repaired rows and their errors re-render.
   async function fixPermissions(btn) {
@@ -385,8 +423,17 @@
         toast("Dora Bench bridge is not ready");
         return;
       }
-      const res = await bridge.repair_results_permissions();
-      toast(res && res.message ? res.message : "Permission reset finished");
+      let paths = [];
+      try { paths = JSON.parse(btn.dataset.fixPermsPaths || "[]") || []; } catch { paths = []; }
+      const res = await bridge.repair_results_permissions(paths);
+      const message = res && res.message ? res.message : "Permission reset finished";
+      if (res && res.ok) {
+        // Inline status: the yellow banner swaps to the repair result, and Run Selected
+        // can be clicked again right away.
+        benchNotice = message;
+        renderAll();
+      }
+      toast(message);
       state = await bridge.get_state();
       renderAll();
     } catch (err) {
@@ -554,7 +601,7 @@
     return `<div class="view benchmarks-view">
       ${renderHardwareStrip()}
       ${renderRunSetupBar()}
-      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && /fix permissions \(admin\)/i.test(benchNotice) ? ` <button class="btn btn-sm btn-primary" data-fix-perms="1">Fix Permissions (Admin)</button>` : ""}</div>
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && PERM_BLOCK_RE.test(benchNotice) ? ` ${permFixButtonHtml(benchNotice)}` : ""}</div>
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
         <span class="state" id="liveState">IDLE</span>
@@ -850,7 +897,7 @@
   function renderBuilds() {
     const total = catalogMergedRows().length;
     return `<div class="view builds-view">
-      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && /fix permissions \(admin\)/i.test(benchNotice) ? ` <button class="btn btn-sm btn-primary" data-fix-perms="1">Fix Permissions (Admin)</button>` : ""}</div>
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && PERM_BLOCK_RE.test(benchNotice) ? ` ${permFixButtonHtml(benchNotice)}` : ""}</div>
       <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
       <div class="glass-card catalog-card" id="catalogPanel">
         <div class="builds-head catalog-head">
@@ -1006,7 +1053,7 @@
         <td><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
         <td class="mono">${esc(row.revision)}</td>
         <td>${esc(row.testKit)}</td>
-        <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}${row.lastResult && /fix permissions \(admin\)/i.test(row.lastResult) ? `<div class="queue-perm-fix"><button class="btn btn-sm btn-primary" data-fix-perms="1">Fix Permissions (Admin)</button></div>` : ""}</td>
+        <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}${row.lastResult && PERM_BLOCK_RE.test(row.lastResult) ? `<div class="queue-perm-fix">${permFixButtonHtml(row.lastResult)}</div>` : ""}</td>
       </tr>`).join("") : "";
     const table = rows.length ? `<div class="table-wrap"><table>
         <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>

@@ -4312,7 +4312,7 @@ fn blocked_stop_message(blocked: &[BlockedFolder]) -> String {
         listed.join("; ")
     );
     if blocked.iter().any(|blocked| blocked.permission_denied) {
-        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) on the failed run row: Dora runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it.");
+        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: Dora runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it.");
     }
     text
 }
