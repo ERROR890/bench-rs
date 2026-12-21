@@ -1019,9 +1019,9 @@ code { font-size: 12px; }
   overflow: hidden;
 }
 
-/* Old Dora logo beside the Dora Bench wordmark */
+/* Dora Bench mark beside the wordmark */
 .wordmark { display: flex; align-items: center; gap: 10px; }
-.wordmark .brand-logo { width: 34px; height: 34px; flex: 0 0 auto; object-fit: contain; border-radius: 6px; mix-blend-mode: screen; }
+.wordmark .brand-logo { width: 32px; height: 32px; flex: 0 0 auto; display: block; object-fit: contain; }
 .wordmark span { line-height: 1.15; }
 
 /* Ray Tracing results: inline items wrap within the card instead of clipping */
