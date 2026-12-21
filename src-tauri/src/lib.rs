@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod family;
+mod hw_meta;
+mod memguard;
+mod receipt;
 mod safeguard;
 
 #[derive(Default)]
@@ -50,6 +54,8 @@ struct PreparedRun {
     target_slug: String,
     /// Live Console notes emitted just before the run starts (results fallback and such).
     pre_run_notes: Vec<String>,
+    /// Exe file names of the benched game; the memory guard stops only these (and their children).
+    game_names: Vec<String>,
 }
 
 struct FinishedRun {
@@ -1802,6 +1808,8 @@ struct ResultZip {
     run_info: Value,
     build_info: Value,
     pc_info: Value,
+    /// GPU power limits and system model recorded by Dora when the run's ZIP was finalized.
+    hw_meta: Value,
     metrics: Vec<Value>,
     has_png: bool,
 }
@@ -1962,6 +1970,7 @@ fn apply_result_json(data: &mut ResultZip, base: &str, val: Value, discovered: &
         "run-info.json" => data.run_info = val,
         "build-info.json" => data.build_info = val,
         "pc-info.json" => data.pc_info = val,
+        "hw-meta.json" => data.hw_meta = val,
         _ if lower.starts_with("metrics_pass") && lower.ends_with(".json") => {
             data.metrics.push(val.clone());
             discover_metrics_pass_summary(&val, discovered, seen);
@@ -2256,6 +2265,11 @@ fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
     put_text(&mut spec, "GPU Model", &json_text(gpu.get("name")));
     if let Some(mb) = vram_mb { spec.insert("GPU Memory (MB)".to_string(), json!(mb.round() as i64)); }
     put_text(&mut spec, "GPU Driver Version", &json_text(gpu.get("driver")));
+    // Only the ZIP's own hw-meta.json feeds these rows, never the machine viewing the results.
+    let recorded_hw = serde_json::from_value::<hw_meta::HwMeta>(data.hw_meta.clone()).unwrap_or_default();
+    put_text(&mut spec, "GPU Power Limit", &hw_meta::power_label(&recorded_hw).unwrap_or_default());
+    put_text(&mut spec, "System Manufacturer", recorded_hw.system_manufacturer.as_deref().unwrap_or(""));
+    put_text(&mut spec, "System Model", recorded_hw.system_model.as_deref().unwrap_or(""));
     put_text(&mut spec, "CPU Model", &json_text(data.pc_info.get("cpu")));
     put_text(&mut spec, "System Memory (GB)", &json_text(data.pc_info.get("ramGb")));
     put_text(&mut spec, "OS Name", &json_text(data.pc_info.get("windows")));
@@ -2323,6 +2337,7 @@ fn display_results_screen(data: &ResultZip, stem: &str, profile: &str) -> Value 
     let mut screen = data.screen.clone();
     let synth_results = synthesized.get("results").cloned().unwrap_or_else(|| json!({}));
     let Some(obj) = screen.as_object_mut() else { return screen; };
+    merge_recorded_hw_spec(obj, &synthesized);
     match obj.get_mut("results").and_then(|v| v.as_object_mut()) {
         Some(target) => {
             for key in ["Average FPS", "Min FPS", "Max FPS", "1% Low FPS", "0.1% Low FPS", "Time", "Number of Frames"] {
@@ -2346,6 +2361,22 @@ fn display_results_screen(data: &ResultZip, stem: &str, profile: &str) -> Value 
         }
     }
     screen
+}
+
+/// Adds the hw-meta.json rows (GPU power limit, system maker and model) to a kit-written
+/// results screen whose systemSpecification does not have them yet.
+fn merge_recorded_hw_spec(screen: &mut serde_json::Map<String, Value>, synthesized: &Value) {
+    let Some(synth_spec) = synthesized.get("systemSpecification").and_then(|v| v.as_object()) else { return; };
+    let spec = screen.entry("systemSpecification".to_string()).or_insert_with(|| json!({}));
+    let Some(spec) = spec.as_object_mut() else { return; };
+    for key in ["GPU Power Limit", "System Manufacturer", "System Model"] {
+        let missing = spec.get(key).map(|v| v.is_null()).unwrap_or(true);
+        if missing {
+            if let Some(value) = synth_spec.get(key).filter(|v| !v.is_null()) {
+                spec.insert(key.to_string(), value.clone());
+            }
+        }
+    }
 }
 
 /// One entry of `results.runs`: what the Results selector, detail view and ranking need for a readable ZIP.
@@ -4802,6 +4833,14 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     if exe_path.is_empty() || !Path::new(&exe_path).is_file() {
         return prepare_fail(item_id.as_deref(), format!("Build '{}' is not built yet. Click Build first before running it.", name));
     }
+    if let Err(message) = refuse_gui_launcher(&exe_path) {
+        return prepare_fail(item_id.as_deref(), message);
+    }
+    // Unknown families still run; they only get no family variable prefix.
+    let family = family::resolve_family(&[
+        &family::exe_stem(&exe_path), &family::exe_stem(&game_exe), &target_slug, &name, &build_source,
+    ]);
+    let game_names = bench_game_names(&exe_path, &game_exe);
     if let Some(id) = item_id.as_deref() {
         set_queue_status(Some(id), "running", "");
     }
@@ -4840,6 +4879,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         let mut cmd = tokio::process::Command::new("powershell");
         cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]);
         hide_powershell_console(&mut cmd);
+        apply_family_env(&mut cmd, family);
         if let Some(wrapper_path) = wrapper {
             cmd.arg(wrapper_path)
                .arg("-Runner").arg(&runner)
@@ -4929,6 +4969,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner);
         cmd.args(runner_args_for_build(&target_slug, build_config.nvidia_heap_mb));
         hide_powershell_console(&mut cmd);
+        apply_family_env(&mut cmd, family);
         // Pass selected build paths through environment; Start-Bench.ps1 reads them.
         if let Some(profile_key) = explicit_profile.as_deref() {
             cmd.env("BENCH_PROFILE", profile_key);
@@ -4956,6 +4997,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     };
     command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let _ = &target_slug;
+    pre_run_notes.insert(0, format!("Build family: {}", family));
     let mut guard_paths = vec![guard_stop_root.clone()];
     for key in ["build_dir", "cache_dir"] {
         if let Some(path) = project.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
@@ -4970,8 +5012,52 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         disk_guard_gb: project_disk_guard_gb(&project),
         guard_roots, guard_stop_root, reset_paths,
         use_kit3, configured_heap_mb, target_slug,
-        pre_run_notes,
+        pre_run_notes, game_names,
     })
+}
+
+/// Refuses a GUI launcher, installer or updater as the benched exe: the bench must start the
+/// game engine itself. Names a non-launcher exe from the same folder when one exists.
+fn refuse_gui_launcher(exe_path: &str) -> Result<(), String> {
+    if !family::is_gui_launcher(exe_path) {
+        return Ok(());
+    }
+    let path = Path::new(exe_path);
+    let mut siblings: Vec<PathBuf> = path.parent()
+        .and_then(|dir| fs::read_dir(dir).ok())
+        .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.path())
+            .filter(|p| p.as_path() != path && p.is_file()
+                && p.extension().map(|x| x.eq_ignore_ascii_case("exe")).unwrap_or(false))
+            .collect())
+        .unwrap_or_default();
+    siblings.sort();
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| exe_path.to_string());
+    let hint = match family::pick_engine_exe(&siblings) {
+        Ok(candidate) => format!(" A possible engine exe in the same folder: {}.",
+            candidate.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+        Err(_) => String::new(),
+    };
+    Err(format!("{} is a GUI launcher, not the game engine. Set the build's exe to the engine executable.{}", file_name, hint))
+}
+
+/// Drops family variables inherited from Dora's own environment, then tells the kit
+/// which family the build belongs to.
+fn apply_family_env(cmd: &mut tokio::process::Command, family: &str) {
+    family::clear_family_env_tokio(cmd);
+    cmd.env("BENCH_FAMILY", family);
+    cmd.env("BENCH_FAMILY_ENV_PREFIX", family::env_prefix_for(family).unwrap_or(""));
+}
+
+/// Exe file names (with extension) the memory guard may stop: the build exe and the game exe.
+fn bench_game_names(exe_path: &str, game_exe: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for raw in [exe_path, game_exe] {
+        let name = Path::new(raw.trim()).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !name.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn parse_metric_after(line: &str, key: &str) -> Option<String> {
@@ -5133,6 +5219,23 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         }));
     }
     let child_pid = child.id().map(|p| p.to_string()).unwrap_or_default();
+    let memguard_reason = Arc::new(Mutex::new(None::<String>));
+    let memguard = child.id().filter(|_| !prepared.game_names.is_empty()).map(|root_pid| {
+        let app_mg = app_handle.clone();
+        let reason_mg = memguard_reason.clone();
+        memguard::start(
+            root_pid,
+            prepared.game_names.clone(),
+            prepared.guard_stop_root.join("logs"),
+            memguard::MemGuardConfig::default(),
+            move |report| {
+                let line = memguard_message(report);
+                if let Ok(mut g) = reason_mg.lock() { *g = Some(line.clone()); }
+                let _ = app_mg.emit("run:log", json!({"stream":"stderr","line": line.clone()}));
+                let _ = app_mg.emit("run:status", json!({"event": "MEMGUARD", "line": line}));
+            },
+        )
+    });
     let guard_enabled = prepared.disk_guard_gb > 0.0 && !prepared.guard_roots.is_empty();
     let guard_baseline: u64 = if guard_enabled {
         prepared.guard_roots.iter().map(|root| tree_bytes(root)).sum()
@@ -5175,6 +5278,12 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         }
     }
     drop(wait_fut);
+    if let Some(handle) = memguard {
+        let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
+    }
+    if guard_reason.is_none() {
+        guard_reason = memguard_reason.lock().ok().and_then(|g| g.clone());
+    }
     reset_kit_permissions(&prepared.reset_paths);
     for task in tasks { let _ = task.await; }
     let zip = zip_marker.lock().ok().and_then(|g| g.clone());
@@ -5184,6 +5293,19 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel, guard_reason, elevated_handoff: handoff }
 }
 
+fn memguard_message(report: &memguard::MemGuardReport) -> String {
+    let why = match report.reason {
+        memguard::TripReason::HardFloor => format!("under {} MB", report.hard_floor_mb),
+        memguard::TripReason::SoftFloorHold => format!("under {} MB for {:.1} s", report.soft_floor_mb, report.soft_hold_ms as f64 / 1000.0),
+    };
+    let stopped = if report.killed.is_empty() {
+        "nothing (the game had already exited)".to_string()
+    } else {
+        report.killed.iter().map(|k| format!("{} ({})", k.name, k.pid)).collect::<Vec<_>>().join(", ")
+    };
+    format!("Run stopped: memory guard. Free RAM {} MB, {}. Stopped: {}.", report.free_mb, why, stopped)
+}
+
 /// True when the ZIP can be opened and holds at least one entry. A just-finished run's ZIP can be
 /// briefly locked (antivirus scan, ACL reset still in flight), so callers retry over a window.
 fn zip_archive_ready(path: &Path) -> bool {
@@ -5191,6 +5313,80 @@ fn zip_archive_ready(path: &Path) -> bool {
         Some(Ok(archive)) => archive.len() > 0,
         _ => false,
     }
+}
+
+/// Adds hw-meta.json (GPU power limits, system maker and model) to a finished results ZIP.
+/// Works on a copy that replaces the ZIP only once written, so a failure leaves it untouched.
+/// Returns Ok(false) when the ZIP already has one.
+fn append_hw_meta(zip_path: &Path) -> Result<bool, String> {
+    {
+        let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
+        let archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let present = archive.file_names().any(|name| {
+            Path::new(name).file_name().and_then(|s| s.to_str())
+                .map(|base| base.eq_ignore_ascii_case("hw-meta.json")).unwrap_or(false)
+        });
+        if present { return Ok(false); }
+    }
+    let json = serde_json::to_vec_pretty(&hw_meta::cached()).map_err(|e| e.to_string())?;
+    let tmp = PathBuf::from(format!("{}.hwmeta.tmp", zip_path.to_string_lossy()));
+    fs::copy(zip_path, &tmp).map_err(|e| e.to_string())?;
+    let written = (|| -> Result<(), String> {
+        let file = fs::OpenOptions::new().read(true).write(true).open(&tmp).map_err(|e| e.to_string())?;
+        let mut writer = zip::ZipWriter::new_append(file).map_err(|e| e.to_string())?;
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("hw-meta.json", options).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut writer, &json).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, zip_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(true)
+}
+
+/// Last step for a valid results ZIP: add hw-meta.json, then write `<stem>.ready` and
+/// `<zip>.sha256` with the gate verdict. The hash is taken after the append so it covers
+/// the final ZIP. Returns Live Console lines; nothing here fails the run.
+fn finalize_result_zip(zip_path: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    match append_hw_meta(zip_path) {
+        Ok(true) => notes.push("Hardware metadata added to the results ZIP (hw-meta.json).".to_string()),
+        Ok(false) => {}
+        Err(err) => notes.push(format!("Could not add hardware metadata to the results ZIP: {}", err)),
+    }
+    let stem = zip_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let data = read_result_zip(zip_path);
+    let (build, commit) = match &data {
+        Some(d) => {
+            let (name, _version, commit) = result_run_build(d, &stem);
+            (name, commit)
+        }
+        None => (stem.clone(), String::new()),
+    };
+    let status = data.as_ref().map(result_run_status).filter(|s| !s.is_empty()).unwrap_or_else(|| "Unknown".to_string());
+    let gate = data.as_ref().and_then(|d| receipt::parse_gate_receipt(&d.gate));
+    let commit = Some(commit.as_str()).filter(|c| !c.is_empty());
+    match receipt::write_ready_marker(zip_path, &build, commit, None, &status, data.is_some(), gate.as_ref()) {
+        Ok(marker) => {
+            let verdict = marker.verdict.map(|v| format!("{:?}", v).to_uppercase()).unwrap_or_else(|| "NO RECEIPT".to_string());
+            notes.push(format!("Ready marker written: gate {}, publishable {}, SHA-256 {}.",
+                verdict, if marker.publishable { "yes" } else { "no" }, marker.sha256));
+            if let Some(gate) = &gate {
+                for reason in gate.reasons.iter().take(6) {
+                    notes.push(format!("Gate: {}", reason));
+                }
+            }
+        }
+        Err(err) => notes.push(format!("Could not write the ready marker: {}", err)),
+    }
+    notes
 }
 
 async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
@@ -5216,6 +5412,11 @@ async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     if valid {
+        let finalize_path = final_path.clone();
+        let notes = tokio::task::spawn_blocking(move || finalize_result_zip(&finalize_path)).await.unwrap_or_default();
+        for line in notes {
+            let _ = app.emit("run:log", json!({"stream":"stdout","line": line}));
+        }
         let absolute = fs::canonicalize(&final_path).unwrap_or(final_path);
         let path_str = absolute.to_string_lossy().to_string();
         let mut st = read_state();
@@ -6154,6 +6355,7 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let _ = seed_theme_files(&themes_dir());
+            hw_meta::warm_up_in_background();
             if let Ok(dir) = std::env::var("BENCH_STUDIO_PREVIEW_DIR") {
                 if !dir.trim().is_empty() {
                     let path = PathBuf::from(dir);
@@ -6221,6 +6423,71 @@ mod tests {
             writer.write_all(text.as_bytes()).expect("write zip entry");
         }
         writer.finish().expect("finish test zip");
+    }
+
+    #[test]
+    fn finalize_result_zip_adds_hw_meta_once_and_writes_ready_marker() {
+        let dir = std::env::temp_dir().join(format!("dora-finalize-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        let zip_path = dir.join("demo_run.zip");
+        write_test_zip(&zip_path, &[
+            ("gate_receipt.json", json!({"overall": "HOLD", "gates": {"frames": {"status": "HOLD", "detail": "short run"}}}).to_string()),
+            ("build-info.json", json!({"name": "demo", "commit": "0123456789abcdef"}).to_string()),
+        ]);
+
+        let notes = finalize_result_zip(&zip_path);
+        assert!(notes.iter().any(|n| n.contains("hw-meta.json")), "{:?}", notes);
+        assert!(notes.iter().any(|n| n.contains("gate HOLD")), "{:?}", notes);
+        let data = read_result_zip(&zip_path).expect("zip still readable after append");
+        assert!(data.hw_meta.is_object());
+        assert!(data.gate.is_object());
+
+        let ready = dir.join("demo_run.ready");
+        let marker: Value = serde_json::from_str(&fs::read_to_string(&ready).expect("ready marker")).expect("marker json");
+        assert_eq!(marker["verdict"], "HOLD");
+        assert_eq!(marker["publishable"], false);
+        assert_eq!(marker["commit"], "01234567");
+        assert_eq!(marker["sha256"].as_str().unwrap(), receipt::sha256_file(&zip_path).unwrap());
+        assert!(dir.join("demo_run.zip.sha256").is_file());
+
+        // A second pass must not append a duplicate entry.
+        let entries_before = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap().len();
+        let _ = finalize_result_zip(&zip_path);
+        let entries_after = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap().len();
+        assert_eq!(entries_before, entries_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gui_launcher_is_refused_and_engine_exe_passes() {
+        let dir = std::env::temp_dir().join(format!("dora-launcher-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        let launcher = dir.join("Game-Launcher.exe");
+        let engine = dir.join("game.exe");
+        fs::write(&launcher, b"x").unwrap();
+        fs::write(&engine, b"x").unwrap();
+        let err = refuse_gui_launcher(&launcher.to_string_lossy()).unwrap_err();
+        assert!(err.contains("GUI launcher") && err.contains("game.exe"), "{}", err);
+        assert!(refuse_gui_launcher(&engine.to_string_lossy()).is_ok());
+        assert_eq!(bench_game_names(&engine.to_string_lossy(), "GAME.EXE"), vec!["game.exe".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorded_hw_rows_come_from_the_zip_only() {
+        let mut data = ResultZip::default();
+        data.hw_meta = json!({"gpu_power_limit_w": 250.0, "gpu_power_enforced_w": 250.0,
+            "gpu_power_default_w": 250.0, "gpu_power_max_w": 275.0,
+            "system_manufacturer": "Maker", "system_model": "Board"});
+        let screen = summary_results_screen(&data, "demo_run", "");
+        let spec = &screen["systemSpecification"];
+        assert_eq!(spec["GPU Power Limit"], "250 W (default 250, max 275)");
+        assert_eq!(spec["System Manufacturer"], "Maker");
+        assert_eq!(spec["System Model"], "Board");
+        let empty = summary_results_screen(&ResultZip::default(), "demo_run", "");
+        assert!(empty["systemSpecification"].get("GPU Power Limit").is_none());
     }
 
     /// A Standard Kit style result ZIP: `passes` is an id-keyed map, the pass JSON summaries carry
