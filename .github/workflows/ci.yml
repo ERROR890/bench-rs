@@ -1,0 +1,69 @@
+name: CI
+
+"on":
+  push:
+  pull_request:
+
+jobs:
+  native-linux:
+    name: Linux (native)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Linux GUI libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libwayland-client0 \
+            libwayland-cursor0 \
+            libxcb1 \
+            libxcb-render0 \
+            libxcb-shape0 \
+            libxcb-xfixes0 \
+            libx11-6 \
+            libvulkan1 \
+            libgl1
+
+      - name: Check native crate
+        run: cargo check --locked -p bench-studio
+
+      - name: Run native tests
+        run: cargo test --locked -p bench-studio
+
+  native-windows:
+    name: Windows (native)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf -o rustup-init.exe https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe
+            ./rustup-init.exe -y --profile minimal --default-toolchain stable --default-host x86_64-pc-windows-msvc
+          fi
+          echo "$USERPROFILE/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Check native crate
+        run: cargo check --locked -p bench-studio
+
+      - name: Run native tests
+        run: cargo test --locked -p bench-studio

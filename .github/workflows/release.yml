@@ -1,0 +1,188 @@
+name: Release
+
+# Push a v* tag to test, build and publish a GitHub Release. The tag must match the version in
+# src-tauri/Cargo.toml and follow the release order in .githooks/check-tag-flow.sh.
+# Tags with a suffix (-beta, -rc1) are published as pre-releases.
+# Notes are docs/releases/<tag>.md, when it exists, followed by a changelog of the commits
+# since the previous tag (.github/changelog.sh), also attached as CHANGELOG.md.
+# Running the workflow by hand builds any branch into artifacts and publishes nothing.
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch, tag or commit to build (empty builds the branch chosen above)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check tag and package source
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ inputs.branch || github.sha }}
+          fetch-depth: 0
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Tag matches the version and release order
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag $TAG does not match version $VERSION in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          sh .githooks/check-tag-flow.sh "$TAG"
+
+      - name: Tracked file guards
+        env:
+          PII_REGEX: ${{ secrets.PII_REGEX }}
+        run: sh .githooks/guards.sh tree
+
+      # GPL corresponding source, with every dependency vendored.
+      - name: Package the source
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p source dist
+          git archive HEAD | tar -x -C source
+          mkdir -p source/.cargo
+          cargo vendor --locked --versioned-dirs source/vendor > source/.cargo/config.toml
+          sed -i 's|source/vendor|vendor|g' source/.cargo/config.toml
+          tar -czf "dist/Dora-Bench-$VERSION-source.tar.gz" -C source .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: dist
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows x64
+    needs: check
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Test
+        run: cargo test --locked -p bench-studio
+
+      - name: Build
+        run: cargo build --release --locked -p bench-studio
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          mkdir -p package dist
+          cp target/release/bench-studio.exe package/Dora-Bench.exe
+          cp -r assets package/assets
+          cp LICENSE CREDITS.md THIRD_PARTY.md package/
+          (cd package && 7z a -tzip "../dist/Dora-Bench-$VERSION-win-x64.zip" .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux x86_64
+    needs: check
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Install Linux GUI libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb1-dev libx11-dev libvulkan-dev libgl1-mesa-dev
+
+      - name: Test
+        run: cargo test --locked -p bench-studio
+
+      - name: Build
+        run: cargo build --release --locked -p bench-studio
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          mkdir -p package dist
+          cp target/release/bench-studio package/dora-bench
+          cp -r assets package/assets
+          cp LICENSE CREDITS.md THIRD_PARTY.md package/
+          tar -czf "dist/Dora-Bench-$VERSION-linux-x86_64.tar.gz" -C package .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: [check, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum Dora-Bench-* > SHA256SUMS.txt)
+          : > notes.md
+          if [ -f "docs/releases/$TAG.md" ]; then
+            cat "docs/releases/$TAG.md" > notes.md
+            echo >> notes.md
+          fi
+          sh .github/changelog.sh "$TAG" >> notes.md
+          cp notes.md dist/CHANGELOG.md
+          { printf '\n## SHA-256\n\n```\n'; cat dist/SHA256SUMS.txt; printf '```\n'; } >> notes.md
+          flags=()
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* --verify-tag --title "Dora Bench $TAG" \
+            --notes-file notes.md "${flags[@]}"
