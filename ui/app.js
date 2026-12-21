@@ -460,15 +460,42 @@
     return "Active benchmark kit for this project.";
   }
 
+  function selectedBenchBuild() {
+    const builds = Array.isArray(state && state.builds) ? state.builds : [];
+    const existing = builds.find((card) => card && card.slug === selectedBuildSlug);
+    if (existing) return existing;
+    const preferred = builds.find((card) => card && !card.blocked && !buildHasExe(card))
+      || builds.find((card) => card && !card.blocked)
+      || builds[0] || null;
+    selectedBuildSlug = preferred ? preferred.slug : null;
+    return preferred;
+  }
+
   function renderRunSetupBar() {
     const project = (state && state.project) || {};
     const options = project.testKitOptions || ["Standard Kit", "Activity Kit"];
     const selected = project.testKit || "Standard Kit";
+    const builds = Array.isArray(state && state.builds) ? state.builds : [];
+    const selectedCard = selectedBenchBuild();
+    const buildOptions = builds.map((card) => ({
+      value: card.slug,
+      label: `${card.name || card.slug} (${buildStatusFor(card)})`,
+    }));
+    const buildPicker = builds.length
+      ? `<div class="run-setup-select run-setup-build-select">${selectHtml("runSetupBuild", buildOptions, selectedCard ? selectedCard.slug : "")}</div>`
+      : `<div class="run-setup-desc">No builds added yet. Use + Add build to paste a repo URL.</div>`;
+    const buildBlocked = Boolean(selectedCard && selectedCard.blocked);
+    const buildTitle = buildBlocked
+      ? (selectedCard.unsafeReason || "This build is blocked as unsafe.")
+      : (selectedCard ? `Build ${selectedCard.name || selectedCard.slug} with the active kit` : "Add a build first");
     return `<div class="glass-card run-setup-bar">
       <label class="field-label run-setup-label" for="runSetupKit">Kit</label>
       <div class="run-setup-select">${selectHtml("runSetupKit", options, selected)}</div>
       <div class="run-setup-desc">${esc(kitDescription(selected))}</div>
       <button class="btn btn-sm" id="openKitSettings">Open kit settings</button>
+      <label class="field-label run-setup-label" for="runSetupBuild">Build</label>
+      ${buildPicker}
+      <button class="btn btn-sm btn-primary" id="benchBuildSelected" ${!selectedCard || buildBlocked ? "disabled" : ""} title="${esc(buildTitle)}">Build</button>
     </div>`;
   }
 
@@ -535,6 +562,40 @@
     if (liveLogs) liveLogs.onclick = () => call("open_elevated_logs_folder");
     const runKit = $("#runSetupKit");
     if (runKit) runKit.onchange = () => call("set_test_kit", runKit.value);
+    const runBuild = $("#runSetupBuild");
+    if (runBuild) runBuild.onchange = () => {
+      selectedBuildSlug = runBuild.value || null;
+      const card = (state.builds || []).find((b) => b.slug === selectedBuildSlug) || null;
+      const buildBtn = $("#benchBuildSelected");
+      if (buildBtn) {
+        const blocked = Boolean(card && card.blocked);
+        buildBtn.disabled = !card || blocked;
+        buildBtn.title = blocked
+          ? (card.unsafeReason || "This build is blocked as unsafe.")
+          : (card ? `Build ${card.name || card.slug} with the active kit` : "Add a build first");
+      }
+    };
+    const benchBuild = $("#benchBuildSelected");
+    if (benchBuild) benchBuild.onclick = () => {
+      const slug = runBuild ? runBuild.value : selectedBuildSlug;
+      if (!slug) {
+        const msg = "Add a build first.";
+        showBenchNotice(msg);
+        toast(msg);
+        return;
+      }
+      const card = (state.builds || []).find((b) => b.slug === slug);
+      if (card && card.blocked) {
+        const msg = card.unsafeReason || "This build is blocked as unsafe.";
+        showBenchNotice(msg);
+        toast(msg);
+        return;
+      }
+      selectedBuildSlug = slug;
+      showBenchNotice("");
+      pushLiveLog(`Building build: ${slug}`);
+      call("build_build", slug);
+    };
     const kitSettings = $("#openKitSettings");
     if (kitSettings) kitSettings.onclick = () => { current = "settings"; updateNav(); updateTopbar(); renderView(); };
     const consoleEl = $("#liveConsole");
@@ -1673,8 +1734,18 @@
     const submit = $("#submitUrls");
     if (submit) submit.onclick = async () => {
       const text = $("#buildUrls").value.trim();
+      const beforeSlugs = new Set(((state && state.builds) || []).map((card) => card && card.slug).filter(Boolean));
       const result = await call("add_builds", text);
-      if (result && result.ok) { closeModal(); $("#buildUrls").value = ""; current = "benchmarks"; updateNav(); updateTopbar(); renderView(); }
+      if (result && result.ok) {
+        const addedCard = ((state && state.builds) || []).find((card) => card && card.slug && !beforeSlugs.has(card.slug));
+        if (addedCard) selectedBuildSlug = addedCard.slug;
+        closeModal();
+        $("#buildUrls").value = "";
+        current = "benchmarks";
+        updateNav();
+        updateTopbar();
+        renderView();
+      }
     };
     const impExe = $("#importExe"); if (impExe) impExe.onclick = () => call("import_local_build", false);
     const impFolder = $("#importFolder"); if (impFolder) impFolder.onclick = () => call("import_local_build", true);
