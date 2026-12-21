@@ -1,0 +1,124 @@
+{
+  "author": "Pepe",
+  "id": "dora-moonrise",
+  "name": "Dora Moonrise",
+  "vars": {
+    "--accent": "#C7AEFF",
+    "--accent-soft": "rgba(175, 137, 255, 0.17)",
+    "--bg-base": "#0C0D20",
+    "--bg-panel": "rgba(15, 16, 37, 0.68)",
+    "--bg-sidebar": "rgba(12, 13, 32, 0.78)",
+    "--border-subtle": "rgba(190, 181, 255, 0.15)",
+    "--glow-1": "rgba(139, 98, 226, 0.14)",
+    "--glow-2": "rgba(71, 158, 231, 0.09)",
+    "--bg": "#0C0D20",
+    "--panel-blur": "22px",
+    "--glass-strong": "rgba(24, 24, 48, 0.98)",
+    "--surface": "rgba(189, 181, 255, 0.075)",
+    "--surface-hover": "rgba(189, 181, 255, 0.15)",
+    "--border": "rgba(190, 181, 255, 0.24)",
+    "--border-soft": "rgba(190, 181, 255, 0.10)",
+    "--accent-2": "#8EDBFA",
+    "--glow-3": "rgba(185, 121, 233, 0.06)",
+    "--text": "#F0EEFF",
+    "--muted": "#BDBDDB",
+    "--dim": "#9F9FBE",
+    "--green": "#79E0C1",
+    "--amber": "#FFD58B",
+    "--red": "#FF91A8",
+    "--cta-text": "#15152F",
+    "--sans": "\"Segoe UI\", Inter, system-ui, sans-serif",
+    "--mono": "\"Cascadia Mono\", Consolas, monospace"
+  },
+  "backgroundImage": "dora-orbit.png",
+  "assets": {
+    "seated": "seated.png",
+    "builds": "builds.png",
+    "results": "results.png",
+    "gates": "gates.png",
+    "freecam": "freecam.png",
+    "director": "director.png",
+    "settings": "settings.png",
+    "nav-benchmarks": "nav-benchmarks.svg",
+    "nav-builds": "nav-builds.svg",
+    "nav-freecam": "nav-freecam.png",
+    "nav-results": "nav-results.svg",
+    "nav-gates": "nav-gates.svg",
+    "nav-director": "nav-director.svg",
+    "nav-settings": "nav-settings.svg",
+    "peek": "peek.png",
+    "mark": "mark.png",
+    "orbit": "orbit.svg",
+    "halo": "halo.svg",
+    "eclipse": "eclipse.svg",
+    "starlight": "starlight.svg"
+  },
+  "pages": {
+    "benchmarks": {
+      "illustration": "seated",
+      "icon": "nav-benchmarks",
+      "vars": {
+        "--accent": "#C7AEFF"
+      },
+      "header": "peek"
+    },
+    "builds": {
+      "illustration": "builds",
+      "icon": "nav-builds",
+      "vars": {
+        "--accent": "#ACBDFF"
+      }
+    },
+    "freecam": {
+      "illustration": "freecam",
+      "icon": "nav-freecam",
+      "vars": {
+        "--accent": "#E6ADFF"
+      }
+    },
+    "results": {
+      "illustration": "results",
+      "icon": "nav-results",
+      "vars": {
+        "--accent": "#8EDBFA",
+        "--chart-current": "#8EDBFA",
+        "--chart-reference": "#DEABFF"
+      }
+    },
+    "gates": {
+      "illustration": "gates",
+      "icon": "nav-gates",
+      "vars": {
+        "--accent": "#85E3CD"
+      }
+    },
+    "director": {
+      "illustration": "director",
+      "icon": "nav-director",
+      "vars": {
+        "--accent": "#E6ADFF"
+      }
+    },
+    "settings": {
+      "illustration": "settings",
+      "icon": "nav-settings",
+      "vars": {
+        "--accent": "#D2BBFF"
+      }
+    }
+  },
+  "logo": "mark",
+  "headerLayout": "side",
+  "loadingTitle": "DORA Benchmark Studio",
+  "loadingCaption": "Moonrise  ·  Preparing workspace",
+  "buttons": {
+    "primary": {
+      "normal": "orbit",
+      "hover": "halo",
+      "pressed": "eclipse"
+    },
+    "navigation": {
+      "selected": "starlight"
+    }
+  }
+}
