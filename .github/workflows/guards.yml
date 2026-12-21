@@ -1,0 +1,55 @@
+# Same checks as the local git hooks (.githooks), so a commit made without them still gets checked.
+# Personal paths: add a repository secret PII_REGEX (an extended regex) for the tree scan.
+name: guards
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  guards:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+
+      - name: Tracked files (license, tokens, personal paths, release notes, PresentMon notice)
+        env:
+          PII_REGEX: ${{ secrets.PII_REGEX }}
+        run: sh .githooks/guards.sh tree
+
+      - name: New commits (noreply emails, no attribution trailers)
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            sh .githooks/guards.sh range "$PR_BASE..$PR_HEAD"
+          elif [ "$REF_TYPE" = branch ] && [ -n "$BEFORE" ] && [ -n "$(printf '%s' "$BEFORE" | tr -d 0)" ]; then
+            sh .githooks/guards.sh range "$BEFORE..$AFTER"
+          else
+            echo "No commit range to check."
+          fi
+
+      - name: Release order (beta, rc1, rc2, stable; vX.Y.Z.N hotfixes exempt)
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sh .githooks/check-tag-flow.sh "$TAG"
+
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: cargo test
+        run: cargo test --workspace --locked
