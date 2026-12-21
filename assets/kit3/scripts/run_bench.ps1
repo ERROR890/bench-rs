@@ -19,7 +19,10 @@ param(
 . (Join-Path $PSScriptRoot '..\config.ps1')
 . (Join-Path $PSScriptRoot 'rt_profiles.ps1')
 . (Join-Path $Kit 'fair\fair.ps1')
-$out = Join-Path $Kit "results\$Name"
+# The results root: Dora sends a user-owned folder (BENCH_RESULTS_DIR) when the kit's own
+# results folder is write-denied (os error 5), so the run can start without a UAC prompt.
+$resultsRoot = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $Kit 'results' }
+$out = Join-Path $resultsRoot $Name
 $b = Join-Path $PSScriptRoot 'bench.ps1'
 $build = $Name -replace '-s[sx](-[^-]+)?$', ''   # a re-run's suffix too (vodka-ss-055, shadder-ss-2)
 $info = Get-Content (Join-Path $BuildsDir "build-info\$build.json") -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json

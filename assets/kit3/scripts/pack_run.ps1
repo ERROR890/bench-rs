@@ -10,7 +10,10 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot '..\config.ps1')
 $o = $Kit
-$run = "$o\results\$Name"
+# The results root: Dora sends a user-owned folder (BENCH_RESULTS_DIR) when the kit's own
+# results folder is write-denied (os error 5), so packing reads the run from there.
+$resultsRoot = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { "$o\results" }
+$run = Join-Path $resultsRoot $Name
 if (-not (Test-Path $run)) { "pack: no $run"; return }
 $zips = "$o\zips"; New-Item -ItemType Directory -Force $zips | Out-Null
 $zip = "$zips\$Name.zip"
@@ -105,7 +108,7 @@ $hasCrash = @($all | Where-Object { Is-CrashArtifact $_ }).Count -gt 0
 $from = ($all | Measure-Object LastWriteTime -Minimum).Minimum.AddMinutes(-5)
 $to = ($all | Measure-Object LastWriteTime -Maximum).Maximum.AddMinutes(2)
 # The queue's log of the run starts with it: from then on only (no margin, or the run before leaks in).
-if (Test-Path "$o\results\$Name.log") { $from = (Get-Item "$o\results\$Name.log").CreationTime.AddSeconds(20) }
+if (Test-Path "$resultsRoot\$Name.log") { $from = (Get-Item "$resultsRoot\$Name.log").CreationTime.AddSeconds(20) }
 # Game logs written in that window, from the places the builds write them.
 $logDirs = @("$o\gamelogs", "$env:LOCALAPPDATA\victory\logs") +
     @(Get-ChildItem $BuildsDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'runs' })
@@ -133,9 +136,9 @@ function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap) {
         } elseif (Test-PackTextFile $f) { Write-PackScrubbed $f.FullName $dst }
         else { Copy-Item $f.FullName $dst }
     }
-    if (Test-Path "$o\results\$Name.log") { Write-PackScrubbed "$o\results\$Name.log" "$tmp\queue-run.log" }
-    if (Test-Path "$o\results\pc-info.json") { Write-PackScrubbed "$o\results\pc-info.json" "$tmp\pc-info.json" }
-    if (Test-Path "$o\results\run-info.json") { Write-PackScrubbed "$o\results\run-info.json" "$tmp\run-info.json" }
+    if (Test-Path "$resultsRoot\$Name.log") { Write-PackScrubbed "$resultsRoot\$Name.log" "$tmp\queue-run.log" }
+    if (Test-Path "$resultsRoot\pc-info.json") { Write-PackScrubbed "$resultsRoot\pc-info.json" "$tmp\pc-info.json" }
+    if (Test-Path "$resultsRoot\run-info.json") { Write-PackScrubbed "$resultsRoot\run-info.json" "$tmp\run-info.json" }
     # Which build this was: its source, version and commit, and how the kit ran it (Setup writes it).
     $bi = Join-Path $BuildsDir ("build-info\" + ($Name -replace '-(ss|sx)$', '') + ".json")
     if (Test-Path $bi) { Write-PackScrubbed $bi "$tmp\build-info.json" }

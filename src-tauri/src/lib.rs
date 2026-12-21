@@ -48,6 +48,8 @@ struct PreparedRun {
     configured_heap_mb: Option<u32>,
     /// Slug of the build this run belongs to, so a failed run can be retried by slug.
     target_slug: String,
+    /// Live Console notes emitted just before the run starts (results fallback and such).
+    pre_run_notes: Vec<String>,
 }
 
 struct FinishedRun {
@@ -1024,19 +1026,52 @@ fn utf16le_base64(text: &str) -> String {
     out
 }
 
-/// Runs takeown and icacls on `paths` in an elevated PowerShell window. Start-Process
-/// -Verb RunAs makes Windows show the UAC prompt, and -Wait keeps the hidden non-elevated
-/// caller blocked until the elevated reset finishes. The inner script travels as an
-/// -EncodedCommand because Start-Process joins -ArgumentList with spaces, so a plain
-/// -Command string with spaces would be split.
-fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
+/// Runs takeown and an explicit icacls grant on `paths` in an elevated PowerShell window.
+/// Start-Process -Verb RunAs makes Windows show the UAC prompt, and -Wait keeps the hidden
+/// non-elevated caller blocked until the elevated reset finishes. The inner script travels
+/// as an -EncodedCommand because Start-Process joins -ArgumentList with spaces, so a plain
+/// -Command string with spaces would be split. takeown runs without /A so ownership goes to
+/// the account running the elevated window instead of the Administrators group, and the
+/// grant hands the interactive user full control (a plain icacls /reset would only restore
+/// inherited ACLs, which can still leave the folder unwritable for a non-elevated user).
+/// The grant account is captured from this non-elevated process before elevating, because
+/// the elevated window can run under a different account.
+/// The icacls line the elevated repair runs for one folder: an explicit full-control
+/// grant to the interactive user's account when it is known, else the inherited-ACL
+/// reset fallback.
+fn elevated_repair_grant_line(account: Option<&str>) -> String {
+    match account {
+        Some(user) if !user.trim().is_empty() => {
+            format!("icacls $p /grant '{}:(OI)(CI)F' /T /C /Q 2>&1 | Out-Null", user.trim().replace('\'', "''"))
+        }
+        _ => "icacls $p /reset /T /C /Q 2>&1 | Out-Null".to_string(),
+    }
+}
+
+/// The inner PowerShell script the elevated repair window runs: takeown without /A (so
+/// ownership goes to the elevated account, not the Administrators group) and the icacls
+/// grant line for the interactive user's account.
+fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let quoted: Vec<String> = paths.iter()
         .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
         .collect();
-    let inner = format!(
-        "foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    takeown /F $p /R /A /D Y 2>&1 | Out-Null\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    icacls $p /reset /T /C /Q 2>&1 | Out-Null\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
-        quoted.join(",")
-    );
+    format!(
+        "foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    takeown /F $p /R /D Y 2>&1 | Out-Null\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
+        quoted.join(","),
+        elevated_repair_grant_line(account)
+    )
+}
+
+fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
+    // The grant must name the interactive user's account, not the elevated window's
+    // account, so it is captured from this non-elevated process before elevating.
+    let account = std::env::var("USERDOMAIN").ok()
+        .map(|domain| domain.trim().to_string())
+        .filter(|domain| !domain.is_empty())
+        .zip(std::env::var("USERNAME").ok().map(|user| user.trim().to_string()).filter(|user| !user.is_empty()))
+        .map(|(domain, user)| format!("{}\\{}", domain, user))
+        .or_else(|| std::env::var("USERNAME").ok().map(|user| user.trim().to_string()).filter(|user| !user.is_empty()));
+    let inner = elevated_repair_script(paths, account.as_deref());
     let outer = format!(
         "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'",
         utf16le_base64(&inner)
@@ -1057,6 +1092,88 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
             ))
         }
         Err(err) => Err(format!("Could not start the elevated permission reset: {}", err)),
+    }
+}
+
+/// The user-owned results root Dora falls back to when a kit's own results folder is
+/// write-denied (os error 5): <LOCALAPPDATA>\DoraBench\results\<kit>-<hash>, one folder
+/// per kit so two kits never share results.
+fn results_fallback_root(kit_root: &Path) -> PathBuf {
+    let base_local = std::env::var("LOCALAPPDATA").ok()
+        .map(|value| PathBuf::from(value))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let kit_dir = kit_root.file_name().and_then(|name| name.to_str()).unwrap_or("kit");
+    let clean: String = kit_dir.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let clean = clean.trim_matches('-');
+    let base = if clean.is_empty() { "kit".to_string() } else { clean.to_string() };
+    let mut hasher = Sha256::new();
+    hasher.update(kit_root.to_string_lossy().to_ascii_lowercase().as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    base_local.join("DoraBench").join("results").join(format!("{}-{}", base, &digest[..8]))
+}
+
+/// The fallback results root persisted for this project, when it still exists.
+fn persisted_results_fallback(project: &Value) -> Option<PathBuf> {
+    let raw = project.get("results_fallback_dir").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if raw.is_empty() { return None; }
+    let path = PathBuf::from(raw);
+    if path.is_dir() { Some(path) } else { None }
+}
+
+/// Records the fallback results root for the active project so later runs reuse it.
+fn persist_results_fallback(fallback: &Path) {
+    let mut st = read_state();
+    let idx = active_index(&st);
+    st["projects"][idx]["results_fallback_dir"] = json!(fallback.to_string_lossy().to_string());
+    let _ = write_state(&st);
+}
+
+/// The results root a run should use: when the kit's own results folder probe fails with
+/// Access is denied (os error 5), a user-owned fallback folder so the run can start
+/// without a UAC prompt; Fix Permissions (Admin) stays available to reclaim the original.
+/// Other probe failures (read-only, missing parent) block the run with the usual STOP.
+enum ResultsRoot {
+    Default,
+    Fallback(PathBuf),
+    Blocked(String),
+}
+
+fn resolve_results_root(kit_root: &Path, project: &Value) -> (ResultsRoot, Vec<String>) {
+    let default_root = kit_root.join("results");
+    match probe_folder_writable_detailed(&default_root, "the kit results folder") {
+        Ok(_) => (ResultsRoot::Default, Vec::new()),
+        Err(blocked) => {
+            if !blocked.permission_denied {
+                // Read-only or missing parent: not the os error 5 case; keep the run
+                // blocked with the usual STOP message.
+                return (ResultsRoot::Blocked(blocked_stop_message(&[blocked])), Vec::new());
+            }
+            let note = |root: &Path| format!(
+                "NOTE: {} is not writable (Access is denied); results for this kit go to {}.",
+                display_path(&blocked.path),
+                display_path(root)
+            );
+            if let Some(existing) = persisted_results_fallback(project) {
+                if probe_folder_writable_detailed(&existing, "the fallback results folder").is_ok() {
+                    let note_text = note(&existing);
+                    return (ResultsRoot::Fallback(existing), vec![note_text]);
+                }
+            }
+            let candidate = results_fallback_root(kit_root);
+            if fs::create_dir_all(&candidate).is_err()
+                || probe_folder_writable_detailed(&candidate, "the fallback results folder").is_err()
+            {
+                return (ResultsRoot::Blocked(format!(
+                    "STOP: {}. The user-owned fallback folder could not be created either. Use Fix Permissions (Admin) to reclaim the original, or move the kit to a folder your Windows account owns.",
+                    blocked.message
+                )), Vec::new());
+            }
+            let note_text = note(&candidate);
+            persist_results_fallback(&candidate);
+            (ResultsRoot::Fallback(candidate), vec![note_text])
+        }
     }
 }
 
@@ -3863,6 +3980,50 @@ fn patch_start_bench_nvidia_heap_text(original: &str) -> String {
     }
 }
 
+/// Points the installed Start-Bench.ps1's results writes at BENCH_RESULTS_DIR, so a
+/// user-owned fallback results folder (os error 5 on the kit's own results folder) covers
+/// run-info, the resume list, the per-run logs and the cancel marker too. Idempotent.
+fn patch_start_bench_results_dir_text(original: &str) -> String {
+    if original.contains("BENCH_RESULTS_DIR") { return original.to_string(); }
+    let normalized = original.replace("\r\n", "\n");
+    let mut text = normalized;
+    let anchor = "New-Item -ItemType Directory -Force \"$dir\\results\", \"$dir\\zips\", \"$dir\\gamelogs\" | Out-Null";
+    let replacement = "$resultsDir = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $dir 'results' }\nNew-Item -ItemType Directory -Force $resultsDir, \"$dir\\zips\", \"$dir\\gamelogs\" | Out-Null";
+    if text.contains(anchor) { text = text.replacen(anchor, replacement, 1); }
+    text = text.replace("ConvertTo-Json | Set-Content \"$dir\\results\\run-info.json\" -Encoding ascii", "ConvertTo-Json | Set-Content \"$resultsDir\\run-info.json\" -Encoding ascii");
+    text = text.replace("Write-Output (\"FAIRBENCH_CANCELLED=\" + (Join-Path $dir 'results'))", "Write-Output (\"FAIRBENCH_CANCELLED=\" + $resultsDir)");
+    text = text.replace("$done = @(Get-Content \"$dir\\results\\done.txt\" -ErrorAction SilentlyContinue)", "$done = @(Get-Content \"$resultsDir\\done.txt\" -ErrorAction SilentlyContinue)");
+    text = text.replace("| Tee-Object -FilePath \"$dir\\results\\$($next.Name).log\"", "| Tee-Object -FilePath \"$resultsDir\\$($next.Name).log\"");
+    text = text.replace("Add-Content \"$dir\\results\\done.txt\" $next.Name", "Add-Content \"$resultsDir\\done.txt\" $next.Name");
+    if original.contains("\r\n") { text.replace('\n', "\r\n") } else { text }
+}
+
+/// Points the installed run_bench.ps1's results root at BENCH_RESULTS_DIR. Idempotent.
+fn patch_run_bench_results_dir_text(original: &str) -> String {
+    if original.contains("BENCH_RESULTS_DIR") { return original.to_string(); }
+    let anchor = "$out = Join-Path $Kit \"results\\$Name\"";
+    if !original.contains(anchor) { return original.to_string(); }
+    let normalized = original.replace("\r\n", "\n");
+    let replacement = "# The results root: Dora sends a user-owned folder (BENCH_RESULTS_DIR) when the kit's own\n# results folder is write-denied (os error 5), so the run can start without a UAC prompt.\n$resultsRoot = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $Kit 'results' }\n$out = Join-Path $resultsRoot $Name";
+    let text = normalized.replacen(anchor, replacement, 1);
+    if original.contains("\r\n") { text.replace('\n', "\r\n") } else { text }
+}
+
+/// Points the installed pack_run.ps1 at BENCH_RESULTS_DIR so a fallback run still packs.
+/// Idempotent.
+fn patch_pack_run_results_dir_text(original: &str) -> String {
+    if original.contains("BENCH_RESULTS_DIR") { return original.to_string(); }
+    let anchor = "$run = \"$o\\results\\$Name\"";
+    if !original.contains(anchor) { return original.to_string(); }
+    let normalized = original.replace("\r\n", "\n");
+    let replacement = "# The results root: Dora sends a user-owned folder (BENCH_RESULTS_DIR) when the kit's own\n# results folder is write-denied (os error 5), so packing reads the run from there.\n$resultsRoot = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { \"$o\\results\" }\n$run = Join-Path $resultsRoot $Name";
+    let mut text = normalized.replacen(anchor, replacement, 1);
+    text = text.replace("\"$o\\results\\$Name.log\"", "\"$resultsRoot\\$Name.log\"");
+    text = text.replace("\"$o\\results\\pc-info.json\"", "\"$resultsRoot\\pc-info.json\"");
+    text = text.replace("\"$o\\results\\run-info.json\"", "\"$resultsRoot\\run-info.json\"");
+    if original.contains("\r\n") { text.replace('\n', "\r\n") } else { text }
+}
+
 fn kit3_wrapper_script() -> String {
     let mut script = String::new();
     script.push_str("param(\n    [string]$Runner = '',\n    [string]$KitRoot = '',\n    [Parameter(ValueFromRemainingArguments=$true)]\n    [string[]]$RunnerArgs = @()\n)\n$ErrorActionPreference = 'Continue'\n");
@@ -4109,6 +4270,26 @@ fn repair_activity_kit_scripts(root: &Path) {
             "$q = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { & nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null }",
         )],
     );
+    // The results-folder fallback: point run_bench.ps1 and pack_run.ps1 at
+    // BENCH_RESULTS_DIR so an os error 5 results folder does not stop the run.
+    for (name, patch_fn) in [
+        ("run_bench.ps1", patch_run_bench_results_dir_text as fn(&str) -> String),
+        ("pack_run.ps1", patch_pack_run_results_dir_text as fn(&str) -> String),
+    ] {
+        let path = root.join("scripts").join(name);
+        if !path.is_file() { continue; }
+        match fs::read_to_string(&path) {
+            Ok(original) => {
+                let updated = patch_fn(&original);
+                if updated != original {
+                    if let Err(err) = fs::write(&path, updated) {
+                        log_permission_reset_warning(format!("Could not update {}: {}", path.display(), err));
+                    }
+                }
+            }
+            Err(err) => log_permission_reset_warning(format!("Could not read {}: {}", path.display(), err)),
+        }
+    }
     let uint_fix = [(
         "SetConsoleMode(h, m & ~0x0040)",
         "SetConsoleMode(h, m & ~0x40u)",
@@ -4127,6 +4308,7 @@ fn repair_activity_kit_scripts(root: &Path) {
         match patch_start_bench_text(&text) {
             Ok(updated) => {
                 text = patch_start_bench_nvidia_heap_text(&updated);
+                text = patch_start_bench_results_dir_text(&text);
                 if script_has_permission_reset(&start_bench) || text_has_permission_reset(&text) {
                     eprintln!("[permission-reset] Start-Bench.ps1: script patch active ({})", start_bench.display());
                 } else {
@@ -4503,6 +4685,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let use_kit3 = normalize_kit(kit_raw) == "kit3" || !standard_root.join("Start-Bench.ps1").is_file();
     let assets_root = find_bundled_assets_root(&project);
     let guard_stop_root;
+    let mut pre_run_notes: Vec<String> = Vec::new();
     let mut command = if use_kit3 {
         let Some(source_root) = assets_root.as_ref().map(|assets| assets.join("kit3")).filter(|p| p.is_dir())
             .or_else(|| find_kit3_root(&project)) else {
@@ -4568,16 +4751,26 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         if allow_no_etw {
             cmd.env("BENCH_ALLOW_NO_ETW", "1");
         }
+        // The kit's own pre-flight runs inside run_bench.ps1, so give it a writable results
+        // root here when the kit's results folder is write-denied (os error 5).
+        let (results_root, notes) = resolve_results_root(&root, &project);
+        if let ResultsRoot::Blocked(message) = &results_root {
+            return prepare_fail(item_id.as_deref(), message.clone());
+        }
+        if let ResultsRoot::Fallback(fallback) = &results_root {
+            cmd.env("BENCH_RESULTS_DIR", fallback.to_string_lossy().to_string());
+        }
+        pre_run_notes = notes;
         cmd.current_dir(&root);
         cmd
     } else {
         let root = standard_root.clone();
         reset_kit_permissions(&kit_permission_reset_paths(false, &root));
         // Pre-flight write checks, before the runner or Dora's runner.json update writes
-        // anything: the results folder the passes write into, and this build's folder in
-        // the kit (runner.json and the play scripts are read and rewritten around the run).
+        // anything: this build's folder in the kit (runner.json and the play scripts are
+        // read and rewritten around the run). The results folder is handled below so an
+        // Access is denied (os error 5) results folder falls back instead of blocking.
         if let Err(message) = check_folders_writable(&[
-            ("the results folder", root.join("results")),
             ("the build's folder in the kit", root.join("builds").join(&target_slug)),
         ]) {
             return prepare_fail(item_id.as_deref(), message);
@@ -4624,6 +4817,14 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
             cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
         }
+        let (results_root, notes) = resolve_results_root(&root, &project);
+        if let ResultsRoot::Blocked(message) = &results_root {
+            return prepare_fail(item_id.as_deref(), message.clone());
+        }
+        if let ResultsRoot::Fallback(fallback) = &results_root {
+            cmd.env("BENCH_RESULTS_DIR", fallback.to_string_lossy().to_string());
+        }
+        pre_run_notes = notes;
         cmd.current_dir(&root);
         cmd
     };
@@ -4643,6 +4844,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         disk_guard_gb: project_disk_guard_gb(&project),
         guard_roots, guard_stop_root, reset_paths,
         use_kit3, configured_heap_mb, target_slug,
+        pre_run_notes,
     })
 }
 
@@ -4965,6 +5167,9 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                     }
                     if let Ok(mut status) = ctx.job_status.lock() { *status = status_value; }
                     if let Ok(mut started) = ctx.started_at.lock() { *started = Some(Instant::now()); }
+                    for note in retry_prepared.pre_run_notes.iter() {
+                        let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
+                    }
                     match retry_prepared.command.spawn() {
                         Ok(mut retry_child) => {
                             if let Ok(mut guard) = ctx.job_pid.lock() { *guard = retry_child.id(); }
@@ -5069,6 +5274,9 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         loop {
             match prepare_run_for(None, true) {
                 Ok(mut next_prepared) => {
+                    for note in next_prepared.pre_run_notes.iter() {
+                        let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
+                    }
                     match next_prepared.command.spawn() {
                         Ok(next_child) => { next = Some((next_child, next_prepared)); break; }
                         Err(err) => {
@@ -5126,6 +5334,9 @@ async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<Str
             return Ok(json!({"ok": false, "message": text}));
         }
     };
+    for note in prepared.pre_run_notes.iter() {
+        let _ = app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
+    }
     let child = match prepared.command.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -6064,6 +6275,96 @@ mod tests {
         // Cleanup: drop the deny ACE so the temp folder can be removed again.
         let _ = TestCommand::new("icacls").arg(&locked).args(["/remove:d", "*S-1-1-0"]).output();
         let _ = fs::remove_dir_all(tmp.path());
+    }
+
+    #[test]
+    fn elevated_repair_takes_ownership_without_admin_group_and_grants_the_user() {
+        let paths = vec![PathBuf::from(r"C:\kit\results")];
+        let script = elevated_repair_script(&paths, Some(r"DESKTOP\b0ltg"));
+        assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
+        assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\b0ltg:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
+
+        // Without an account (no USERNAME env), the script falls back to the old reset.
+        let fallback = elevated_repair_script(&paths, None);
+        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
+        assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
+
+        // An account with an apostrophe must stay a valid single-quoted PowerShell string.
+        let odd = elevated_repair_script(&paths, Some("O'BRIEN\\user"));
+        assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /Q"), "escaped account: {}", odd);
+    }
+
+    #[test]
+    fn results_fallback_root_is_stable_per_kit_and_user_owned() {
+        let kits = std::env::temp_dir().join("bench-studio-fallback-test").join("kits");
+        let a = results_fallback_root(&kits.join("kit3"));
+        let b = results_fallback_root(&kits.join("2541b490"));
+        assert_eq!(results_fallback_root(&kits.join("kit3")), a,
+            "the same kit root must always map to the same fallback folder");
+        assert_ne!(a, b, "two kits must not share a fallback results folder");
+        assert!(a.to_string_lossy().to_ascii_lowercase().contains(r"dorabench\results"),
+            "the fallback must live under the user-owned DoraBench results root: {}", a.display());
+        assert!(a.to_string_lossy().contains("kit3") || a.to_string_lossy().contains("kit3-"),
+            "the kit name should appear in the fallback folder: {}", a.display());
+    }
+
+    #[test]
+    fn persisted_results_fallback_reads_only_existing_dirs() {
+        let tmp = TestDir::new("results-fallback-persisted");
+        let dir = tmp.path().join("fallback");
+        fs::create_dir_all(&dir).unwrap();
+        let project = json!({"results_fallback_dir": dir.to_string_lossy().to_string()});
+        assert_eq!(persisted_results_fallback(&project), Some(dir.clone()));
+        assert_eq!(persisted_results_fallback(&json!({})), None);
+        assert_eq!(persisted_results_fallback(&json!({"results_fallback_dir": tmp.path().join("missing").to_string_lossy().to_string()})), None);
+    }
+
+    #[test]
+    fn resolve_results_root_uses_the_kit_results_folder_when_writable() {
+        let tmp = TestDir::new("results-root-ok");
+        let kit = tmp.path().join("kit");
+        fs::create_dir_all(kit.join("results")).unwrap();
+        let (root, notes) = resolve_results_root(&kit, &json!({}));
+        assert!(matches!(root, ResultsRoot::Default), "a writable results folder must be used as-is");
+        assert!(notes.is_empty(), "no notes expected: {:?}", notes);
+    }
+
+    #[test]
+    fn results_dir_patches_cover_all_writes_and_are_idempotent() {
+        // run_bench.ps1
+        let run_bench = "$out = Join-Path $Kit \"results\\$Name\"\n";
+        let patched = patch_run_bench_results_dir_text(run_bench);
+        assert!(patched.contains("if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $Kit 'results' }"), "run_bench patch: {}", patched);
+        assert!(patched.contains("$out = Join-Path $resultsRoot $Name"), "run_bench patch: {}", patched);
+        assert_eq!(patch_run_bench_results_dir_text(&patched), patched, "run_bench patch must be idempotent");
+
+        // Start-Bench.ps1
+        let start_bench = "New-Item -ItemType Directory -Force \"$dir\\results\", \"$dir\\zips\", \"$dir\\gamelogs\" | Out-Null\n\
+            ConvertTo-Json | Set-Content \"$dir\\results\\run-info.json\" -Encoding ascii\n\
+            if (Test-Path \"$dir\\STOP\") { Write-Output (\"FAIRBENCH_CANCELLED=\" + (Join-Path $dir 'results')); break }\n\
+            $done = @(Get-Content \"$dir\\results\\done.txt\" -ErrorAction SilentlyContinue)\n\
+            & \"$dir\\scripts\\run_bench.ps1\" @a *>&1 | Tee-Object -FilePath \"$dir\\results\\$($next.Name).log\"\n\
+            Add-Content \"$dir\\results\\done.txt\" $next.Name\n\
+            & \"$dir\\scripts\\pack_run.ps1\" -Name $next.Name *>&1 | Tee-Object -FilePath \"$dir\\results\\$($next.Name).log\" -Append\n";
+        let patched_start = patch_start_bench_results_dir_text(start_bench);
+        assert!(patched_start.contains("if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $dir 'results' }"), "Start-Bench patch: {}", patched_start);
+        assert!(!patched_start.contains("$dir\\results"), "every results write must move to $resultsDir: {}", patched_start);
+        assert!(patched_start.contains("$resultsDir\\run-info.json") && patched_start.contains("$resultsDir\\done.txt") && patched_start.contains("$resultsDir\\$($next.Name).log"),
+            "Start-Bench patch: {}", patched_start);
+        assert_eq!(patch_start_bench_results_dir_text(&patched_start), patched_start, "Start-Bench patch must be idempotent");
+
+        // pack_run.ps1
+        let pack_run = "$run = \"$o\\results\\$Name\"\n\
+            if (Test-Path \"$o\\results\\$Name.log\") { $from = (Get-Item \"$o\\results\\$Name.log\").CreationTime.AddSeconds(20) }\n\
+            if (Test-Path \"$o\\results\\pc-info.json\") { Write-PackScrubbed \"$o\\results\\pc-info.json\" \"$tmp\\pc-info.json\" }\n\
+            if (Test-Path \"$o\\results\\run-info.json\") { Write-PackScrubbed \"$o\\results\\run-info.json\" \"$tmp\\run-info.json\" }\n";
+        let patched_pack = patch_pack_run_results_dir_text(pack_run);
+        assert!(patched_pack.contains("if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { \"$o\\results\" }"), "pack patch: {}", patched_pack);
+        assert!(patched_pack.contains("$run = Join-Path $resultsRoot $Name"), "pack patch: {}", patched_pack);
+        assert!(!patched_pack.contains("$o\\results\\"), "every pack read must move to $resultsRoot: {}", patched_pack);
+        assert_eq!(patch_pack_run_results_dir_text(&patched_pack), patched_pack, "pack patch must be idempotent");
     }
 
     #[test]

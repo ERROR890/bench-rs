@@ -254,7 +254,10 @@ function Restore-Switches {
     }
 }
 
-New-Item -ItemType Directory -Force "$dir\results", "$dir\zips", "$dir\gamelogs" | Out-Null
+# The results root: Dora sends a user-owned folder (BENCH_RESULTS_DIR) when the kit's own
+# results folder is write-denied (os error 5), so the run can start without a UAC prompt.
+$resultsDir = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $dir 'results' }
+New-Item -ItemType Directory -Force $resultsDir, "$dir\zips", "$dir\gamelogs" | Out-Null
 $envBuildSlug = if ($env:BENCH_BUILD_SLUG) { $env:BENCH_BUILD_SLUG.Trim() } else { '' }
 # The game's output goes to gamelogs\<slug>\play.log; the first generated launchers did not create that folder.
 if ($envBuildSlug) { New-Item -ItemType Directory -Force -Path (Join-Path $dir "gamelogs\$envBuildSlug") | Out-Null }
@@ -322,7 +325,7 @@ $p.WaitForExit()
 $consoles = if ($env:BENCH_PROFILE -in 'series-s','series-x') { @($env:BENCH_PROFILE) } else { @('series-s', 'series-x') }
 & "$dir\scripts\pc_info.ps1" | Out-Null
 [ordered]@{ code = $Code; kit = '2026-12-12-fair-gpu'; standard = 'fair test: console settings at 60 fps, shortcuts off'; started = (Get-Date).ToString('s'); utcOffsetMin = [int][TimeZoneInfo]::Local.GetUtcOffset((Get-Date)).TotalMinutes } |
-    ConvertTo-Json | Set-Content "$dir\results\run-info.json" -Encoding ascii
+    ConvertTo-Json | Set-Content "$resultsDir\run-info.json" -Encoding ascii
 $games = 'victory', 'larp', 'MiniXS', 'shadder', 'dilih', 'game'
 # Plus every program in the queue (builds added in Setup run under their own names).
 $games = @($games + @(Get-Content "$dir\queue.txt" | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { ($_ -split '\|')[2] }) | Select-Object -Unique)
@@ -330,8 +333,8 @@ function Resolve-Kit([string]$p) { if (-not $p) { return $p }; if ([IO.Path]::Is
 try {
     $sessionDone = @()
     while ($true) {
-        if (Test-Path "$dir\STOP") { 'STOP file: bench ends'; Write-Output ("FAIRBENCH_CANCELLED=" + (Join-Path $dir 'results')); break }
-        $done = @(Get-Content "$dir\results\done.txt" -ErrorAction SilentlyContinue)
+        if (Test-Path "$dir\STOP") { 'STOP file: bench ends'; Write-Output ("FAIRBENCH_CANCELLED=" + $resultsDir); break }
+        $done = @(Get-Content "$resultsDir\done.txt" -ErrorAction SilentlyContinue)
         if ($Only) { $done = @($done | Where-Object { -not $_.StartsWith("$Only-") }) + @($sessionDone) }
         $runs = foreach ($l in (Get-Content "$dir\queue.txt" | Where-Object { $_ -and -not $_.StartsWith('#') })) {
             $f = $l -split '\|'
@@ -350,12 +353,12 @@ try {
         if ($f[4] -eq '1') { $a.Mandatory = $true }
         if ($f.Count -gt 6 -and $f[6]) { $a.DataEnv = $f[6] }
         $a.Rt = if ($f.Count -gt 7 -and $f[7]) { $f[7] } else { 'none' }
-        & "$dir\scripts\run_bench.ps1" @a *>&1 | Tee-Object -FilePath "$dir\results\$($next.Name).log"
+        & "$dir\scripts\run_bench.ps1" @a *>&1 | Tee-Object -FilePath "$resultsDir\$($next.Name).log"
         # switches.json must be pristine before this run is packed (Find-Culprit is in-memory only; this catches leaks).
         Restore-Switches
-        Add-Content "$dir\results\done.txt" $next.Name
+        Add-Content "$resultsDir\done.txt" $next.Name
         $sessionDone += $next.Name
-        & "$dir\scripts\pack_run.ps1" -Name $next.Name *>&1 | Tee-Object -FilePath "$dir\results\$($next.Name).log" -Append
+        & "$dir\scripts\pack_run.ps1" -Name $next.Name *>&1 | Tee-Object -FilePath "$resultsDir\$($next.Name).log" -Append
         $zipPath = Join-Path $dir "zips\$($next.Name).zip"
         if (Test-Path -LiteralPath $zipPath) { Write-Output ("FAIRBENCH_ZIP=" + $zipPath) }
     }

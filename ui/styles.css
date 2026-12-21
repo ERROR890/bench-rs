@@ -820,13 +820,14 @@ code { font-size: 12px; }
 .path-text, .status-label, .console-sub, .empty-state, .card-sub, .section-head .hint,
 .setting-row .desc, .gate-detail, .hash-line { color: var(--muted); }
 
-/* Keep toasts clear of the Live Console border at the bottom-right. */
+/* Toasts stay bottom-right, clear of the yellow banner at the top of the view (the Fix
+   Permissions (Admin) button in #benchInlineNotice must never be covered or blocked). */
 .toast {
-  top: 16px;
-  left: 50%;
-  right: auto;
-  bottom: auto;
-  transform: translateX(-50%);
+  top: auto;
+  left: auto;
+  right: 20px;
+  bottom: 20px;
+  transform: none;
   max-width: min(540px, 60vw);
   padding: 11px 15px;
   font-size: 13px;
@@ -835,6 +836,8 @@ code { font-size: 12px; }
 }
 
 .inline-notice {
+  position: relative;
+  z-index: 70;
   padding: 10px 14px;
   border: 1px solid rgba(251, 191, 36, 0.45);
   background: rgba(120, 53, 15, 0.28);
