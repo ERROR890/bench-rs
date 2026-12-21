@@ -108,17 +108,13 @@ jobs:
         run: cargo test --locked -p bench-studio
 
       - name: Build
-        run: cargo build --release --locked -p bench-studio
+        run: |
+          # tools/package.py refuses an exe that carries a home folder path.
+          export RUSTFLAGS="--remap-path-prefix $USERPROFILE\\.cargo=cargo"
+          cargo build --release --locked -p bench-studio
 
       - name: Package
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          mkdir -p package dist
-          cp target/release/bench-studio.exe package/Dora-Bench.exe
-          cp -r assets package/assets
-          cp LICENSE CREDITS.md THIRD_PARTY.md package/
-          (cd package && 7z a -tzip "../dist/Dora-Bench-$VERSION-win-x64.zip" .)
+        run: python tools/package.py release target/release/bench-studio.exe dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -152,7 +148,10 @@ jobs:
         run: |
           mkdir -p package dist
           cp target/release/bench-studio package/dora-bench
-          cp -r assets package/assets
+          # Upstream's layout: the kits and catalog sit next to the program.
+          mkdir -p package/assets
+          cp -r assets/kit4 assets/kit3 assets/activity-builds.json package/
+          cp -r assets/themes assets/*.png package/assets/
           cp LICENSE CREDITS.md THIRD_PARTY.md package/
           tar -czf "dist/Dora-Bench-$VERSION-linux-x86_64.tar.gz" -C package .
 

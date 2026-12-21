@@ -42,7 +42,12 @@ fn build_default(project: &Value) -> PathBuf {
     app_data_dir().join("activity-bench-work")
 }
 pub fn builds(project: &Value) -> PathBuf {
-    configured(project, "build_dir").unwrap_or_else(|| build_default(project))
+    let dir = configured(project, "build_dir").unwrap_or_else(|| build_default(project));
+    // Forward slashes would not match process paths in the kit's memory watchdog.
+    if cfg!(windows) {
+        return PathBuf::from(dir.to_string_lossy().replace('/', "\\"));
+    }
+    dir
 }
 
 #[cfg(windows)]

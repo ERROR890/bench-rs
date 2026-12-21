@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dora Bench</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="bg-layer"></div>
+  <div class="ambient ambient-a"></div>
+  <div class="ambient ambient-b"></div>
+  <div class="ambient ambient-c"></div>
+
+  <div class="app-shell">
+    <aside class="sidebar glass-panel">
+      <div class="wordmark"><img class="brand-logo" src="dora-logo.png" alt="Dora Bench" /><span>DORA BENCH</span></div>
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-view="benchmarks">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6V11h-6v9Zm0-16v5h6V4h-6Z"/></svg>
+          <span>Benchmarks</span>
+        </button>
+        <button class="nav-item" data-view="builds">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
+          <span>Builds</span>
+        </button>
+        <button class="nav-item" data-view="freecam">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2.5l5-3v11l-5-3V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Z"/></svg>
+          <span>Freecam</span>
+        </button>
+        <button class="nav-item" data-view="results">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9h3v10H5Zm5.5 0V4h3v15h-3ZM16 19v-7h3v7h-3Z"/></svg>
+          <span>Results</span>
+        </button>
+        <button class="nav-item" data-view="gates">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.5 9.4 8 11 4.5-1.6 8-6 8-11V5l-8-3Zm-1 14-3.5-3.5 1.4-1.4L11 13.2l4.6-4.6L17 10l-6 6Z"/></svg>
+          <span>Gates &amp; Logs</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a7.7 7.7 0 0 0 0-2l2-1.5-2-3.5-2.4 1a7.2 7.2 0 0 0-1.8-1L15 3h-4l-.2 2.8a7.2 7.2 0 0 0-1.8 1l-2.4-1-2 3.5 2 1.5a7.7 7.7 0 0 0 0 2l-2 1.5 2 3.5 2.4-1a7.2 7.2 0 0 0 1.8 1L11 21h4l.2-2.8a7.2 7.2 0 0 0 1.8-1l2.4 1 2-3.5-2-1.5ZM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/></svg>
+          <span>Settings</span>
+        </button>
+      </nav>
+      <div class="sidebar-spacer"></div>
+      <div class="sidebar-kit glass-inset">
+        <label class="field-label" for="sidebarKit">Active Kit</label>
+        <div class="select-wrap">
+          <select id="sidebarKit"></select>
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="kit-actions">
+          <button class="btn btn-sm" id="sidebarAddKit">Add kit</button>
+          <button class="btn btn-sm btn-ghost" id="sidebarRemoveKit">Remove kit</button>
+        </div>
+      </div>
+      <div class="status-bar glass-inset"><span id="sidebarStatus">Ready</span></div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle">Benchmarks</h1>
+          <div class="subtitle" id="pageSubtitle"></div>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-sm" id="refreshBtn">Refresh</button>
+        </div>
+      </header>
+      <div class="view-scroll" id="viewRoot"></div>
+    </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal glass-panel" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-header">
+        <h2 id="modalTitle">Add Build</h2>
+        <button class="icon-btn" id="modalClose" aria-label="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <p class="modal-copy">Paste one or more GitHub / release URLs (newline or comma separated, optional <code>@tag</code>).</p>
+      <textarea id="buildUrls" rows="7" placeholder="https://github.com/owner/repo&#10;https://github.com/owner/repo@v1.2.0"></textarea>
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="submitUrls">Add URLs &amp; Queue</button>
+        <button class="btn" id="importExe">Import Local .exe</button>
+        <button class="btn" id="importFolder">Import Local Folder</button>
+        <button class="btn btn-ghost" id="cancelModal">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <section class="run-card glass-panel hidden" id="runCard" role="status" aria-live="polite" aria-labelledby="runCardTitle">
+    <div class="run-card-head">
+      <h2 id="runCardTitle">Run completed</h2>
+      <button class="icon-btn" id="runCardClose" title="Dismiss" aria-label="Dismiss">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="run-card-run" id="runCardRun"></div>
+    <div class="run-card-file mono" id="runCardFile"></div>
+    <div class="run-card-actions">
+      <button class="btn btn-sm" id="runCardFolder">Open Results Folder</button>
+      <button class="btn btn-sm" id="runCardZip">Open ZIP</button>
+      <button class="btn btn-sm btn-primary" id="runCardView">View Results</button>
+    </div>
+  </section>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>

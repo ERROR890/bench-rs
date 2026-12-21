@@ -1,10 +1,15 @@
 mod flights;
+use crate::a11y::controls::{
+    button as control, check as checkbox, field as text_input, pick as pick_list, slide as slider,
+    toggle as toggler,
+};
+use crate::a11y::{Accessible, Kind};
 use crate::host::{channel, Events, Host};
 use crate::AppState;
 use iced::widget::canvas::{self, Stroke};
 use iced::widget::{
-    button, checkbox, column, container, image as iced_image, pick_list, progress_bar, responsive,
-    row, scrollable, slider, stack, svg, text, text_editor, text_input, toggler, Space,
+    button, column, container, image as iced_image, progress_bar, responsive, row, scrollable,
+    stack, svg, text, text_editor, Space,
 };
 use iced::{
     Color, ContentFit, Element, Length, Pixels, Point, Rectangle, Size, Subscription, Task, Theme,
@@ -239,6 +244,11 @@ enum Message {
     ViewCompleted,
     Done(Result<Value, String>),
     Key(iced::keyboard::Event),
+    A11yPoll,
+    A11ySnapshot(crate::a11y::Snapshot),
+    A11yInstalled(iced::window::Id),
+    A11yScale(f32),
+    WindowFocus(bool),
 }
 
 struct Studio {
@@ -284,6 +294,11 @@ struct Studio {
     icons: HashMap<String, iced::widget::svg::Handle>,
     /// Theme whose artwork the window and dock icons currently show.
     icon_theme: Option<String>,
+    /// Which control each screen reader node drives.
+    a11y_controls: HashMap<accesskit::NodeId, usize>,
+    a11y_scale: f32,
+    #[cfg(windows)]
+    a11y_installing: bool,
 }
 
 pub fn run() {
@@ -301,6 +316,8 @@ pub fn run() {
             position: iced::window::Position::Centered,
             // Wayland fixes the maximum to the splash size on non-resizable windows.
             resizable: !splash || cfg!(target_os = "linux"),
+            // Shown once the screen reader adapter is attached.
+            visible: !cfg!(windows),
             icon: window_icon(),
             #[cfg(target_os = "linux")]
             platform_specific: iced::window::settings::PlatformSpecific {
@@ -311,6 +328,44 @@ pub fn run() {
         })
         .run()
         .expect("Dora Bench window");
+}
+
+const HEAP_RETRY_BADGE: &str = "2048 MB heap needed (auto-retried)";
+
+/// Upstream's wording for a run that needed the 2048 MB heap retry.
+fn heap_retry_note(run: &Value) -> Option<&'static str> {
+    if run["heap_retry_used"].as_bool() != Some(true) {
+        return None;
+    }
+    let status = run["status"].as_str().unwrap_or_default().to_ascii_lowercase();
+    Some(if status.contains("fail") || status.contains("error") {
+        "Retried with 2048 MB heap (failed)"
+    } else {
+        "Initial run failed; retry succeeded with 2048 MB heap."
+    })
+}
+
+/// The status line after a run ends, worded as upstream's notifications.
+fn completion_notice(payload: &Value, receipt: &Value) -> String {
+    if payload["ok"] == true {
+        let overall = receipt["overall"].as_str().unwrap_or_default().to_ascii_uppercase();
+        let warned = matches!(overall.as_str(), "REJECT" | "HOLD")
+            || receipt["consoleValuesHeld"] == false;
+        return if warned {
+            "Run completed with warnings - results ZIP saved".into()
+        } else {
+            "Run completed: results updated".into()
+        };
+    }
+    // The cancel marker arrives as a flag or as the marker's text.
+    if !matches!(payload["cancelled"], Value::Null | Value::Bool(false)) {
+        return "Run cancelled: failed run logged".into();
+    }
+    payload["reason"]
+        .as_str()
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("Run completed with issues - check the console/logs")
+        .into()
 }
 
 /// The theme's crest or mark on a square canvas, or the bundled app icon.
@@ -433,9 +488,15 @@ impl Studio {
             art: HashMap::new(),
             icons: HashMap::new(),
             icon_theme: None,
+            a11y_controls: HashMap::new(),
+            a11y_scale: 1.0,
+            #[cfg(windows)]
+            a11y_installing: false,
         };
         studio.sync_settings();
         studio.cache_art();
+        #[cfg(all(target_os = "linux", not(test)))]
+        crate::a11y::install();
         let startup_task = if splash {
             Task::perform(
                 async {
@@ -467,7 +528,23 @@ impl Studio {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        // Refresh the screen reader tree quickly, but only while one is listening.
+        let reader = if crate::a11y::active() {
+            iced::time::every(Duration::from_millis(200)).map(|_| Message::A11yPoll)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
+            reader,
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Window(iced::window::Event::Focused) => {
+                    Some(Message::WindowFocus(true))
+                }
+                iced::Event::Window(iced::window::Event::Unfocused) => {
+                    Some(Message::WindowFocus(false))
+                }
+                _ => None,
+            }),
             iced::time::every(Duration::from_millis(400)).map(|_| Message::Tick),
             iced::keyboard::listen().map(Message::Key),
         ])
@@ -625,6 +702,17 @@ impl Studio {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_page(message);
+        #[cfg(all(windows, not(test)))]
+        let task = if self.a11y_installing {
+            task
+        } else {
+            self.a11y_installing = true;
+            let install = iced::window::oldest().and_then(|window| {
+                iced::window::run(window, |handle| crate::a11y::install(handle))
+                    .map(move |()| Message::A11yInstalled(window))
+            });
+            Task::batch([task, install])
+        };
         match self.sync_app_icon() {
             Some(icon) => Task::batch([task, icon]),
             None => task,
@@ -701,6 +789,7 @@ impl Studio {
                         }
                     } else if name == "run:completed" {
                         self.reload();
+                        self.status = completion_notice(&payload, &self.data["latestGateReceipt"]);
                         if payload.get("ok").and_then(Value::as_bool) == Some(true) {
                             self.completed_zip = payload
                                 .get("zip")
@@ -1318,11 +1407,13 @@ impl Studio {
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab)
                     )
                 {
-                    return if modifiers.shift() {
+                    let moved = if modifiers.shift() {
                         iced::widget::operation::focus_previous()
                     } else {
                         iced::widget::operation::focus_next()
                     };
+                    // Read back where focus went, to announce it and scroll to it.
+                    return moved.chain(crate::a11y::snapshot().map(Message::A11ySnapshot));
                 }
                 if modifiers.control() && modifiers.shift() && !modifiers.alt() {
                     match key.as_ref() {
@@ -1414,6 +1505,42 @@ impl Studio {
                 Task::none()
             }
             Message::Key(_) => Task::none(),
+            Message::A11yPoll => {
+                let requests = crate::a11y::take_requests();
+                let mut task = Task::none();
+                for (node, action) in requests {
+                    if let Some(&control) = self.a11y_controls.get(&node) {
+                        task = task.chain(crate::a11y::act(control, action));
+                    }
+                }
+                task.chain(crate::a11y::snapshot().map(Message::A11ySnapshot))
+            }
+            Message::A11ySnapshot(snapshot) => {
+                let status = self.status.clone();
+                let (update, controls) =
+                    crate::a11y::tree_update(&snapshot, &status, f64::from(self.a11y_scale));
+                self.a11y_controls = controls;
+                crate::a11y::publish(update);
+                match snapshot.scroll_by {
+                    Some(y) => iced::widget::operation::scroll_by(
+                        "page-scroll",
+                        scrollable::AbsoluteOffset { x: 0.0, y },
+                    ),
+                    None => Task::none(),
+                }
+            }
+            Message::A11yInstalled(window) => Task::batch([
+                iced::window::set_mode(window, iced::window::Mode::Windowed),
+                iced::window::scale_factor(window).map(Message::A11yScale),
+            ]),
+            Message::A11yScale(scale) => {
+                self.a11y_scale = scale;
+                Task::none()
+            }
+            Message::WindowFocus(focused) => {
+                crate::a11y::window_focus(focused);
+                Task::none()
+            }
         }
     }
 
@@ -1737,7 +1864,7 @@ impl Studio {
                 .center_x(Length::Fill),
             )
             .push(
-                pick_list(kits, Some(current), Message::SelectKit)
+                pick_list(kits, Some(current), Message::SelectKit).named("Active kit")
                     .text_size(SELECT_TEXT)
                     .style(self.pick_style())
                     .menu_style(self.dropdown_menu_style())
@@ -2077,7 +2204,7 @@ impl Studio {
                 text("Runner")
                     .size(CARD_TITLE_TEXT)
                     .color(self.accent_color()),
-                pick_list(kits, Some(kit.clone()), Message::SetKit)
+                pick_list(kits, Some(kit.clone()), Message::SetKit).named("Runner kit")
                     .text_size(SELECT_TEXT)
                     .style(self.pick_style())
                     .menu_style(self.dropdown_menu_style()),
@@ -2250,6 +2377,7 @@ impl Studio {
                         Some(self.queue_profile.clone()),
                         Message::QueueProfile
                     )
+                    .named("Console profile for selected rows")
                     .text_size(SELECT_TEXT)
                     .style(self.pick_style())
                     .menu_style(self.dropdown_menu_style()),
@@ -2258,6 +2386,7 @@ impl Studio {
                         Some(self.queue_kit.clone()),
                         Message::QueueKit
                     )
+                    .named("Test kit for selected rows")
                     .text_size(SELECT_TEXT)
                     .style(self.pick_style())
                     .menu_style(self.dropdown_menu_style()),
@@ -2481,6 +2610,7 @@ impl Studio {
         let search = text_input("Search builds and catalog", &self.catalog_search)
             .size(12)
             .id(CATALOG_SEARCH_ID)
+            .named("Search builds and catalog")
             .on_input(Message::Search)
             .width(Length::Fill);
         let filter = pick_list(
@@ -2490,9 +2620,10 @@ impl Studio {
                 "Added".to_string(),
             ],
             Some(filter_label(&self.catalog_filter).to_string()),
-            |label| Message::Filter(filter_value(&label).into()),
+            |label: String| Message::Filter(filter_value(&label).into()),
         )
         .text_size(SELECT_TEXT)
+        .named("Catalog filter")
         .style(self.pick_style())
         .menu_style(self.dropdown_menu_style());
         let toolbar: Element<_> = if size.width < 1280.0 {
@@ -2693,9 +2824,10 @@ impl Studio {
             let slug = entry.select_slug.clone();
             checkbox(self.catalog_selected.contains(&entry.select_slug))
                 .on_toggle(move |_| Message::ToggleCatalog(slug.clone()))
+                .named(format!("Select {}", entry.name))
                 .into()
         } else {
-            checkbox(false).into()
+            checkbox(false).named(format!("Select {}", entry.name)).into()
         };
         let mut actions = row![].spacing(4);
         let mut heap = column![];
@@ -2718,6 +2850,7 @@ impl Studio {
                         },
                     )
                 })
+                .named(format!("NVIDIA heap for {}", entry.name))
                 .text_size(12)
                 .style(self.pick_style())
                 .menu_style(self.dropdown_menu_style()),
@@ -2881,6 +3014,7 @@ impl Studio {
                     Message::SelectRun(id)
                 })
                 .text_size(SELECT_TEXT)
+                .named("Imported run")
                 .style(self.pick_style())
                 .menu_style(self.dropdown_menu_style());
                 let picker = if compact {
@@ -2888,11 +3022,9 @@ impl Studio {
                 } else {
                     picker
                 };
-                let retry = if run["heap_retry_used"].as_bool() == Some(true) {
-                    " · Retried with 2048 MB heap"
-                } else {
-                    ""
-                };
+                let retry = heap_retry_note(run)
+                    .map(|note| format!(" · {HEAP_RETRY_BADGE} · {note}"))
+                    .unwrap_or_default();
                 let title = text(format!("Imported runs ({}){retry}", runs.len()))
                     .size(CARD_TITLE_TEXT)
                     .color(self.accent_color());
@@ -3240,6 +3372,7 @@ impl Studio {
             .width(Length::Fill)
             .into();
         };
+        let summary = "Frame rate over time. The averages and lows are listed with the run results.";
         let chart = RunGraph {
             data,
             fps: self.accent_color(),
@@ -3256,9 +3389,14 @@ impl Studio {
         };
         column![
             title,
-            canvas::Canvas::new(chart)
-                .width(Length::Fill)
-                .height(Length::Fixed(400.0)),
+            Accessible::new(
+                canvas::Canvas::new(chart)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(400.0)),
+                Kind::Image,
+                Some(summary.into()),
+                true,
+            ),
         ]
         .spacing(6)
         .width(Length::Fill)
@@ -3367,6 +3505,7 @@ impl Studio {
                 }
             })
             .text_size(SELECT_TEXT)
+            .named("Baseline run")
             .style(self.pick_style())
             .menu_style(self.dropdown_menu_style()),
         ]
@@ -3762,6 +3901,7 @@ impl Studio {
                             Some(value.clone()),
                             move |v| Message::SettingInput(input_key.clone(), v),
                         )
+                        .named(label.clone())
                         .text_size(SELECT_TEXT)
                         .style(self.pick_style())
                         .menu_style(self.dropdown_menu_style())
@@ -3769,6 +3909,7 @@ impl Studio {
                     }
                     _ => self
                         .path_input(automatic, &value)
+                        .named(label.clone())
                         .on_input(move |value| Message::SettingInput(input_key.clone(), value))
                         .into(),
                 };
@@ -3864,11 +4005,11 @@ impl Studio {
             text("Appearance").size(CARD_TITLE_TEXT).color(self.accent_color()),
             row![
                 column![text("High contrast").size(13), text("Ctrl + Shift + H").size(12).color(self.muted_color())].width(Length::Fill),
-                self.setting_toggle(self.data["settings"]["high_contrast"] == true, Message::HighContrast)
+                self.setting_toggle(self.data["settings"]["high_contrast"] == true, Message::HighContrast).named("High contrast")
             ].spacing(8).align_y(iced::Alignment::Center),
             column![
                 text("Decorative artwork").size(13),
-                pick_list([ArtworkMode::Always, ArtworkMode::Idle, ArtworkMode::Hidden], Some(ArtworkMode::current(&self.data)), Message::Artwork)
+                pick_list([ArtworkMode::Always, ArtworkMode::Idle, ArtworkMode::Hidden], Some(ArtworkMode::current(&self.data)), Message::Artwork).named("Decorative artwork")
                     .width(Length::Fill).text_size(SELECT_TEXT).style(self.pick_style()).menu_style(self.dropdown_menu_style()),
                 text("Wallpapers, headers, frames and illustrations · Ctrl + Shift + D").size(12).color(self.muted_color())
             ].spacing(4),
@@ -3879,7 +4020,7 @@ impl Studio {
                         .as_bool()
                         .unwrap_or(true),
                     Message::ToggleAnimate,
-                ),
+                ).named("Show launch screen"),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
@@ -3887,7 +4028,7 @@ impl Studio {
                 Element::from(
                     column![
                         text("Theme").size(12),
-                        pick_list(themes, Some(current_theme), Message::Theme)
+                        pick_list(themes, Some(current_theme), Message::Theme).named("Theme")
                             .text_size(SELECT_TEXT)
                             .style(self.pick_style()).menu_style(self.dropdown_menu_style())
                             .width(Length::Fill),
@@ -3899,7 +4040,7 @@ impl Studio {
                 Element::from(
                     row![
                         text("Theme").size(12),
-                        pick_list(themes, Some(current_theme), Message::Theme)
+                        pick_list(themes, Some(current_theme), Message::Theme).named("Theme")
                             .text_size(SELECT_TEXT)
                             .style(self.pick_style()).menu_style(self.dropdown_menu_style()),
                         self.studio_button(text(pin_label).size(BUTTON_TEXT)).on_press(Message::PinTheme),
@@ -3934,6 +4075,7 @@ impl Studio {
             row![
                 text("Dim").size(13).width(if compact { 108 } else { 120 }),
                 slider(0.15..=0.90, dim, Message::Dim)
+                    .named("Background dim")
                     .step(0.01_f32)
                     .width(Length::Fill),
                 text(format!("{dim:.2}")).size(12),
@@ -3943,6 +4085,7 @@ impl Studio {
             row![
                 text("Backdrop Blur").size(13).width(if compact { 108 } else { 120 }),
                 slider(0.0..=24.0, blur, Message::Blur)
+                    .named("Background blur")
                     .step(1.0_f32)
                     .width(Length::Fill),
                 text(format!("{blur:.0}px")).size(12),
@@ -3967,7 +4110,7 @@ impl Studio {
                         .as_bool()
                         .unwrap_or(false),
                     Message::ToggleTelemetry,
-                ),
+                ).named("Share telemetry"),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
@@ -4041,7 +4184,7 @@ impl Studio {
                     let name=key.to_string();
                     let field:Element<_>=if standard {
                         let current=self.rule_edits.get(&name).or_else(||saved.get(&name)).unwrap_or(value);
-                        self.path_input("Default",current.as_str().unwrap_or("")).width(118).on_input(move|v|Message::ChangeRule(name.clone(),v)).into()
+                        self.path_input("Default",current.as_str().unwrap_or("")).named(key.to_string()).width(118).on_input(move|v|Message::ChangeRule(name.clone(),v)).into()
                     } else {text(show(Some(value))).size(13).width(100).into()};
                     group = group.push(
                         row![
@@ -4059,7 +4202,7 @@ impl Studio {
             if standard {
                 rules=rules.push(text(crate::kit_options::WARNING).size(14).color(self.color("--amber",Color::WHITE)));
                 let state=if crate::kit_options::enabled(&self.rule_edits) {"Unsaved edits"} else if crate::kit_options::enabled(saved) {"Custom settings active"} else {"Standard defaults active"};
-                rules=rules.push(row![self.studio_button("Save Kit4 settings").on_press(Message::SaveRules),self.studio_button("Restore Kit4 defaults").on_press(Message::RestoreRules),text(state).size(13)].spacing(8).align_y(iced::Alignment::Center).wrap());
+                rules=rules.push(row![self.studio_button(text("Save Kit4 settings").size(BUTTON_TEXT)).on_press(Message::SaveRules),self.studio_button(text("Restore Kit4 defaults").size(BUTTON_TEXT)).on_press(Message::RestoreRules),text(state).size(13)].spacing(8).align_y(iced::Alignment::Center).wrap());
             }
             rules=rules.push(text("Blank switches use the build default. Resolutions use WIDTHxHEIGHT.").size(13)).push(grid);
         }
@@ -4086,11 +4229,16 @@ impl Studio {
             if let Some(text_value) = self.manifest.as_ref().filter(|_| self.manifest_expanded) {
                 manifest = manifest
                     .push(
-                        text_editor(text_value)
+                        Accessible::new(
+                            text_editor(text_value)
                             .font(iced::Font::MONOSPACE)
                             .height((size.height * 0.4).clamp(220.0, 480.0))
                             .size(INPUT_TEXT)
                             .on_action(Message::ManifestInput),
+                            Kind::Field,
+                            Some("Kit manifest editor".into()),
+                            true,
+                        ),
                     )
                     .push(
                         row![
@@ -4433,7 +4581,7 @@ impl Studio {
             .unwrap_or(8.0)
     }
 
-    fn pick_style(&self) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
+    fn pick_style(&self) -> impl Fn(&Theme, iced::widget::pick_list::Status) -> iced::widget::pick_list::Style {
         let radius = self.ctrl_radius();
         let fill = self.field_fill();
         let border = self.field_border();
@@ -4441,8 +4589,8 @@ impl Studio {
         let muted = self.color("--muted", Color::from_rgb(0.72, 0.72, 0.82));
         let accent = self.accent_color();
         move |_, status| {
-            let active = matches!(status, pick_list::Status::Active);
-            pick_list::Style {
+            let active = matches!(status, iced::widget::pick_list::Status::Active);
+            iced::widget::pick_list::Style {
                 text_color: text,
                 placeholder_color: muted,
                 handle_color: if active { muted } else { accent },
@@ -4498,7 +4646,7 @@ impl Studio {
         &self,
         checked: bool,
         on_toggle: fn(bool) -> Message,
-    ) -> Element<'_, Message> {
+    ) -> crate::a11y::controls::Toggle<'_, Message> {
         let accent = self.color("--accent", Color::from_rgb(0.78, 0.68, 1.0));
         let track = self.color(
             "--button",
@@ -4514,11 +4662,11 @@ impl Studio {
             .style(move |_, status| {
                 let on = matches!(
                     status,
-                    toggler::Status::Active { is_toggled: true }
-                        | toggler::Status::Hovered { is_toggled: true }
-                        | toggler::Status::Disabled { is_toggled: true }
+                    iced::widget::toggler::Status::Active { is_toggled: true }
+                        | iced::widget::toggler::Status::Hovered { is_toggled: true }
+                        | iced::widget::toggler::Status::Disabled { is_toggled: true }
                 );
-                toggler::Style {
+                iced::widget::toggler::Style {
                     background: if on { accent } else { track }.into(),
                     background_border_width: 1.0,
                     background_border_color: if on { accent } else { border },
@@ -4530,16 +4678,15 @@ impl Studio {
                     padding_ratio: 0.12,
                 }
             })
-            .into()
     }
 
     fn studio_button<'a>(
         &self,
         content: impl Into<Element<'a, Message>>,
-    ) -> iced::widget::Button<'a, Message> {
+    ) -> crate::a11y::controls::Button<'a, Message> {
         let radius = self.ctrl_radius();
         let border = self.field_border();
-        button(content)
+        control(content)
             .padding([8, 13])
             .style(move |theme, status| {
                 let mut style = button::primary(theme, status);
@@ -4556,7 +4703,7 @@ impl Studio {
         &self,
         placeholder: &str,
         value: &str,
-    ) -> iced::widget::TextInput<'a, Message> {
+    ) -> crate::a11y::controls::Field<'a, Message> {
         let fill = self.field_fill();
         let border = self.field_border();
         let text_color = self.color("--text", Color::WHITE);
@@ -7431,6 +7578,26 @@ mod tests {
         };
         assert_eq!(icon("crimson").dimensions(), (256, 256));
         assert_ne!(icon("crimson"), icon("nebula"));
+    }
+
+    #[test]
+    fn run_endings_use_upstream_wording() {
+        let none = json!({});
+        assert_eq!(completion_notice(&json!({"ok": true}), &none), "Run completed: results updated");
+        assert_eq!(
+            completion_notice(&json!({"ok": true}), &json!({"overall": "hold"})),
+            "Run completed with warnings - results ZIP saved"
+        );
+        assert_eq!(
+            completion_notice(&json!({"ok": false, "cancelled": "STOP"}), &none),
+            "Run cancelled: failed run logged"
+        );
+        assert_eq!(completion_notice(&json!({"ok": false, "reason": "No ZIP"}), &none), "No ZIP");
+        assert_eq!(heap_retry_note(&json!({"heap_retry_used": false})), None);
+        assert_eq!(
+            heap_retry_note(&json!({"heap_retry_used": true, "status": "Failed"})),
+            Some("Retried with 2048 MB heap (failed)")
+        );
     }
 
     #[test]

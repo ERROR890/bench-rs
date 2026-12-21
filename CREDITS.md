@@ -2,7 +2,7 @@
 
 The combined application is distributed under the GNU General Public License, version 3 only (GPL-3.0-only), without warranty. See [LICENSE](LICENSE). The project owner confirmed permission from the contributors for this distribution.
 
-Modified on 2026-12-21 by the Luna Bench contributors. This edition adapts ERROR890’s [Dora Bench rc8](https://github.com/ERROR890/bench-rs/tree/eeb8b40d1a3a4411a7072cacf2bdcc6cec57277b) to iced, retains the original themes and result tools, and changes run preparation and packaging. Separate third-party terms are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+Modified on 2026-12-21 by the Luna Bench contributors. This edition adapts ERROR890’s [Dora Bench rc10](https://github.com/ERROR890/bench-rs/tree/14bd340592f327de21fdd30440f7af0c636e65da) to iced, retains the original themes and result tools, and changes run preparation and packaging. Separate third-party terms are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Original Luna repository notice (historical scope)
 

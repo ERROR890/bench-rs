@@ -31,11 +31,11 @@ impl Studio {
             text("A warm-up fills the shader cache before measurement. Flight results stay separate from kit runs.").size(13),
             row![self.studio_button("Choose VIrage folder").on_press(Message::ChooseTool),text(status).size(13).width(Length::Fill)].align_y(iced::Alignment::Center).spacing(12),
             row![
-                column![text("Build").size(13),pick_list(choices,f.slug.clone(),Message::FlightBuild).placeholder("Choose build").width(Length::Fill).style(self.pick_style()).menu_style(self.dropdown_menu_style())].spacing(4).width(Length::Fill),
-                column![text("Console").size(13),pick_list(vec!["both".to_string(), "series-s".into(), "series-x".into()],Some(f.console.clone()),Message::FlightConsole).width(150).style(self.pick_style()).menu_style(self.dropdown_menu_style())].spacing(4),
-                column![text("FPS cap (1–1000)").size(13),self.path_input("240",&f.cap).width(140).on_input(Message::FlightCap)].spacing(4)
+                column![text("Build").size(13),pick_list(choices,f.slug.clone(),Message::FlightBuild).named("Build").placeholder("Choose build").width(Length::Fill).style(self.pick_style()).menu_style(self.dropdown_menu_style())].spacing(4).width(Length::Fill),
+                column![text("Console").size(13),pick_list(vec!["both".to_string(), "series-s".into(), "series-x".into()],Some(f.console.clone()),Message::FlightConsole).named("Console").width(150).style(self.pick_style()).menu_style(self.dropdown_menu_style())].spacing(4),
+                column![text("FPS cap (1–1000)").size(13),self.path_input("240",&f.cap).named("FPS cap, 1 to 1000").width(140).on_input(Message::FlightCap)].spacing(4)
             ].spacing(14),
-            row![self.setting_toggle(f.skip,Message::SkipWarmup),text("Skip warm-up").size(13),Space::new().width(Length::Fill),self.studio_button("Start flight").on_press_maybe(start.then_some(Message::StartFlight)),self.studio_button("Abort").on_press_maybe(running.then_some(Message::Abort))].spacing(10).align_y(iced::Alignment::Center)
+            row![self.setting_toggle(f.skip,Message::SkipWarmup).named("Skip warm-up"),text("Skip warm-up").size(13),Space::new().width(Length::Fill),self.studio_button("Start flight").on_press_maybe(start.then_some(Message::StartFlight)),self.studio_button("Abort").on_press_maybe(running.then_some(Message::Abort))].spacing(10).align_y(iced::Alignment::Center)
         ].spacing(12);
         let mut page=column![self.card(setup)].spacing(12);
         if running {let live=&self.data["live"];page=page.push(self.card(text(format!("{}   ·   {}   ·   {} FPS",show(live.get("label")),show(live.get("scene")),show(live.get("fps"))))));}

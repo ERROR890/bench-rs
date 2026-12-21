@@ -4,11 +4,7 @@ Dora Bench is a Windows desktop app for comparing game builds. Queue benchmarks,
 watch FPS and VRAM during a run, then compare average FPS, 1% lows and 0.1% lows
 against a baseline.
 
-[Launch](#launch) · [Run a benchmark](#run-a-benchmark) · [Themes](#themes) · [Develop Studio](#develop-studio)
-
-This native iced edition integrates [Dora Bench v0.1.2-rc8](https://github.com/ERROR890/bench-rs/releases/tag/v0.1.2-rc8).
-The application is licensed under [GPL-3.0-only](LICENSE). See [credits and scope](CREDITS.md)
-and [third-party notices](THIRD_PARTY.md) for separately supplied components.
+[Launch](#launch) · [Run a benchmark](#run-a-benchmark) · [Freecam](#freecam) · [Themes](#themes) · [Accessibility](#keyboard-and-screen-readers) · [Develop Studio](#develop-studio) · [Team](#team-and-license)
 
 ## Launch
 
@@ -30,7 +26,7 @@ and process control depend on Windows.
 ## Run a benchmark
 
 1. **Choose a kit.** Select a project in the sidebar or use **Add kit** to register
-   a kit folder. In **Benchmarks**, leave **Standard Kit** selected for Kit4. **Alternate Kit** runs rc8 Kit3.
+   a kit folder. In **Benchmarks**, leave **Standard Kit** selected for Kit4. **Alternate Kit** runs Kit3.
 2. **Find a build.** Open **Builds** to search the catalog or import a local
    executable or folder.
    Each installed build has an NVIDIA heap selector. Auto uses 2048 MB on NVIDIA GPUs.
@@ -66,11 +62,11 @@ to the correct executable. Review suggestions and choose **Save project**.
 **Restore defaults** clears path overrides only after you save.
 
 On Windows, the default build folder is `activity-bench-work` at the root of
-the kit drive unless rc8 Setup already chose another folder. **Advanced settings**
+the kit drive unless Setup already chose another folder. **Advanced settings**
 contains the bundled PresentMon and optional NVIDIA Profile Inspector overrides.
 Green labels indicate an existing file or folder. The kit checks PresentMon
 compatibility at launch. Dora checks for 5 GB of free space before builds and
-runs on Windows. rc8 also requires 8 GB free on C: before starting a run.
+runs on Windows. A run also needs 8 GB free on C:.
 If a kit is paused, review its PAUSE file and free space before resuming.
 A full build can require considerably more.
 
@@ -92,6 +88,16 @@ in the runner folder. A directory or link at that path blocks launch. Existing
 results and resume history stay in place. On Windows, **Gates & Logs → Fix
 Permissions (Admin)** requests elevation to repair kit folders.
 
+## Freecam
+
+Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate GPL-3.0 tool. Dora does not contain or download it.
+
+1. Download `virage-v0.7.3-win-x64.zip` from the VIrage releases page and unpack it.
+2. In Dora, open **Freecam**, choose **Choose VIrage folder** and pick that folder.
+3. Choose a build that is already built, the console settings and the frame rate cap, then press **Start flight**.
+
+Dora clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results and logs are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
+
 ## Themes
 
 Open **Settings → Appearance** to choose a theme. **Set as default** pins
@@ -102,11 +108,16 @@ artwork folder there, then click **Refresh**. The [theme pack guide](docs/themes
 covers page artwork, navigation icons, button states and loading screens.
 The [Relay example](examples/themes/relay.json) includes [matching artwork](examples/themes/relay/).
 
-## Keyboard shortcuts
+## Keyboard and screen readers
+
+Every control works from the keyboard. **Tab** moves between controls, **Enter** or **Space** presses
+buttons and switches, and the arrow keys change drop-downs and sliders.
+Screen readers can read and operate the app through Windows UI Automation and Linux AT-SPI.
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl + 1 / 2 / 3 / 4 / 5 | Open Benchmarks, Builds, Results, Settings or Gates & Logs, respectively |
+| Ctrl + 1 / 2 / 3 / 4 / 5 / 6 | Open Benchmarks, Builds, Results, Settings, Gates & Logs or Freecam, respectively |
+| Ctrl + Shift + H | Toggle high contrast |
 | F11 | Toggle fullscreen |
 | Ctrl + F | Focus the catalog search in Builds |
 | Ctrl + Shift + Page Up / Page Down | Switch to the previous or next theme |
@@ -121,8 +132,10 @@ The [Relay example](examples/themes/relay.json) includes [matching artwork](exam
 
 ## Develop Studio
 
+`tools/package.py` rebuilds the bundled kit zips and packs the Windows release.
+
 The [Rust backend](src-tauri/src/studio.rs) manages projects, runs the queue,
-and the [iced window](src-tauri/src/desktop.rs) draws the five pages.
+and the [iced window](src-tauri/src/desktop.rs) draws the six pages.
 The window loads bundled artwork directly from [assets/themes/](assets/themes/).
 A queue action goes through `spawn_run` and `prepare_run_for_opts` in the backend.
 The runner reports completion to `run_task_loop`, which imports the archive and advances the queue.
@@ -158,7 +171,15 @@ cargo build --locked --release -p bench-studio
 
 The release binary is `target/release/bench-studio` (`bench-studio.exe` on Windows).
 
-Keep the `assets` directory beside the binary. Release artifacts include the
+Release packages keep `kit4`, `kit3`, `activity-builds.json` and `assets` beside the binary. Pushing a `vX.Y.Z-rcN` tag publishes one. Release artifacts include the
 license, notices and an archive of the matching source with vendored Cargo packages.
 Extract that archive and run `cargo build --release --locked --offline` from its root
 with the platform build tools installed.
+
+## Team and license
+
+Dora Bench is built by [ERROR890](https://github.com/ERROR890) and
+[Pepelespooder](https://github.com/Pepelespooder). [Credits](CREDITS.md) lists everyone whose work is in it.
+
+Dora Bench is licensed under [GPL-3.0-only](LICENSE). Separately supplied components are
+listed in the [third-party notices](THIRD_PARTY.md).

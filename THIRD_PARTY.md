@@ -2,7 +2,7 @@
 
 ## Dora Bench and benchmark kits
 
-The Rust backend and the two bundled kits come from [ERROR890/bench-rs v0.1.2-rc8](https://github.com/ERROR890/bench-rs/tree/eeb8b40d1a3a4411a7072cacf2bdcc6cec57277b).
+The Rust backend and the two bundled kits come from [ERROR890/bench-rs v0.1.2-rc10](https://github.com/ERROR890/bench-rs/tree/14bd340592f327de21fdd30440f7af0c636e65da).
 Copyright (C) 2026 ERROR890. The application code is GPL-3.0-only. See [LICENSE](LICENSE) and [modification notice](CREDITS.md).
 
 Standard Kit is in `assets/kit4` and `assets/activity-bench-kit.zip`. Alternate Kit is in
