@@ -7705,10 +7705,10 @@ mod tests {
 
     #[test]
     fn bundled_banners_crop_from_the_shared_sheet() {
-        let vice = json!({"banner": [0, 151]});
-        let (path, crop) = theme_banner(&vice).unwrap();
+        let nebula = json!({"banner": [436, 571]});
+        let (path, crop) = theme_banner(&nebula).unwrap();
         assert_eq!(path, "studio-art/banners.png");
-        assert_eq!(crop.unwrap().height, 151);
+        assert_eq!(crop.unwrap().height, 135);
         let dark = json!({"banner": "dora-dark"});
         assert_eq!(theme_banner(&dark).unwrap().0, "studio-art/sheet.png");
         let moonrise = json!({"banner": "peek"});
@@ -7723,16 +7723,16 @@ mod tests {
         let nova = json!({"id": "nova-blue", "vars": {"--bg-base": "#040B18"}});
         assert!(theme_banner(&nova).is_none());
         assert!(nova["backgroundImageData"].as_str().is_none());
-        let vice = json!({
-            "id": "vice-city",
-            "backgroundImageData": "studio-art/vice-city.png",
-            "banner": [0, 151]
+        let nebula = json!({
+            "id": "nebula",
+            "backgroundImageData": "studio-art/nebula.png",
+            "banner": [436, 571]
         });
         assert_eq!(
-            vice["backgroundImageData"].as_str(),
-            Some("studio-art/vice-city.png")
+            nebula["backgroundImageData"].as_str(),
+            Some("studio-art/nebula.png")
         );
-        assert_eq!(theme_banner(&vice).unwrap().0, "studio-art/banners.png");
+        assert_eq!(theme_banner(&nebula).unwrap().0, "studio-art/banners.png");
     }
 
     #[test]

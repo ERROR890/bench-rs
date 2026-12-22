@@ -98,7 +98,7 @@ fn state_path() -> PathBuf {
     app_data_dir().join("projects.json")
 }
 
-const GTA_BG_BYTES: &[u8] = include_bytes!("../../assets/gta-vi-wallpaper.png");
+const AMBER_RUINS_BYTES: &[u8] = include_bytes!("../../assets/amber-ruins.png");
 
 fn themes_dir() -> PathBuf {
     let base = std::env::current_exe()
@@ -188,7 +188,7 @@ fn default_extra_vars(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
 
 fn seed_theme_files(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    ensure_gta_background(dir);
+    ensure_amber_ruins_background(dir);
     let has_json = fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -252,9 +252,9 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
             "gta-vi.json",
             json!({
                 "id": "gta-vi",
-                "name": "GTA VI Vibe",
+                "name": "Amber Ruins",
                 "author": "Bench Studio",
-                "backgroundImage": "gta-vi-wallpaper.png",
+                "backgroundImage": "amber-ruins.png",
                 "vars": {
                     "--bg-base": "#160814",
                     "--bg-panel": "rgba(10, 14, 24, 0.58)",
@@ -345,14 +345,14 @@ fn load_themes() -> Vec<Value> {
                 }
             }
             if id == "gta-vi" {
-                ensure_gta_background(&dir);
+                ensure_amber_ruins_background(&dir);
                 let has_bg = data
                     .get("backgroundImage")
                     .and_then(|v| v.as_str())
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
                 if !has_bg {
-                    data["backgroundImage"] = json!("gta-vi-wallpaper.png");
+                    data["backgroundImage"] = json!("amber-ruins.png");
                 }
             }
             let background_raw = data
@@ -410,7 +410,6 @@ fn resolve_theme_id(value: &str, themes: &[Value]) -> String {
     let needle = match needle {
         "luna-moonrise" | "Luna Moonrise" => "dora-moonrise",
         "lunar-dark" | "Lunar Dark" => "dora-dark",
-        "lunar-studio" | "Lunar Studio" => "dora-studio",
         other => other,
     };
     for theme in themes {
@@ -9551,10 +9550,10 @@ fn csv_field(value: &Value) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
-fn ensure_gta_background(dir: &Path) {
-    let target = dir.join("gta-vi-wallpaper.png");
+fn ensure_amber_ruins_background(dir: &Path) {
+    let target = dir.join("amber-ruins.png");
     if !target.is_file() {
-        let _ = fs::write(target, GTA_BG_BYTES);
+        let _ = fs::write(target, AMBER_RUINS_BYTES);
     }
 }
 
@@ -10462,13 +10461,12 @@ mod tests {
         for (old, new) in [
             ("pack:luna-moonrise", "dora-moonrise"),
             ("Lunar Dark", "dora-dark"),
-            ("lunar-studio", "dora-studio"),
         ] {
             assert_eq!(resolve_theme_id(old, &themes), new);
             assert!(themes.iter().any(|theme| theme["id"] == new));
         }
         let mut scenes = HashSet::new();
-        assert_eq!(themes.len(), 9);
+        assert_eq!(themes.len(), 7);
         for theme in &themes {
             let id = theme["id"].as_str().unwrap();
             assert_eq!(
