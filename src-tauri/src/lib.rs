@@ -6957,6 +6957,58 @@ mod tests {
     }
 
     #[test]
+    fn shader_preparation_gives_each_build_the_path_it_asks_for() {
+        let tmp = TestDir::new("larp prep");
+        let game = tmp.path().join("my game").join("game.exe");
+        let work = tmp.path().join("work");
+        for dir in ["build-info", "demo-run"] { fs::create_dir_all(work.join(dir)).unwrap(); }
+        fs::create_dir_all(game.parent().unwrap()).unwrap();
+        fs::write(&game, "MZ").unwrap();
+        fs::write(work.join("build-info/demo.json"), r#"{"runExe":"demo.cmd","prep":"precompile","envPrefix":"RAFX"}"#).unwrap();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        for bundled in ["kit3", "kit4"] {
+            let kit = tmp.path().join(bundled);
+            for file in ["config.ps1", "scripts/launch_env.ps1", "builds/_auto/larp-env.ps1", "builds/_auto/larp-prep.ps1"] {
+                fs::create_dir_all(kit.join(file).parent().unwrap()).unwrap();
+                fs::copy(assets.join(bundled).join(file), kit.join(file)).unwrap();
+            }
+            let script = kit.join("builds/_auto/larp-prep.ps1");
+            // A stand-in for the build: it answers --help and else writes down what it was given.
+            let prepare = |usage: &str, action: &str| {
+                fs::write(work.join("demo-run/demo.cmd"), format!(
+                    "@echo off\r\nif \"%~2\"==\"--help\" (\r\necho Usage: demo precompile {usage}\r\necho   --console\r\nexit /b 0\r\n)\r\necho got %*\r\necho saves %RAFX_DATA_DIR%\r\n{action}\r\n")).unwrap();
+                let run = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+                    .arg(format!("$BuildName = 'demo'; . '{}'", script.display()))
+                    .env("BENCH_GAME_EXE", &game).env("BENCH_BUILD_DIR", &work).env("BENCH_PROFILE", "series-x")
+                    .env_remove("BENCH_CONSOLE").env_remove("BENCH_ENV").output().unwrap();
+                let log = fs::read(kit.join("gamelogs/demo/prep.log")).unwrap();
+                let log = String::from_utf8_lossy(&log).replace('\0', "");
+                (format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr)), log)
+            };
+
+            let (said, log) = prepare("[OPTIONS] ^<EXE^>", "exit /b 0");
+            assert!(log.contains(&format!("got precompile \"{}\" --console series-x", game.display())), "{bundled}: {log}");
+            assert!(log.contains(&format!("saves {}", work.join("data").join("demo-prep").display())), "{bundled}: {log}");
+            assert!(said.contains("precompile exit 0 in"), "{bundled}: {said}");
+
+            let (said, _) = prepare("[OPTIONS] ^<EXE^>", "exit /b 7");
+            assert!(said.contains("shader preparation failed") && said.contains("precompile exit 7 in"), "{bundled}: {said}");
+
+            let (said, log) = prepare("[PATHS]...", "exit /b 0");
+            assert!(log.contains(&format!("got precompile \"{}\"", game.parent().unwrap().display())) && !log.contains("--console"), "{bundled}: {log}");
+            assert!(said.contains("precompile exit 0 in"), "{bundled}: {said}");
+
+            let text = fs::read_to_string(&script).unwrap();
+            assert!(text.contains("$limit = 2400"));
+            fs::write(&script, text.replace("$limit = 2400", "$limit = 2")).unwrap();
+            let began = Instant::now();
+            let (said, _) = prepare("[OPTIONS] ^<EXE^>", "ping -n 60 127.0.0.1 >nul");
+            assert!(said.contains("stopped after 2 s"), "{bundled}: {said}");
+            assert!(began.elapsed() < Duration::from_secs(40), "{bundled}");
+        }
+    }
+
+    #[test]
     fn settings_that_cannot_be_read_are_never_replaced_by_defaults() {
         let tmp = TestDir::new("settings");
         let path = tmp.path().join("projects.json");
