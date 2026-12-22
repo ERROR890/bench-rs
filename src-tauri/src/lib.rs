@@ -676,8 +676,10 @@ fn standard_kit_in(dir: &Path) -> Option<PathBuf> {
     kit.join("Start-Bench.ps1").is_file().then_some(kit)
 }
 
-const RUN_GROWTH_LIMIT_GB: f64 = 20.0;
+const RUN_GROWTH_LIMIT_GB: f64 = 40.0;
 const RUN_MIN_FREE_GB: f64 = 5.0;
+/// Set when the disk guard limit was saved by a version whose default is 40 GB.
+const DISK_GUARD_CHOSEN: &str = "disk_guard_chosen";
 const RUN_GUARD_INTERVAL: Duration = Duration::from_secs(15);
 const RUN_GUARD_MAX_HOURS: u64 = 72;
 const BLOCKED_BUILD_REPO: &str = "https://github.com/imtaneax/victory-rtx3050-4gb";
@@ -873,8 +875,12 @@ fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool, String> {
 }
 
 fn project_disk_guard_gb(project: &Value) -> f64 {
+    // Settings always saved this value too, so a 20 without the mark is the default of rc13 and earlier.
+    const OLD_DEFAULT_GB: f64 = 20.0;
+    let chosen = project.get(DISK_GUARD_CHOSEN).and_then(|v| v.as_bool()).unwrap_or(false);
     project.get("disk_guard_gb")
         .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())))
+        .filter(|limit| chosen || *limit != OLD_DEFAULT_GB)
         .unwrap_or(RUN_GROWTH_LIMIT_GB)
         .clamp(1.0, 1000.0)
 }
@@ -2953,7 +2959,7 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         ("ref", "Default tag or commit", "Optional ref"),
         ("presentmon", "PresentMon executable", "Override path"),
         ("zip_output", "ZIP output folder", "Blank uses kit default"),
-        ("disk_guard_gb", "Run disk guard (GB)", "Stop a run that grows kit/build folders past this; default 20 GB, 5 GB free floor"),
+        ("disk_guard_gb", "Run disk guard (GB)", "Stop a run that grows kit/build folders past this; default 40 GB, 5 GB free floor"),
     ].iter().map(|(key, label, desc)| {
         let value = if *key == "disk_guard_gb" {
             let limit = project_disk_guard_gb(project);
@@ -3192,6 +3198,7 @@ fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<V
                         .unwrap_or(RUN_GROWTH_LIMIT_GB)
                         .clamp(1.0, 1000.0);
                     st["projects"][idx]["disk_guard_gb"] = json!(limit);
+                    st["projects"][idx][DISK_GUARD_CHOSEN] = json!(true);
                     ok_msg = format!("Run disk guard: {:.0} GB", limit);
                 }
                 "telemetry_enabled" => {}
@@ -7006,6 +7013,15 @@ mod tests {
             assert!(said.contains("stopped after 2 s"), "{bundled}: {said}");
             assert!(began.elapsed() < Duration::from_secs(40), "{bundled}");
         }
+    }
+
+    #[test]
+    fn the_old_disk_guard_default_moves_to_40_gb() {
+        assert_eq!(project_disk_guard_gb(&json!({})), 40.0);
+        assert_eq!(project_disk_guard_gb(&json!({"disk_guard_gb": 20.0})), 40.0, "saved by an older version");
+        assert_eq!(project_disk_guard_gb(&json!({"disk_guard_gb": 20.0, DISK_GUARD_CHOSEN: true})), 20.0);
+        assert_eq!(project_disk_guard_gb(&json!({"disk_guard_gb": 12.0})), 12.0);
+        assert_eq!(project_disk_guard_gb(&json!({"disk_guard_gb": "60"})), 60.0);
     }
 
     #[test]
