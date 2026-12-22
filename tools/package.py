@@ -46,8 +46,7 @@ def build_release(exe, outdir):
                  'RUSTFLAGS="--remap-path-prefix <home>\\.cargo=cargo".')
     version = json.loads((REPO / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"]
     top = "Dora Bench"
-    entries = [(exe, f"{top}/Dora-Bench.exe"), (REPO / "LICENSE", f"{top}/LICENSE"),
-               (ASSETS / "activity-builds.json", f"{top}/activity-builds.json")]
+    entries = [(exe, f"{top}/Dora-Bench.exe"), (REPO / "LICENSE", f"{top}/LICENSE")]
     for kit in KITS:
         entries += [(path, f"{top}/{kit}/{rel}") for path, rel in kit_files(kit)]
     outdir.mkdir(parents=True, exist_ok=True)
