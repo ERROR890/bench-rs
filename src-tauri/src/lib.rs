@@ -11,14 +11,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod audit;
+mod build_files;
+mod build_repairs;
 mod family;
 mod freecam;
 mod freecam_run;
 mod hw_meta;
+mod kit_runner;
 mod memguard;
 mod preflight;
 mod receipt;
-mod safeguard;
+mod saved_paths;
+mod setup_script;
 
 #[derive(Default)]
 struct AppState {
@@ -641,9 +645,9 @@ const RUN_GROWTH_LIMIT_GB: f64 = 20.0;
 const RUN_MIN_FREE_GB: f64 = 5.0;
 const RUN_GUARD_INTERVAL: Duration = Duration::from_secs(15);
 const RUN_GUARD_MAX_HOURS: u64 = 72;
-const UNSAFE_BUILD_URL: &str = "https://github.com/imtaneax/victory-rtx3050-4gb";
-const UNSAFE_BUILD_ID: &str = "victory-rtx3050-4gb";
-const UNSAFE_BUILD_REASON: &str = "VIctory-RTX3050-4gb is blocked: its shader precompile never finishes. A test run wrote about 1.6 TB of shader cache in 23 minutes and filled the disk. It stays blocked until its author fixes the precompile.";
+const BLOCKED_BUILD_REPO: &str = "https://github.com/imtaneax/victory-rtx3050-4gb";
+const BLOCKED_BUILD_ID: &str = "victory-rtx3050-4gb";
+const BLOCKED_BUILD_REASON: &str = "Dora does not run VIctory-RTX3050-4gb. Its shader preparation never ends: in one test it wrote 1.6 TB in 23 minutes, until the drive was full. Dora will allow it again when its author has fixed that.";
 const REMOVED_CATALOG_BUILDS: &[(&str, &str)] = &[
     ("larpcity", "https://github.com/gamingwithhomie/larp"),
     ("foxhound", "https://github.com/readmet3xt-lab/foxhound"),
@@ -653,31 +657,23 @@ const REMOVED_CATALOG_BUILDS: &[(&str, &str)] = &[
     ("victory-bogdy", "https://github.com/ByBogdy/victory-bogdy"),
 ];
 
-fn catalog_source_key(source: &str) -> String {
-    let mut key = source.trim().trim_end_matches('/').to_string();
-    if key.to_ascii_lowercase().ends_with(".git") {
-        key.truncate(key.len() - 4);
-    }
-    key.to_ascii_lowercase()
+/// One spelling for the addresses of a repository, to compare them.
+fn repo_key(address: &str) -> String {
+    let key = address.trim().trim_end_matches('/').to_ascii_lowercase();
+    key.strip_suffix(".git").map(str::to_owned).unwrap_or(key)
 }
 
-fn unsafe_build_reason(slug: &str, name: &str, source: &str) -> Option<String> {
-    if !source.trim().is_empty() && catalog_source_key(source) == UNSAFE_BUILD_URL {
-        return Some(UNSAFE_BUILD_REASON.to_string());
-    }
-    let slug_key = slug.trim().to_ascii_lowercase();
-    let name_key = name.trim().to_ascii_lowercase();
-    if slug_key == UNSAFE_BUILD_ID || name_key.contains("victory-rtx3050-4gb") {
-        return Some(UNSAFE_BUILD_REASON.to_string());
-    }
-    None
+/// Why Dora refuses this build, for the one build that is known to fill the drive.
+fn blocked_build_reason(slug: &str, name: &str, source: &str) -> Option<String> {
+    let known_name = [slug, name].iter().any(|text| text.to_ascii_lowercase().contains(BLOCKED_BUILD_ID));
+    (known_name || repo_key(source) == BLOCKED_BUILD_REPO).then(|| BLOCKED_BUILD_REASON.to_owned())
 }
 
 fn is_removed_catalog_build(slug: &str, source: &str) -> bool {
     let slug_key = slug.trim().to_ascii_lowercase();
-    let source_key = catalog_source_key(source);
+    let source_key = repo_key(source);
     REMOVED_CATALOG_BUILDS.iter().any(|(removed_slug, removed_source)| {
-        slug_key == *removed_slug || (!source_key.is_empty() && source_key == catalog_source_key(removed_source))
+        slug_key == *removed_slug || (!source_key.is_empty() && source_key == repo_key(removed_source))
     })
 }
 
@@ -873,7 +869,7 @@ fn update_activity_catalog(root: &Path) -> Result<bool, String> {
         if !trimmed.is_empty() && !trimmed.starts_with('#') {
             let fields: Vec<&str> = trimmed.split('|').collect();
             if fields.len() >= 3 && (is_removed_catalog_build(fields[0], fields[2])
-                || unsafe_build_reason(fields[0], fields[1], fields[2]).is_some())
+                || blocked_build_reason(fields[0], fields[1], fields[2]).is_some())
             {
                 drop_line = true;
             }
@@ -900,14 +896,20 @@ fn telemetry_enabled(state: &Value) -> bool {
     state.get("telemetry_enabled").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-fn tree_bytes(path: &Path) -> u64 {
-    if !path.exists() { return 0; }
-    walkdir::WalkDir::new(path).into_iter()
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.metadata().ok())
-        .filter(|meta| meta.is_file())
-        .map(|meta| meta.len())
-        .sum()
+/// The size of all files below `folder`. Does not follow links, so nothing outside is counted.
+fn folder_bytes(folder: &Path) -> u64 {
+    let mut total = 0;
+    let mut open = vec![folder.to_path_buf()];
+    while let Some(folder) = open.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            match entry.metadata() {
+                Ok(info) if info.is_dir() => open.push(entry.path()),
+                Ok(info) if info.is_file() => total += info.len(),
+                _ => {}
+            }
+        }
+    }
+    total
 }
 
 fn normalize_guard_roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -953,40 +955,47 @@ fn free_disk_bytes(path: &Path) -> Option<u64> {
 #[cfg(not(windows))]
 fn free_disk_bytes(_path: &Path) -> Option<u64> { None }
 
+/// Says why a run has to stop: a drive is nearly full, or the watched folders grew past the limit.
 fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_free_gb: f64) -> Option<String> {
-    for root in roots {
-        if let Some(free) = free_disk_bytes(root) {
-            let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
-            if free_gb < min_free_gb {
-                return Some(format!(
-                    "Run stopped: the drive of {} is down to {:.1} GB free (the guard stops runs below {:.0} GB).",
-                    root.display(), free_gb, min_free_gb
-                ));
-            }
-        }
-    }
-    let current: u64 = roots.iter().map(|root| tree_bytes(root)).sum();
-    let grown_gb = current.saturating_sub(baseline) as f64 / (1024.0 * 1024.0 * 1024.0);
-    if grown_gb > growth_limit_gb {
-        return Some(format!(
-            "Run stopped: it wrote {:.0} GB to the kit and build folders (limit {:.0} GB). A build's shader cache is likely growing without end.",
-            grown_gb, growth_limit_gb
-        ));
-    }
-    None
+    const GB: f64 = (1u64 << 30) as f64;
+    let nearly_full = roots.iter().find_map(|root| {
+        let free = free_disk_bytes(root)? as f64 / GB;
+        (free < min_free_gb).then(|| format!(
+            "Run stopped: only {free:.1} GB is free on the drive with {}. Dora keeps at least {min_free_gb:.0} GB free.",
+            display_path(root)
+        ))
+    });
+    nearly_full.or_else(|| {
+        let size: u64 = roots.iter().map(|root| folder_bytes(root)).sum();
+        let grown = size.saturating_sub(baseline) as f64 / GB;
+        (grown > growth_limit_gb).then(|| format!(
+            "Run stopped: the kit and build folders grew by {grown:.0} GB, more than the {growth_limit_gb:.0} GB you allow. The build probably keeps writing shader cache."
+        ))
+    })
 }
 
-async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf]) {
+/// PowerShell that ends the programs in `roots` that started in the last `seconds`. Programs that were already
+/// open stay open, and so does Dora.
+fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
+    let folders: Vec<String> = roots.iter()
+        .map(|root| format!("'{}\\'", display_path(root).trim_end_matches('\\').replace('\'', "''")))
+        .collect();
+    format!(
+        "$since = (Get-Date).AddSeconds(-{seconds}); $folders = @({}); \
+         Get-Process | Where-Object {{ $_.Id -ne {} -and $_.Path -and $_.StartTime -ge $since }} | \
+         Where-Object {{ $file = $_.Path; @($folders | Where-Object {{ $file.StartsWith($_, 'OrdinalIgnoreCase') }}).Count }} | \
+         Stop-Process -Force -ErrorAction SilentlyContinue",
+        folders.join(", "),
+        std::process::id()
+    )
+}
+
+/// Ends what is left of a run: tells the kit to stop, then closes the programs the run started.
+async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf], run_time: Duration) {
     if !stop_root.as_os_str().is_empty() {
         let _ = fs::write(stop_root.join("STOP"), "Run stopped by Dora Bench disk guard\n");
     }
-    let roots_literal = roots.iter()
-        .map(|root| format!("'{}'", root.to_string_lossy().replace('\'', "''")))
-        .collect::<Vec<_>>().join(",");
-    let script = format!(
-        "$roots=@({}); Get-CimInstance Win32_Process | Where-Object {{ $p=$_.ExecutablePath; $p -and ($roots | Where-Object {{ $p.StartsWith($_,[StringComparison]::OrdinalIgnoreCase) }}) }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
-        roots_literal
-    );
+    let script = stop_programs_script(roots, run_time.as_secs() + 5);
     let _ = no_window_async(&mut tokio::process::Command::new("powershell"))
         .args(["-NoProfile", "-Command", &script])
         .output().await;
@@ -1552,41 +1561,23 @@ fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
     json!({"ok": all_ok, "message": message, "results": results})
 }
 
-fn studio_extra_env(existing: &str) -> String {
-    let mut parts: Vec<String> = existing.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    let has = parts.iter().any(|part| part.split_once('=').map(|(name, _)| name.trim().eq_ignore_ascii_case("DARNER_NV_HEAP_OFFER")).unwrap_or(false));
-    if !has {
-        parts.push("DARNER_NV_HEAP_OFFER=0".to_string());
+/// Adds Dora's default to the variables a kit passes on to the game, unless the user set it.
+fn kit_extra_env(own: &str) -> String {
+    const HEAP_OFFER: &str = "DARNER_NV_HEAP_OFFER";
+    let mut settings: Vec<&str> = own.split(';').map(str::trim).filter(|setting| !setting.is_empty()).collect();
+    let name = |setting: &str| setting.split('=').next().unwrap_or_default().trim().to_ascii_uppercase();
+    let off = format!("{HEAP_OFFER}=0");
+    if !settings.iter().any(|setting| setting.contains('=') && name(setting) == HEAP_OFFER) {
+        settings.push(&off);
     }
-    parts.join(";")
+    settings.join(";")
 }
 
-/// True when an installed victory-only build needs its launcher rebuilt with the
-/// native mod hook, matching the check `register_installed_activity_build` enforces
-/// at run time. Those cards show a Repair launcher action on the Builds page.
+/// True when this kit can only start the build after it is compiled again with the mod hook. The Builds page
+/// shows a Repair launcher action then.
 fn launcher_repair_needed(project: &Value, slug: &str, source: &str) -> bool {
-    if source.trim().is_empty() {
-        return false;
-    }
-    let root = project_root(project);
-    let setup_text = fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap_or_default();
-    if !safeguard::activity_kit_is_victory_only(&setup_text) {
-        return false;
-    }
-    let work = work_dir(project);
-    if work.as_os_str().is_empty() {
-        return false;
-    }
-    if !safeguard::activity_build_needs_larp(&work, slug, source) {
-        return false;
-    }
-    if !safeguard::activity_build_requires_native_link(source) {
-        return false;
-    }
-    match safeguard::installed_build(&work, slug) {
-        Some(build) => build.get("viperLink").and_then(|v| v.as_bool()) != Some(true),
-        None => false,
-    }
+    let build = build_files::BuildFiles::open(&work_dir(project), slug);
+    kit_runner::needs_repair(&project_root(project), &build, source)
 }
 
 fn project_builds(project: &Value) -> Vec<Value> {
@@ -1603,7 +1594,7 @@ fn project_builds(project: &Value) -> Vec<Value> {
         let final_status = if has_exe { status } else { "NOT_BUILT" };
         let final_class = if has_exe { status_class } else { "not-built" };
         let source = build_source_for(project, &json!({"slug": slug}), slug);
-        let unsafe_reason = unsafe_build_reason(slug, name, &source);
+        let unsafe_reason = blocked_build_reason(slug, name, &source);
         let blocked = unsafe_reason.is_some();
         let unsafe_reason_text = unsafe_reason.unwrap_or_default();
         cards.push(json!({
@@ -3038,10 +3029,10 @@ fn catalog_rows(project: &Value) -> Vec<Value> {
             let gpu = if fields[4].is_empty() { "?" } else { fields[4] };
             let launcher = fields[5];
             if slug.is_empty() || is_removed_catalog_build(slug, source) { continue; }
-            let key = catalog_source_key(source);
+            let key = repo_key(source);
             if !key.is_empty() { keys.insert(key); }
             used_slugs.insert(slug.to_ascii_lowercase());
-            let unsafe_reason = unsafe_build_reason(slug, name, source);
+            let unsafe_reason = blocked_build_reason(slug, name, source);
             let blocked = unsafe_reason.is_some();
             rows.push(json!({
                 "slug": slug,
@@ -3063,7 +3054,7 @@ fn catalog_rows(project: &Value) -> Vec<Value> {
         let source = entry.get("source").and_then(|v| v.as_str()).unwrap_or("");
         let gpu = entry.get("gpu").and_then(|v| v.as_str()).unwrap_or("?");
         if slug.is_empty() || source.is_empty() || is_removed_catalog_build(slug, source) { continue; }
-        let key = catalog_source_key(source);
+        let key = repo_key(source);
         if keys.contains(&key) { continue; }
         let mut final_slug = slug.to_string();
         let mut n = 2;
@@ -3073,7 +3064,7 @@ fn catalog_rows(project: &Value) -> Vec<Value> {
         }
         used_slugs.insert(final_slug.to_ascii_lowercase());
         if !key.is_empty() { keys.insert(key); }
-        let unsafe_reason = unsafe_build_reason(&final_slug, name, source);
+        let unsafe_reason = blocked_build_reason(&final_slug, name, source);
         let blocked = unsafe_reason.is_some();
         rows.push(json!({
             "slug": final_slug,
@@ -3097,17 +3088,17 @@ fn catalog_rows(project: &Value) -> Vec<Value> {
         if source.is_empty() && !root.as_os_str().is_empty() {
             let from_catalog = catalog_source_for_root(&root, &slug);
             if !from_catalog.is_empty() {
-                added_keys.insert(catalog_source_key(&from_catalog));
+                added_keys.insert(repo_key(&from_catalog));
             }
         }
-        let key = catalog_source_key(&source);
+        let key = repo_key(&source);
         if !key.is_empty() { added_keys.insert(key); }
     }
     for item in project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
         let slug = item.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if !slug.is_empty() { added_slugs.insert(slug.to_ascii_lowercase()); }
         if let Some(source) = item.get("source").and_then(|v| v.as_str()) {
-            let key = catalog_source_key(source);
+            let key = repo_key(source);
             if !key.is_empty() { added_keys.insert(key); }
         }
     }
@@ -3119,7 +3110,7 @@ fn catalog_rows(project: &Value) -> Vec<Value> {
     for row in &mut rows {
         let slug = row.get("slug").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
         let source = row.get("source").and_then(|v| v.as_str()).unwrap_or("");
-        let key = catalog_source_key(source);
+        let key = repo_key(source);
         let added = added_slugs.contains(&slug) || (!key.is_empty() && added_keys.contains(&key));
         if let Some(obj) = row.as_object_mut() {
             obj.insert("added".to_string(), json!(added));
@@ -3215,7 +3206,7 @@ fn add_catalog_rows(slugs: Vec<String>, queue: bool) -> Result<Value, String> {
         if source.is_empty() {
             return Ok(json!({"ok": false, "message": format!("No source URL is available for {}.", name)}));
         }
-        if let Some(reason) = unsafe_build_reason(&row_slug, &name, &source) {
+        if let Some(reason) = blocked_build_reason(&row_slug, &name, &source) {
             return Ok(json!({"ok": false, "message": reason}));
         }
         if is_removed_catalog_build(&row_slug, &source) {
@@ -3240,7 +3231,7 @@ fn add_catalog_rows(slugs: Vec<String>, queue: bool) -> Result<Value, String> {
             let fields: Vec<&str> = trimmed.split('|').map(|f| f.trim()).collect();
             if fields.len() < 3 { return false; }
             fields[0].eq_ignore_ascii_case(slug)
-                || (!fields[2].is_empty() && catalog_source_key(fields[2]) == catalog_source_key(source))
+                || (!fields[2].is_empty() && repo_key(fields[2]) == repo_key(source))
         });
         if !existing {
             let display = name.replace('|', " ").replace(['\r', '\n'], " ");
@@ -3267,7 +3258,7 @@ fn add_catalog_rows(slugs: Vec<String>, queue: bool) -> Result<Value, String> {
                 queued = queue_items.iter().any(|q| {
                     let same_slug = q.get("slug").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case(slug)).unwrap_or(false);
                     let same_source = q.get("source").and_then(|v| v.as_str())
-                        .map(|s| !s.trim().is_empty() && catalog_source_key(s) == catalog_source_key(source)).unwrap_or(false);
+                        .map(|s| !s.trim().is_empty() && repo_key(s) == repo_key(source)).unwrap_or(false);
                     same_slug || same_source
                 });
             }
@@ -3568,23 +3559,18 @@ fn set_telemetry_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Va
 fn reuse_saved_paths(state: State<'_, AppState>) -> Result<Value, String> {
     let mut st = read_state();
     let idx = active_index(&st);
-    let project = st["projects"][idx].clone();
-    let projects = st.get("projects").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let Some(setup) = safeguard::reusable_project_setup(&project, &projects, idx) else {
-        let message = "Choose the game executable and build destination in Project setup.".to_string();
+    let offer = st["projects"].as_array().and_then(|projects| saved_paths::suggestion(projects, idx));
+    let Some(Value::Object(paths)) = offer else {
+        let message = "Your other projects have no paths that fit here. Choose the game and the build folder in Settings.".to_string();
         let active = active_project(&st);
         let state_data = full_state(active, &st, live_status(&state, active), &message);
         return Ok(json!({"ok": false, "state": state_data, "message": message}));
     };
-    if let Some(setup_obj) = setup.as_object() {
-        for key in ["game", "build_dir", "only"] {
-            if let Some(value) = setup_obj.get(key) {
-                st["projects"][idx][key] = value.clone();
-            }
-        }
+    for (key, value) in paths {
+        st["projects"][idx][key] = value;
     }
     write_state(&st)?;
-    let message = "Reused saved game and build paths".to_string();
+    let message = "Took the game and build folder from your other project".to_string();
     let active = active_project(&st);
     let state_data = full_state(active, &st, live_status(&state, active), &message);
     Ok(json!({"ok": true, "state": state_data, "message": message}))
@@ -3653,7 +3639,7 @@ fn add_builds_batch(text: String) -> Result<Value, String> {
             };
             let slug = slug_from_url(&url, &reference);
             let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or(&slug).trim_end_matches(".git").to_string();
-            if let Some(reason) = unsafe_build_reason(&slug, &name, &url) {
+            if let Some(reason) = blocked_build_reason(&slug, &name, &url) {
                 return Ok(json!({"ok": false, "message": reason}));
             }
         }
@@ -3715,7 +3701,7 @@ fn import_local_build(path: String) -> Result<Value, String> {
         target.clone()
     };
     let name = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("local-build").to_string();
-    if let Some(reason) = unsafe_build_reason(&name, &name, exe.to_string_lossy().as_ref()) {
+    if let Some(reason) = blocked_build_reason(&name, &name, exe.to_string_lossy().as_ref()) {
         return Ok(json!({"ok": false, "message": reason}));
     }
     let slug_base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
@@ -3798,60 +3784,49 @@ fn remove_queue_item(id: String) -> Result<Value, String> {
 
 #[tauri::command]
 fn delete_build(slug: String) -> Result<Value, String> {
-    let slug = slug.trim().to_string();
+    let slug = slug.trim();
     if slug.is_empty() { return Ok(json!({"ok": false, "message": "Select a build first."})); }
+    let is_it = |id: &str| id.trim().eq_ignore_ascii_case(slug);
+    let is_its_row = |row: &Value| row["slug"].as_str().is_some_and(is_it);
     let mut st = read_state();
     let idx = active_index(&st);
-    let mut removed = false;
-    let mut display = slug.clone();
-    if let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() {
-        if let Some(item) = queue.iter().find(|it| it.get("slug").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case(&slug)).unwrap_or(false)) {
-            if let Some(name) = item.get("name").and_then(|v| v.as_str()) { display = name.to_string(); }
-        }
-        let before = queue.len();
-        queue.retain(|it| !it.get("slug").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case(&slug)).unwrap_or(false));
-        if queue.len() != before { removed = true; }
-    }
-    if let Some(locals) = st["projects"][idx]["local_builds"].as_array_mut() {
-        let before = locals.len();
-        locals.retain(|it| !it.get("slug").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case(&slug)).unwrap_or(false));
-        if locals.len() != before { removed = true; }
-    }
-    for key in ["build_registry", "build_jobs"] {
-        if let Some(obj) = st["projects"][idx][key].as_object_mut() {
-            let keys: Vec<String> = obj.keys().filter(|k| k.eq_ignore_ascii_case(&slug)).cloned().collect();
-            for k in keys { obj.remove(&k); removed = true; }
-        }
-        if let Some(arr) = st["projects"][idx][key].as_array_mut() {
-            let before = arr.len();
-            arr.retain(|it| !it.get("slug").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case(&slug)).unwrap_or(false));
-            if arr.len() != before { removed = true; }
+    let project = &mut st["projects"][idx];
+    let name = project["run_queue"].as_array().into_iter().flatten()
+        .find(|row| is_its_row(row))
+        .and_then(|row| row["name"].as_str())
+        .unwrap_or(slug)
+        .to_owned();
+    let mut found = false;
+    for list in ["run_queue", "local_builds", "build_registry", "build_jobs"] {
+        match project.get_mut(list) {
+            Some(Value::Array(rows)) => {
+                found |= rows.iter().any(is_its_row);
+                rows.retain(|row| !is_its_row(row));
+            }
+            Some(Value::Object(entries)) => {
+                found |= entries.keys().any(|id| is_it(id));
+                entries.retain(|id, _| !is_it(id));
+            }
+            _ => {}
         }
     }
     if let Ok(root) = catalog_add_root(active_project(&st)) {
-        let catalog_path = root.join("builds").join("catalog.txt");
-        if let Ok(text) = fs::read_to_string(&catalog_path) {
-            let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-            let kept: Vec<&str> = text.lines().filter(|line| {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') { return true; }
-                let first = trimmed.split('|').next().unwrap_or("").trim();
-                !first.eq_ignore_ascii_case(&slug)
-            }).collect();
-            let new_text = kept.join(nl);
-            let old_text = text.trim_end_matches(|c| c == '\r' || c == '\n');
-            if new_text != old_text {
-                let suffix = if text.ends_with('\n') { nl } else { "" };
-                let _ = fs::write(&catalog_path, format!("{}{}", new_text, suffix));
-                removed = true;
-            }
-        }
+        found |= remove_catalog_rows(&root.join("builds").join("catalog.txt"), is_it);
     }
-    if !removed {
-        return Ok(json!({"ok": false, "message": format!("Build not found in projects.json: {}", slug)}));
+    if !found {
+        return Ok(json!({"ok": false, "message": format!("There is no build named {slug} in this project.")}));
     }
     write_state(&st)?;
-    Ok(json!({"ok": true, "message": format!("Deleted build: {}", display)}))
+    Ok(json!({"ok": true, "message": format!("Deleted build: {name}")}))
+}
+
+/// Removes the builds `is_it` picks from a kit's catalog. Comments and all other lines stay as they are.
+fn remove_catalog_rows(catalog: &Path, is_it: impl Fn(&str) -> bool) -> bool {
+    let Ok(text) = fs::read_to_string(catalog) else { return false };
+    let kept: String = text.split_inclusive('\n')
+        .filter(|line| line.trim_start().starts_with('#') || !line.split('|').next().is_some_and(&is_it))
+        .collect();
+    kept != text && fs::write(catalog, kept).is_ok()
 }
 
 #[tauri::command]
@@ -3987,22 +3962,15 @@ fn open_kit_zips_folder() -> Value {
 
 #[tauri::command]
 fn open_build_folder(slug: String) -> Value {
-    let slug = slug.trim();
-    if slug.is_empty() {
-        return json!({"ok": false, "message": "Select a build first."});
-    }
     let st = read_state();
-    let project = active_project(&st);
-    for card in project_builds(project) {
-        if card.get("slug").and_then(|v| v.as_str()) == Some(slug) {
-            let folder = card.get("folder").and_then(|v| v.as_str()).unwrap_or("");
-            if !folder.is_empty() && Path::new(folder).is_dir() {
-                return open_folder(folder.to_string());
-            }
-            break;
-        }
+    let folder = project_builds(active_project(&st)).into_iter()
+        .find(|card| card["slug"] == slug.trim())
+        .and_then(|card| card["folder"].as_str().map(str::to_owned))
+        .filter(|folder| Path::new(folder).is_dir());
+    match folder {
+        Some(folder) => open_folder(folder),
+        None => json!({"ok": false, "message": "This build has no folder yet. Build it first."}),
     }
-    json!({"ok": false, "message": "Build folder not created yet"})
 }
 
 #[tauri::command]
@@ -4028,7 +3996,7 @@ fn add_kit(path: Option<String>) -> Result<Value, String> {
         "kit3_root": if is_kit3 { p.to_string_lossy().to_string() } else { String::new() }
     });
     if had_projects {
-        safeguard::inherit_kit_paths(&mut project, &previous);
+        saved_paths::fill_empty(&mut project, &previous);
     }
     if let Some(projects) = st["projects"].as_array_mut() {
         projects.push(project);
@@ -4157,34 +4125,25 @@ fn normalize_run_slug(slug: Option<String>) -> Option<String> {
     })
 }
 
-const RUN1_RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[]]$Paths) {
-    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-        [Security.Principal.WindowsBuiltInRole]::Administrator)
-    foreach ($p in $Paths) {
-        if (-not $p -or -not (Test-Path -LiteralPath $p)) { continue }
-        if ($admin) { try { takeown /F $p /R /A /D Y 2>&1 | Out-Null } catch {} }
-        try { icacls $p /reset /T /C /Q 2>&1 | Out-Null } catch {}
-    }
-    $global:LASTEXITCODE = 0
-}"#;
-
 const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[]]$Paths) {
-    try {
-        $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-            [Security.Principal.WindowsBuiltInRole]::Administrator)
-        if (-not $admin) { return }
-        foreach ($p in $Paths) {
-            if (-not $p -or -not (Test-Path -LiteralPath $p)) { continue }
+    # Only an elevated run leaves files behind that need another account's rights.
+    $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }
+    $tools = [ordered]@{
+        takeown = { takeown.exe /F $folder /R /A /D Y }
+        icacls  = { icacls.exe $folder /reset /T /C /Q }
+    }
+    foreach ($folder in $Paths) {
+        if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { continue }
+        foreach ($tool in $tools.Keys) {
+            $problem = ''
             try {
-                takeown /F $p /R /A /D Y 2>&1 | Out-Null
-                if ($LASTEXITCODE -ne 0) { Write-Warning ("Reset-KitPermissions: takeown failed for {0} (exit {1})" -f $p, $LASTEXITCODE) }
-            } catch { Write-Warning ("Reset-KitPermissions: takeown failed for {0}: {1}" -f $p, $_.Exception.Message) }
-            try {
-                icacls $p /reset /T /C /Q 2>&1 | Out-Null
-                if ($LASTEXITCODE -ne 0) { Write-Warning ("Reset-KitPermissions: icacls failed for {0} (exit {1})" -f $p, $LASTEXITCODE) }
-            } catch { Write-Warning ("Reset-KitPermissions: icacls failed for {0}: {1}" -f $p, $_.Exception.Message) }
+                $null = & $tools[$tool] 2>&1
+                if ($LASTEXITCODE -ne 0) { $problem = "exit code $LASTEXITCODE" }
+            } catch { $problem = $_.Exception.Message }
+            if ($problem) { Write-Warning "Permission reset: $tool on $folder did not work ($problem)" }
         }
-    } catch { Write-Warning ("Reset-KitPermissions failed: " + $_.Exception.Message) }
+    }
 }"#;
 
 const PERM_RESET_V3_BEGIN: &str = "# dora-perm-reset v3 begin";
@@ -4250,10 +4209,16 @@ fn strip_reset_blocks(text: &str) -> String {
     out
 }
 
+/// Removes a Reset-KitPermissions function without markers, as the first versions of this patch added it.
 fn strip_run1_reset_function(text: &str) -> String {
-    text.replace(&format!("{}\n\n", RUN1_RESET_KIT_PERMISSIONS_PS), "")
-        .replace(&format!("{}\n", RUN1_RESET_KIT_PERMISSIONS_PS), "")
-        .replace(RUN1_RESET_KIT_PERMISSIONS_PS, "")
+    let mut rest = text.to_owned();
+    while let Some(start) = rest.find("function Reset-KitPermissions(") {
+        let Some(length) = rest[start..].find("\n}").map(|at| at + 2) else { break };
+        let end = start + length;
+        let blank = rest[end..].len() - rest[end..].trim_start_matches('\n').len();
+        rest.replace_range(start..end + blank, "");
+    }
+    rest
 }
 
 fn strip_run1_start_bench_patches(text: String) -> String {
@@ -5077,7 +5042,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&target_slug).to_string();
     let revision = item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest").to_string();
     let build_source = build_source_for(&project, &item, &target_slug);
-    if let Some(reason) = unsafe_build_reason(&target_slug, &name, &build_source) {
+    if let Some(reason) = blocked_build_reason(&target_slug, &name, &build_source) {
         return prepare_fail(item_id.as_deref(), reason);
     }
     if exe_path.is_empty() || !Path::new(&exe_path).is_file() {
@@ -5158,7 +5123,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
            .env("BENCH_BUILD_NAME", &name)
            .env("BENCH_BUILD_SLUG", &target_slug)
            .env("BENCH_COMMIT_ID", &revision)
-           .env("BENCH_EXTRA_ENV", studio_extra_env(&extra_existing));
+           .env("BENCH_EXTRA_ENV", kit_extra_env(&extra_existing));
         if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
             cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
         }
@@ -5213,7 +5178,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         refresh_stale_kit_scripts(&root, assets_root.as_deref(), STANDARD_KIT_DIR);
         repair_activity_kit_scripts(&root);
         refresh_kit_universal_files(&root, assets_root.as_deref());
-        if let Err(err) = safeguard::register_installed_activity_build(&root, &project, &target_slug) {
+        if let Err(err) = kit_runner::enqueue_installed(&root, &project, &target_slug) {
             return prepare_fail(item_id.as_deref(), err);
         }
         guard_stop_root = root.clone();
@@ -5239,7 +5204,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
            .env("BENCH_BUILD_NAME", &name)
            .env("BENCH_BUILD_SLUG", &target_slug)
            .env("BENCH_COMMIT_ID", &revision)
-           .env("BENCH_EXTRA_ENV", studio_extra_env(&extra_existing));
+           .env("BENCH_EXTRA_ENV", kit_extra_env(&extra_existing));
         if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
             cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
         }
@@ -5501,7 +5466,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     });
     let guard_enabled = prepared.disk_guard_gb > 0.0 && !prepared.guard_roots.is_empty();
     let guard_baseline: u64 = if guard_enabled {
-        prepared.guard_roots.iter().map(|root| tree_bytes(root)).sum()
+        prepared.guard_roots.iter().map(|root| folder_bytes(root)).sum()
     } else { 0 };
     let guard_started = Instant::now();
     let mut guard_tick = tokio::time::interval(RUN_GUARD_INTERVAL);
@@ -5524,7 +5489,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                         let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
                             .args(["/PID", &child_pid, "/T", "/F"])
                             .output().await;
-                        stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots).await;
+                        stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots, guard_started.elapsed()).await;
                         break;
                     }
                     if guard_started.elapsed() >= Duration::from_secs(RUN_GUARD_MAX_HOURS * 3600) {
@@ -5533,7 +5498,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                         let _ = app_handle.emit("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
                         let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
                             .args(["/PID", &child_pid, "/T", "/F"]).output().await;
-                        stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots).await;
+                        stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots, guard_started.elapsed()).await;
                         break;
                     }
                 }
@@ -6177,7 +6142,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     let name = card.get("name").and_then(|v| v.as_str()).unwrap_or(&slug).to_string();
     let revision = card.get("revision").and_then(|v| v.as_str()).unwrap_or("latest").to_string();
     let source = build_source_for(&project, &json!({"slug": slug}), &slug);
-    if let Some(reason) = unsafe_build_reason(&slug, &name, &source) {
+    if let Some(reason) = blocked_build_reason(&slug, &name, &source) {
         return Ok(json!({"ok": false, "message": reason}));
     }
     let exe_path = card.get("path").and_then(|v| v.as_str())
@@ -6230,35 +6195,6 @@ fn patch_setup_source_safety(original: &str) -> String {
         text = text.replacen(onedrive_anchor, onedrive_block, 1);
     }
     if had_crlf { text.replace('\n', "\r\n") } else { text }
-}
-
-fn port_setup_script(source: &str) -> Result<String, String> {
-    let mut s = source.replace("\r\n", "\n");
-    let sel_start = s.find("# 5. Pick the builds").ok_or_else(|| "Setup script is missing the build-picker section.".to_string())?;
-    let sel_end = s[sel_start..].find("# 6. Runtime files").map(|i| sel_start + i)
-        .ok_or_else(|| "Setup script is missing the runtime-files section.".to_string())?;
-    let selection = "\n# Selection supplied by Dora Bench\n$chosen = @(Read-Catalog | Where-Object { $_.Name -eq $env:DORA_BUILD_ID })\nif ($chosen.Count -ne 1) { Fail 'The selected catalog build could not be resolved.' }\nif ($env:DORA_BUILD_REF) { $chosen[0].Version = $env:DORA_BUILD_REF }\n\n";
-    s.replace_range(sel_start..sel_end, selection);
-    let game_start = s.find("# 2. The game").ok_or_else(|| "Setup script is missing the game step.".to_string())?;
-    let game_end = s[game_start..].find("# 3. Work folder").map(|i| game_start + i)
-        .ok_or_else(|| "Setup script is missing the work-folder step.".to_string())?;
-    s.replace_range(game_start..game_end, "");
-    let target = "Set-Content (Join-Path $Kit 'queue.txt')";
-    if s.matches(target).count() != 1 {
-        return Err("Setup script queue target was not found exactly once.".to_string());
-    }
-    s = s.replace(target, "Set-Content -LiteralPath $env:DORA_BUILD_QUEUE");
-    let rl_start = s.find("function Read-Line([string]$p)").ok_or_else(|| "Setup script Read-Line helper was not found.".to_string())?;
-    let rl_end = s[rl_start..].find('\n').map(|i| rl_start + i + 1).unwrap_or(s.len());
-    s.replace_range(rl_start..rl_end, "function Read-Line([string]$p) { if ($p -match \"(Continue|Use it) anyway\\?\") { return \"y\" }; if ($p -match \"Press Enter to use .+, or type another folder\") { return \"\" }; throw \"Setup needs attention: $p. Review the prerequisite above and retry.\" }\n");
-    if let Some(next_pos) = s.find("Write-Host '  Next:'") {
-        s.truncate(next_pos);
-    }
-    s = safeguard::add_compiling_log_ps(&s);
-    s = safeguard::add_nested_engine_build_ps(&s);
-    s = safeguard::add_libdeflate_retry_ps(&s);
-    s = safeguard::add_resilient_network_ps(&s);
-    Ok(format!("\u{feff}[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{}", s))
 }
 
 fn write_build_queue_entry(root: &Path, slug: &str, entry: &str) -> Result<(), String> {
@@ -6382,7 +6318,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         .or_else(|| card.get("revision").and_then(|v| v.as_str()))
         .unwrap_or("latest").to_string();
     let source = build_source_for(&project, &item, &slug);
-    if let Some(reason) = unsafe_build_reason(&slug, &name, &source) {
+    if let Some(reason) = blocked_build_reason(&slug, &name, &source) {
         return Ok(json!({"ok": false, "message": reason}));
     }
     let root = project_root(&project);
@@ -6448,15 +6384,16 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         Ok(text) => text,
         Err(err) => return Ok(json!({"ok": false, "message": format!("Could not read setup.ps1: {}", err)})),
     };
-    let victory_only = safeguard::activity_kit_is_victory_only(&setup_source);
-    let needs_larp = safeguard::activity_build_needs_larp(&work_dir, &slug, &source);
+    let build = build_files::BuildFiles::open(&work_dir, &slug);
+    let victory_only = kit_runner::setup_is_victory_only(&setup_source);
+    let needs_larp = kit_runner::is_larp(&build, &source);
     let mut effective_root = root.clone();
     let mut stage_cleanup: Option<PathBuf> = None;
     let mut effective_setup_source = setup_source.clone();
     if victory_only && needs_larp {
         if let Some(assets) = assets_root_opt.as_ref() {
             let stage = std::env::temp_dir().join(format!("dora-multi-setup-{}", next_id()));
-            if let Err(err) = safeguard::stage_activity_build_setup(assets, &root, &stage) {
+            if let Err(err) = kit_runner::stage_bundled_setup(assets, &root, &stage) {
                 return Ok(json!({"ok": false, "message": format!("Could not stage multi-family setup for {}: {}", name, err)}));
             }
             let staged_setup = stage.join("scripts").join("setup.ps1");
@@ -6469,30 +6406,20 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         }
     }
     let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
-    let effective_setup_source = match safeguard::studio_viper_build_setup(&effective_setup_source, has_viper) {
-        Ok(text) => text,
-        Err(err) => {
-            if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
-            return Ok(json!({"ok": false, "message": err}));
-        }
-    };
     // Clone safety comes from the Alternate Kit's setup.ps1; the Standard Kit's own
     // setup.ps1 gets the same fixes applied while Dora ports it into the build script.
     let effective_setup_source = patch_setup_source_safety(&effective_setup_source);
-    let script_body = match port_setup_script(&effective_setup_source) {
+    let script_body = match setup_script::unattended(&effective_setup_source, has_viper) {
         Ok(text) => text,
         Err(err) => {
             if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
             return Ok(json!({"ok": false, "message": err}));
         }
     };
-    let source_dir = work_dir.join(format!("{}-src", slug));
-    if source_dir.is_dir() && !safeguard::source_has_rust_program(&source_dir) {
-        if let Err(err) = safeguard::restore_release_source(&work_dir, &slug, &source) {
-            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Release source restore warning: {}", err)}));
-        }
+    if let Err(err) = build_repairs::add_release_source(&build, &source) {
+        let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Could not use the source from the latest release: {err}")}));
     }
-    let _ = safeguard::restore_shared_source_files(&work_dir, &slug);
+    build_repairs::add_texture_tables(&build);
     let safe_slug: String = slug.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let script_path = effective_root.join("scripts").join(format!(".dora-build-{}.ps1", safe_slug));
     if let Err(err) = fs::write(&script_path, script_body.as_bytes()) {
@@ -6534,7 +6461,6 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     let slug_task = slug.clone();
     let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Building {} with kit setup.ps1 (PID {})...", name, pid.unwrap_or(0))}));
     let _ = app.emit("run:status", json!({"state":"BUILDING","event":"BUILD_STARTED","slug":slug,"name":name}));
-    let source_task = source.clone();
     let work_task = work_dir.clone();
     let root_task = root.clone();
     let cwd_task = setup_cwd.clone();
@@ -6545,18 +6471,26 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     tokio::spawn(async move {
         let aborted = || abort_flag.lock().map(|flag| *flag).unwrap_or(false);
         let (mut code, log_text) = monitor_setup_child(app_task.clone(), child).await;
-        if code != 0 && !aborted() && safeguard::build_hit_masm_line_limit(&log_text) {
-            let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Build hit the MASM line limit (A1009); retrying {} with CARGO_FEATURE_PREFER_INTRINSICS=1...", name_task)}));
-            let _ = fs::remove_file(&queue_path_task);
-            let mut retry_cmd = setup_build_command(&script_path_task, &cwd_task, &work_task, &slug_task, &ref_task, &queue_path_task, Some(("CARGO_FEATURE_PREFER_INTRINSICS", "1")));
-            match retry_cmd.spawn() {
-                Ok(retry_child) => {
-                    if let Ok(mut guard) = build_pid.lock() { *guard = retry_child.id(); }
-                    code = monitor_setup_child(app_task.clone(), retry_child).await.0;
-                }
-                Err(err) => {
-                    let line = format!("Could not start MASM retry build: {}", err);
-                    let _ = app_task.emit("run:log", json!({"stream":"stderr","line":line}));
+        if code != 0 && !aborted() {
+            // Two failures have a known fix. The build gets one more try with it.
+            let c_code = Some(("CARGO_FEATURE_PREFER_INTRINSICS", "1"));
+            let retry = if build_repairs::assembler_line_too_long(&build, &log_text) {
+                Some((c_code, "The assembler refused a line that is too long (A1009). Building again with C code instead..."))
+            } else if build_repairs::add_texture_tables(&build) {
+                Some((None, "Added the texture tables this source leaves out from another build. Building again..."))
+            } else { None };
+            if let Some((variable, note)) = retry {
+                let _ = app_task.emit("run:log", json!({"stream":"stderr","line":note}));
+                let _ = fs::remove_file(&queue_path_task);
+                let mut again = setup_build_command(&script_path_task, &cwd_task, &work_task, &slug_task, &ref_task, &queue_path_task, variable);
+                match again.spawn() {
+                    Ok(child) => {
+                        if let Ok(mut guard) = build_pid.lock() { *guard = child.id(); }
+                        code = monitor_setup_child(app_task.clone(), child).await.0;
+                    }
+                    Err(err) => {
+                        let _ = app_task.emit("run:log", json!({"stream":"stderr","line":format!("Could not start the second try: {err}")}));
+                    }
                 }
             }
         }
@@ -6573,12 +6507,11 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
                 let _ = app_task.emit("run:log", json!({"stream":"stderr","line":line}));
                 Some(line)
             } else { None };
-            let runner_written = if runner_block.is_some() {
-                false
-            } else {
-                safeguard::write_activity_build_runner(&root_task, &work_task, &slug_task, &name_task, &source_task).unwrap_or(false)
-            };
-            let mut entry_opt: Option<String> = if runner_written { Some(safeguard::activity_runner_entry(&slug_task)) } else { None };
+            // Setup has just written the build's record.
+            let build = build_files::BuildFiles::open(&work_task, &slug_task);
+            let runner_written = runner_block.is_none()
+                && kit_runner::write_launcher(&root_task, &build, &name_task).unwrap_or(false);
+            let mut entry_opt = runner_written.then(|| kit_runner::queue_line(&slug_task));
             if entry_opt.is_none() {
                 if let Ok(queue_text) = fs::read_to_string(&queue_path_task) {
                     if let Some(entry) = queue_text.lines().map(|l| l.trim()).find(|line| {
@@ -6591,16 +6524,15 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
             if let Some(entry) = entry_opt {
                 if write_build_queue_entry(&root_task, &slug_task, &entry).is_ok() { merged = true; }
             }
-            if let Some(exe) = safeguard::find_build_info_exe(&work_task, &slug_task) {
-                let src_dir = work_task.join(format!("{}-src", slug_task));
-                if let Err(err) = safeguard::link_build_sidecars(&work_task, &slug_task, &src_dir, &exe) {
-                    let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Sidecar link warning: {}", err)}));
-                }
-                if let Err(err) = safeguard::ensure_agility_runtimes(&work_task, &src_dir, &exe) {
-                    let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Agility runtime warning: {}", err)}));
+            let extras = [
+                ("its compiled shaders", build_repairs::expose_compiled_shaders(&build)),
+                ("the DirectX 12 runtime it asks for", build_repairs::match_directx_runtime(&build)),
+            ];
+            for (what, result) in extras {
+                if let Err(err) = result {
+                    let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Could not add {what}: {err}")}));
                 }
             }
-            let _ = safeguard::restore_shared_source_files(&work_task, &slug_task);
         }
         let _ = fs::remove_file(&queue_path_task);
         if let Some(stage) = stage_task { let _ = fs::remove_dir_all(stage); }
@@ -6956,11 +6888,12 @@ mod tests {
     fn ported_kit4_setup_accepts_the_default_work_folder() {
         let source = fs::read_to_string(repo_assets().join("kit4").join("scripts").join("setup.ps1")).unwrap();
         assert!(source.contains("Press Enter to use $BuildsDir, or type another folder"));
-        let ported = port_setup_script(&source).unwrap();
-        let read_line = ported.lines().find(|l| l.starts_with("function Read-Line(")).unwrap();
-        assert!(read_line.contains(r#"if ($p -match "Press Enter to use .+, or type another folder") { return "" }"#), "{}", read_line);
+        let ported = setup_script::unattended(&source, false).unwrap();
+        let at = ported.find("function Read-Line(").unwrap();
+        let read_line = &ported[at..at + ported[at..].find("\n}").unwrap()];
+        assert!(read_line.contains("if ($p -match 'Press Enter to use .+, or type another folder') { return '' }"), "{}", read_line);
         assert!(read_line.contains("(Continue|Use it) anyway"), "a work folder with a space is the user's choice: {}", read_line);
-        assert!(read_line.contains("throw \"Setup needs attention: $p."));
+        assert!(read_line.contains("throw \"Setup asked something Dora Bench can't answer: $p"));
     }
 
     #[test]
@@ -7829,9 +7762,9 @@ mod tests {
         assert!(text_has_permission_reset(&patched));
         assert_eq!(patched.matches("# dora-perm-reset v3 begin").count(), 3);
         assert_eq!(patched.matches("# dora-perm-reset v3 end").count(), 3);
-        let admin_pos = patched.find("if (-not $admin) { return }").expect("Administrator gate");
-        let takeown_pos = patched.find("takeown /F $p /R /A /D Y").expect("takeown");
-        let icacls_pos = patched.find("icacls $p /reset").expect("icacls");
+        let admin_pos = patched.find("if (-not $me.IsInRole(").expect("Administrator gate");
+        let takeown_pos = patched.find("takeown.exe /F $folder /R /A /D Y").expect("takeown");
+        let icacls_pos = patched.find("icacls.exe $folder /reset").expect("icacls");
         assert!(admin_pos < takeown_pos && admin_pos < icacls_pos, "reset must be gated on Administrator role");
         let main_pos = patched.find("if ($MyInvocation.InvocationName -ne '.') {").expect("main block");
         let pre_pos = patched.find("# dora-perm-reset v3 begin pre").expect("pre marker");
@@ -7848,7 +7781,7 @@ mod tests {
         assert_eq!(repatched.matches("# dora-perm-reset v3 begin").count(), 3);
         assert_eq!(repatched.matches("# dora-perm-reset v3 end").count(), 3);
         assert!(!repatched.contains("# dora-perm-reset v2"), "v2 blocks must be stripped");
-        assert!(repatched.contains("if (-not $admin) { return }"), "v2 script must be repatched with v3 admin gate");
+        assert!(repatched.contains("if (-not $me.IsInRole("), "v2 script must be repatched with v3 admin gate");
         fs::write(out.join("Start-Bench.patched.ps1"), &patched).expect("write patched Start-Bench");
         fs::write(out.join("Start-Bench.v2-repatched.ps1"), &repatched).expect("write v2-repatched Start-Bench");
 
@@ -7859,7 +7792,7 @@ mod tests {
 
         let mut run1 = source.replacen(
             "$dir = $PSScriptRoot\n",
-            &format!("$dir = $PSScriptRoot\n{}\n\n", RUN1_RESET_KIT_PERMISSIONS_PS),
+            "$dir = $PSScriptRoot\nfunction Reset-KitPermissions([string[]]$Paths) {\n    foreach ($p in $Paths) {\n        icacls $p /reset\n    }\n}\n\n",
             1,
         );
         run1 = run1.replacen(
@@ -7875,6 +7808,7 @@ mod tests {
         let repaired = patch_start_bench_text(&run1).expect("repair Run 1 Start-Bench patch");
         assert!(text_has_permission_reset(&repaired));
         assert!(!repaired.contains("$doraBenchCode"), "Run 1 patch must be stripped");
+        assert_eq!(repaired.matches("function Reset-KitPermissions(").count(), 1);
         fs::write(out.join("Start-Bench.run1-repaired.ps1"), &repaired).expect("write repaired Start-Bench");
 
         let missing_anchor = source.replace("$dir = $PSScriptRoot\n", "$dir = $PSScriptRoot # moved\n");
@@ -7891,9 +7825,9 @@ mod tests {
         assert!(text_has_permission_reset(&wrapper));
         assert_eq!(wrapper.matches("# dora-perm-reset v3 begin").count(), 3);
         assert_eq!(wrapper.matches("# dora-perm-reset v3 end").count(), 3);
-        let admin_pos = wrapper.find("if (-not $admin) { return }").expect("Administrator gate");
-        let takeown_pos = wrapper.find("takeown /F $p /R /A /D Y").expect("takeown");
-        let icacls_pos = wrapper.find("icacls $p /reset").expect("icacls");
+        let admin_pos = wrapper.find("if (-not $me.IsInRole(").expect("Administrator gate");
+        let takeown_pos = wrapper.find("takeown.exe /F $folder /R /A /D Y").expect("takeown");
+        let icacls_pos = wrapper.find("icacls.exe $folder /reset").expect("icacls");
         assert!(admin_pos < takeown_pos && admin_pos < icacls_pos, "reset must be gated on Administrator role");
         let pre_pos = wrapper.find("try { Reset-KitPermissions $doraResetPaths }").expect("pre reset");
         let child_pos = wrapper.find("$doraPsi = New-Object System.Diagnostics.ProcessStartInfo").expect("child process start");
@@ -8119,19 +8053,19 @@ exit 0
 
         let mut project = json!({"game": "", "build_dir": ""});
         let previous = json!({"game": game, "build_dir": work_text});
-        safeguard::inherit_kit_paths(&mut project, &previous);
+        saved_paths::fill_empty(&mut project, &previous);
         assert_eq!(project["game"], game);
         assert_eq!(project["build_dir"], work_text);
 
         let padded_game = format!("  {}  ", game);
         let mut padded_project = json!({"game": padded_game, "build_dir": ""});
-        safeguard::inherit_kit_paths(&mut padded_project, &previous);
+        saved_paths::fill_empty(&mut padded_project, &previous);
         assert_eq!(padded_project["game"], padded_game);
         assert_eq!(padded_project["build_dir"], "", "lexical comparison must not trim or canonicalize");
 
         let mut project2 = json!({"game": "", "build_dir": ""});
         let padded_previous = json!({"game": padded_game, "build_dir": work_text});
-        safeguard::inherit_kit_paths(&mut project2, &padded_previous);
+        saved_paths::fill_empty(&mut project2, &padded_previous);
         assert_eq!(project2["game"], "", "untrimmed previous path is not a valid file");
         assert_eq!(project2["build_dir"], "");
     }
@@ -8148,10 +8082,10 @@ exit 0
         let active = json!({"mode": "standard", "root": "", "game": "", "build_dir": "", "only": ""});
         let saved = json!({"mode": "standard", "root": "", "game": game, "build_dir": work_text});
         assert!(
-            safeguard::reusable_project_setup(&active, &[saved.clone()], 0).is_none(),
+            saved_paths::suggestion(&[saved.clone()], 0).is_none(),
             "active project must be excluded by index, not value equality"
         );
-        let setup = safeguard::reusable_project_setup(&active, &[active.clone(), saved.clone()], 0)
+        let setup = saved_paths::suggestion(&[active.clone(), saved.clone()], 0)
             .expect("saved project paths should be reusable");
         assert_eq!(setup["game"], game);
         assert_eq!(setup["build_dir"], work_text);
@@ -8162,7 +8096,7 @@ exit 0
     fn register_already_queued_regenerates_victory_only_runner() {
         let (_tmp, root, project) = setup_victory_kit("register-runner", "https://github.com/example/sample", true);
         let before = fs::read_to_string(root.join("queue.txt")).unwrap();
-        assert_eq!(safeguard::register_installed_activity_build(&root, &project, "sample").unwrap(), false);
+        assert_eq!(kit_runner::enqueue_installed(&root, &project, "sample").unwrap(), false);
         let runner_text = fs::read_to_string(root.join("builds").join("sample").join("runner.json"))
             .expect("already queued build should regenerate its runner");
         let runner: Value = serde_json::from_str(&runner_text).unwrap();
@@ -8179,7 +8113,7 @@ exit 0
             "https://github.com/dagorhir-larpiest/dagorhir",
             false,
         );
-        let err = safeguard::register_installed_activity_build(&root, &project, "sample").unwrap_err();
+        let err = kit_runner::enqueue_installed(&root, &project, "sample").unwrap_err();
         assert!(err.contains("linked game copy"), "unexpected error: {}", err);
         assert!(!root.join("builds").join("sample").join("runner.json").exists());
     }
@@ -8216,17 +8150,85 @@ exit 0
         fs::create_dir_all(root.join("builds")).unwrap();
         fs::create_dir_all(&work).unwrap();
         let runner_path = root.join("builds").join("sample").join("runner.json");
-        let err = safeguard::write_activity_build_runner(&root, &work, "sample", "Sample", "")
+        let err = kit_runner::write_launcher(&root, &build_files::BuildFiles::open(&work, "sample"), "Sample")
             .unwrap_err();
-        assert_eq!(err, "The imported kit is missing its runner template.");
+        assert!(err.starts_with("This kit has no launcher template"), "unexpected error: {}", err);
         assert!(!runner_path.exists());
         let template = root.join("builds").join("_template").join("runner.json");
         fs::create_dir_all(template.parent().unwrap()).unwrap();
         fs::write(&template, "[]\n").unwrap();
-        let err = safeguard::write_activity_build_runner(&root, &work, "sample", "Sample", "")
+        let err = kit_runner::write_launcher(&root, &build_files::BuildFiles::open(&work, "sample"), "Sample")
             .unwrap_err();
         assert!(err.contains("JSON object"), "unexpected error: {}", err);
         assert!(!runner_path.exists(), "non-object template must not be written back");
+    }
+
+    #[test]
+    fn blocked_build_is_found_by_any_of_its_names() {
+        assert!(blocked_build_reason("", "", "https://github.com/imtaneax/VIctory-RTX3050-4gb.git/").is_some());
+        assert!(blocked_build_reason("Victory-RTX3050-4GB", "", "").is_some());
+        assert!(blocked_build_reason("", "My VIctory-RTX3050-4gb copy", "").is_some());
+        assert!(blocked_build_reason("victory", "VIctory", "https://github.com/imtaneax/victory").is_none());
+    }
+
+    #[test]
+    fn extra_environment_keeps_the_users_own_value() {
+        assert_eq!(kit_extra_env(""), "DARNER_NV_HEAP_OFFER=0");
+        assert_eq!(kit_extra_env(" A=1 ;; B=2 "), "A=1;B=2;DARNER_NV_HEAP_OFFER=0");
+        assert_eq!(kit_extra_env("darner_nv_heap_offer = 1"), "darner_nv_heap_offer = 1");
+    }
+
+    #[test]
+    fn disk_guard_reports_growth_only_past_the_limit() {
+        let tmp = TestDir::new("disk-guard");
+        fs::create_dir_all(tmp.path().join("a").join("b")).unwrap();
+        fs::write(tmp.path().join("a").join("b").join("cache.bin"), vec![0u8; 3000]).unwrap();
+        fs::write(tmp.path().join("top.bin"), vec![0u8; 500]).unwrap();
+        assert_eq!(folder_bytes(tmp.path()), 3500);
+        assert_eq!(folder_bytes(&tmp.path().join("missing")), 0);
+        let roots = [tmp.path().to_path_buf()];
+        assert_eq!(check_disk_guard(&roots, 0, 1.0, 0.0), None);
+        assert!(check_disk_guard(&roots, 0, 0.000001, 0.0).unwrap().contains("grew by"));
+        assert_eq!(check_disk_guard(&roots, 3500, 0.000001, 0.0), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disk_guard_ends_only_new_programs_in_the_watched_folders() {
+        let tmp = TestDir::new("guard's stop");
+        let (inside, beside) = (tmp.path().join("kit"), tmp.path().join("kit-other"));
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32").join("ping.exe");
+        let mut children = Vec::new();
+        for folder in [&inside, &beside] {
+            fs::create_dir_all(folder).unwrap();
+            fs::copy(&system, folder.join("dora-guard-test.exe")).unwrap();
+            children.push(no_window(&mut Command::new(folder.join("dora-guard-test.exe")))
+                .args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap());
+        }
+        let run = |seconds: u64| {
+            let roots = [fs::canonicalize(&inside).unwrap()];
+            let done = Command::new("powershell").args(["-NoProfile", "-Command", &stop_programs_script(&roots, seconds)]).output().unwrap();
+            assert!(done.stderr.is_empty(), "{}", String::from_utf8_lossy(&done.stderr));
+        };
+        std::thread::sleep(Duration::from_millis(1500));
+        run(0);
+        assert!(children[0].try_wait().unwrap().is_none(), "a program from before the run must stay open");
+        run(60);
+        std::thread::sleep(Duration::from_millis(300));
+        let (ended, open) = (children[0].try_wait().unwrap().is_some(), children[1].try_wait().unwrap().is_none());
+        for child in &mut children { let _ = child.kill(); let _ = child.wait(); }
+        assert!(ended && open, "ended: {ended}, other folder still open: {open}");
+    }
+
+    #[test]
+    fn deleting_a_build_leaves_the_rest_of_the_catalog_alone() {
+        let tmp = TestDir::new("catalog-delete");
+        let catalog = tmp.path().join("catalog.txt");
+        let text = "# old|comment\r\n\r\nold|Old|u|||auto\r\n Keep |Keep|u|||auto";
+        fs::write(&catalog, text).unwrap();
+        assert!(remove_catalog_rows(&catalog, |id| id.trim().eq_ignore_ascii_case("OLD")));
+        assert_eq!(fs::read_to_string(&catalog).unwrap(), "# old|comment\r\n\r\n Keep |Keep|u|||auto");
+        assert!(!remove_catalog_rows(&catalog, |id| id.trim() == "old"));
     }
 
     #[test]
@@ -8256,7 +8258,7 @@ exit 0
             "# comment|a|b|c|d|e\n  spaced | builds/spaced/runner.json | spaced || 1 | 2400 | X | Y\nshort|one\n   # indented comment|a|b|c|d|e\n\n",
         ).unwrap();
         assert_eq!(
-            safeguard::activity_queue_names(tmp.path()),
+            kit_runner::queued_ids(tmp.path()),
             vec!["spaced".to_string()]
         );
     }

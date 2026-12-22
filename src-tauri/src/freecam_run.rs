@@ -402,7 +402,7 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     let name = project_builds(project).iter().find(|card| text(card, "slug") == slug)
         .map(|card| text(card, "name").to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| slug.clone());
     let source = build_source_for(project, &item, &slug);
-    if let Some(reason) = unsafe_build_reason(&slug, &name, &source) { return Err(reason); }
+    if let Some(reason) = blocked_build_reason(&slug, &name, &source) { return Err(reason); }
     if text(project, "freecam_tool").is_empty() { return Err("Choose the folder with virage.exe first.".into()); }
     let tool = freecam::find_tool(Path::new(text(project, "freecam_tool")))?;
     let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
