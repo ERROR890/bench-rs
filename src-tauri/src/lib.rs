@@ -1254,7 +1254,7 @@ fn current_user_account() -> Option<String> {
 /// where no account is known.
 fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let existing: Vec<String> = paths.iter()
-        .filter(|path| path.exists())
+        .filter(|path| path.exists() && may_repair_permissions(path))
         .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
         .collect();
     if existing.is_empty() { return String::new(); }
@@ -1263,6 +1263,21 @@ fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> Str
         existing.join(","),
         elevated_repair_grant_line(account)
     )
+}
+
+/// Whether a permission reset may run on this folder. It changes the owner and the rights of everything below,
+/// so it must never reach a whole drive, Windows, the installed programs or all user folders.
+fn may_repair_permissions(folder: &Path) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    // A folder that denies everything cannot be resolved itself, but the one above it can.
+    let resolved = real(folder).or_else(|| Some(real(folder.parent()?)?.join(folder.file_name()?)));
+    let Some(folder) = resolved.filter(|folder| folder.parent().is_some()) else { return false };
+    let known = |names: &[&str]| -> Vec<PathBuf> {
+        names.iter().filter_map(std::env::var_os).filter_map(|path| real(Path::new(&path))).collect()
+    };
+    let system = known(&["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]);
+    let shared = known(&["ProgramData", "PUBLIC", "USERPROFILE", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]);
+    !system.iter().any(|system| folder.starts_with(system)) && !shared.iter().any(|shared| shared.starts_with(&folder))
 }
 
 fn reset_kit_permissions(paths: &[PathBuf]) {
@@ -1366,6 +1381,12 @@ fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
 }
 
 fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
+    if let Some(path) = paths.iter().find(|path| !may_repair_permissions(path)) {
+        return Err(format!(
+            "Dora does not change permissions on {}, because that would also change files that are not part of a kit. Choose another folder in Settings.",
+            display_path(path)
+        ));
+    }
     // The grant must name the interactive user's account, not the elevated window's
     // account, so it is captured from this non-elevated process before elevating.
     let account = current_user_account();
@@ -4409,7 +4430,7 @@ struct BlockedFolder {
     permission_denied: bool,
 }
 
-/// Probe-writes a small temp file in `path` (or its deepest existing parent) and removes
+/// Probe-writes a small temp file in `path`, or makes a folder in its deepest existing parent, and removes
 /// it again, mirroring the Alternate Kit's Test-KitFolderWritable preflight. Returns the
 /// folder that was probed, or a structured `BlockedFolder` naming the blocked folder.
 /// `what` says what the folder is needed for, for the error message.
@@ -4427,6 +4448,11 @@ fn probe_folder_writable_detailed(path: &Path, what: &str) -> Result<PathBuf, Bl
     let probe = dir.join(format!("dora_write_probe_{}.tmp", std::process::id()));
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;
+        if dir != path {
+            // The next step is a new folder in here. In C:\ Windows allows that, but no new files.
+            fs::create_dir(&probe)?;
+            return fs::remove_dir(&probe);
+        }
         let mut file = fs::File::create(&probe)?;
         file.write_all(b"probe")?;
         file.sync_all().ok();
@@ -4442,7 +4468,7 @@ fn probe_folder_writable_detailed(path: &Path, what: &str) -> Result<PathBuf, Bl
             display_path(&probe),
             err
         ),
-        permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied,
+        permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied && may_repair_permissions(&dir),
     })
 }
 
@@ -6859,6 +6885,39 @@ mod tests {
             .filter(|name| name.contains("dora_write_probe"))
             .collect();
         assert!(leftovers.is_empty(), "probe files must be removed, found {:?}", leftovers);
+    }
+
+    #[test]
+    fn permission_repair_never_reaches_system_folders_or_drives() {
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap());
+        let profile = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+        let drive = system.ancestors().last().unwrap().to_path_buf();
+        for folder in [drive.clone(), system.clone(), system.join("System32"), profile.clone(), profile.parent().unwrap().to_path_buf(),
+            PathBuf::from(std::env::var("ProgramFiles").unwrap()), system.join("..")] {
+            assert!(!may_repair_permissions(&folder), "{}", folder.display());
+            assert_eq!(reset_kit_permissions_script(&[folder.clone()], Some("me")), "", "{}", folder.display());
+            assert!(run_elevated_permission_reset(&[folder]).is_err());
+        }
+        let tmp = TestDir::new("may-repair");
+        assert!(may_repair_permissions(tmp.path()));
+    }
+
+    #[test]
+    fn a_new_folder_needs_no_right_to_write_files_beside_it() {
+        let tmp = TestDir::new("folders-only");
+        let parent = tmp.path().join("like-a-drive");
+        fs::create_dir_all(&parent).unwrap();
+        // WD is the right to add files. Adding folders stays allowed, as in C:\ for a normal account.
+        let deny = Command::new("icacls").arg(&parent).args(["/deny", "*S-1-1-0:(WD)"]).output().unwrap();
+        assert!(deny.status.success());
+        let file = fs::write(parent.join("x"), "x");
+        let new_folder = check_folders_writable(&[("the build work folder", parent.join("activity-bench-work").join("demo"))]);
+        let itself = check_folders_writable(&[("the build work folder", parent.clone())]);
+        let left = fs::read_dir(&parent).unwrap().count();
+        let _ = Command::new("icacls").arg(&parent).args(["/remove:d", "*S-1-1-0"]).output();
+        assert!(file.is_err() && itself.is_err());
+        assert_eq!(new_folder, Ok(()));
+        assert_eq!(left, 0);
     }
 
     #[test]

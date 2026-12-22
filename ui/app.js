@@ -418,6 +418,7 @@
   // data attribute so the elevated reset repairs exactly what the message names.
   function permFixButtonHtml(text) {
     const paths = blockedPathsFromText(text);
+    if (paths.some((path) => /^[a-z]:[\\/]*$/i.test(path))) return ""; // never offer it for a whole drive
     const data = paths.length ? ` data-fix-perms-paths="${esc(JSON.stringify(paths))}"` : "";
     return `<button class="btn btn-sm btn-primary" data-fix-perms="1"${data}>Fix Permissions (Admin)</button>`;
   }
