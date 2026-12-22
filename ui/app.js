@@ -1755,7 +1755,7 @@
     if (!builds.some((card) => card.slug === freecamForm.slug)) {
       freecamForm.slug = (builds.find((card) => card.slug === selectedBuildSlug) || builds[0] || {}).slug || "";
     }
-    const toolNote = tool.ok ? `VIrage ${tool.version || ""} found.${tool.verified ? "" : " Freecam was made for version 0.7.3, so this copy may behave differently."}`
+    const toolNote = tool.ok ? `VIrage ${tool.version || ""} ${tool.bundled ? "comes with Dora" : "found"}.${tool.verified ? "" : " Freecam was made for version 0.7.3, so this copy may behave differently."}`
       : tool.message || "Freecam needs VIrage, a separate tool. Download it yourself, unpack it, then enter its folder here.";
     const running = Boolean(state.live?.running);
     const ready = tool.ok && freecamForm.slug && !running;
@@ -1766,7 +1766,7 @@
         <div class="freecam-form">
           <label class="field-label" for="freecamPath">VIrage folder</label>
           <div class="freecam-tool">
-            <input type="text" id="freecamPath" value="${esc(freecamPath || "")}" placeholder="Folder with virage.exe" spellcheck="false" />
+            <input type="text" id="freecamPath" value="${esc(freecamPath || "")}" placeholder="${tool.bundled ? "Bundled VIrage, or enter another folder" : "Folder with virage.exe"}" spellcheck="false" />
             <button class="btn btn-sm" id="freecamSave">Save</button>
           </div>
           <span></span><div class="hint ${tool.ok ? "" : "freecam-warn"}">${esc(freecam ? toolNote : "Loading...")}</div>

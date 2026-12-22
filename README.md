@@ -38,11 +38,10 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 
 ## Freecam
 
-Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate GPL-3.0 tool. Dora does not contain or download it.
+Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains the official VIrage 0.7.3, unchanged, in the `virage` folder. Dora never downloads it.
 
-1. Download `virage-v0.7.3-win-x64.zip` from the VIrage releases page and unpack it.
-2. In Dora, open **Freecam**, enter that folder and press **Save**.
-3. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
+1. Keep the `virage` folder beside `Dora-Bench.exe` and open **Freecam**. To use another copy of VIrage, enter its folder there and press **Save**.
+2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
 
 Dora clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results, logs and the check of the log are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
 
@@ -70,7 +69,7 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 `0.1.0-beta -> 0.1.0-rc1 -> 0.1.0-rc2 -> 0.1.0`
 
-The upcoming pre-release target is `0.1.2-rc14`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
+The upcoming pre-release target is `0.1.2-rc15`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
 
 ## Troubleshooting & Notes
 
@@ -88,5 +87,7 @@ Copyright (C) 2026 ERROR890
 Dora Bench is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3 only (`GPL-3.0-only`). It is distributed without any warranty. See [LICENSE](LICENSE) for the full text.
 
 **ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Dora Bench grew out of that app; its code here is our own.
+
+The release zip also holds [VIrage](https://github.com/VIrage-bench/VIrage) by The VIrage Team (GPL-3.0-or-later), a separate program that Dora starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
 
 Bundled third-party files keep their own licenses: the Alternate Kit files under `assets/kit3` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/kit3/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).
