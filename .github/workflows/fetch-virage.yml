@@ -1,0 +1,43 @@
+# One-time job: gets the official VIrage 0.7.3 release files, checks them and hands them over on a branch.
+name: fetch-virage
+on:
+  push:
+    branches: [fetch-virage]
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and check
+        run: |
+          set +e
+          mkdir out
+          cat > work.sh <<'WORK'
+          set -euo pipefail
+          gh release view v0.7.3 -R VIrage-bench/VIrage --json tagName,isDraft,isPrerelease,publishedAt,assets -q '.tagName, .publishedAt, (.assets[] | "\(.name) \(.size)")'
+          gh release download v0.7.3 -R VIrage-bench/VIrage -D out -p '*.zip' -p SHA256SUMS
+          cd out
+          sha256sum --ignore-missing -c SHA256SUMS
+          for zip in *.zip; do
+            gh attestation verify "$zip" -R VIrage-bench/VIrage > /dev/null 2>&1 && echo "built by VIrage's own release job: $zip" || echo "NO ATTESTATION: $zip"
+          done
+          WORK
+          bash work.sh > result.txt 2>&1
+          echo "EXIT $?" >> result.txt
+          mv result.txt out/
+          cat out/result.txt
+      - name: Hand over through git
+        if: always()
+        run: |
+          git config user.name "$(git log -1 --format=%an)"
+          git config user.email "$(git log -1 --format=%ae)"
+          git checkout -q --orphan fetch-virage-result
+          git rm -rq --cached .
+          git add -f out
+          git commit -qm "VIrage 0.7.3 release files"
+          git push -q origin fetch-virage-result
