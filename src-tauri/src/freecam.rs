@@ -890,6 +890,24 @@ fn low_1pct(values: &[f64]) -> Option<f64> {
     }
 }
 
+/// VIrage counts the frames a game hands to DXGI, so it sees none of a game that uses Vulkan.
+pub fn vulkan_message(build: &str) -> String {
+    format!("'{build}' shows its frames through Vulkan. Freecam can only count DirectX frames, so it cannot measure this build. Use Save-Game Kit (kit4) for it.")
+}
+
+/// For a flight that VIrage ended as frozen (exit code 14) without having counted one frame since the
+/// game started: such a game most likely did not freeze.
+pub const NEVER_COUNTED: &str = "VIrage counted no frame of this build at all, not even while it loaded. The build may show its frames through Vulkan, and freecam can only count DirectX frames. Use Save-Game Kit (kit4) for it.";
+
+/// True when presents.csv of a run folder has its header and no frame.
+pub fn never_counted(run_dir: &Path) -> bool {
+    use std::io::{BufRead, BufReader};
+    fs::File::open(run_dir.join("presents.csv")).is_ok_and(|file| {
+        let mut lines = BufReader::new(file).lines();
+        matches!(lines.next(), Some(Ok(header)) if header.starts_with("qpc_ticks")) && lines.next().is_none()
+    })
+}
+
 /// One plain sentence per VIrage exit code: what went wrong and what to try.
 /// Exit code 0 and unknown codes have nothing to explain.
 pub fn explain_exit(code: i32) -> Option<&'static str> {
@@ -1678,6 +1696,24 @@ texture_level_bias = -1.5
         assert!(cache.join("busy.txt").exists());
         drop(handle);
         let _ = fs::remove_file(cache.join("busy.txt"));
+    }
+
+    #[test]
+    fn never_counted_only_without_a_single_frame() {
+        let dir = std::env::temp_dir().join(format!("dora-freecam-presents-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("presents.csv");
+        assert!(!never_counted(&dir), "no file says nothing");
+        fs::write(&file, "").unwrap();
+        assert!(!never_counted(&dir), "the counter never started");
+        fs::write(&file, "qpc_ticks,qpc_hz,swap_chain,sync_interval,flags\n").unwrap();
+        assert!(never_counted(&dir));
+        fs::write(&file, "qpc_ticks,qpc_hz,swap_chain,sync_interval,flags\n1,10,0x1,0,0\n").unwrap();
+        assert!(!never_counted(&dir), "it froze later");
+        fs::remove_dir_all(&dir).unwrap();
+        for text in [vulkan_message("qfv"), NEVER_COUNTED.to_string()] {
+            assert!(text.contains("Save-Game Kit (kit4)") && !text.contains('\u{2014}'));
+        }
     }
 
     #[test]

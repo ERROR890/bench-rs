@@ -50,6 +50,14 @@ pub struct Probe {
     pub prefixes: Vec<String>,
     pub needs_d3d12: bool,
     pub needs_sdl3: bool,
+    /// Has code that shows frames through Vulkan.
+    pub shows_vulkan: bool,
+}
+
+impl Probe {
+    /// Every DirectX 12 engine names D3D12Core.dll; one that does not and can show frames through
+    /// Vulkan is a Vulkan build. An engine with both may use either, so it does not count here.
+    pub fn vulkan_only(&self) -> bool { self.shows_vulkan && !self.needs_d3d12 }
 }
 
 const MAX_PROBE_BYTES: usize = 128 * 1024 * 1024;
@@ -449,6 +457,7 @@ fn scan_binary(buf: &[u8]) -> Probe {
     let mut hits: Vec<(usize, String)> = Vec::new();
     let mut needs_d3d12 = false;
     let mut needs_sdl3 = false;
+    let mut shows_vulkan = false;
 
     for (i, &byte) in buf.iter().enumerate() {
         match byte {
@@ -491,6 +500,11 @@ fn scan_binary(buf: &[u8]) -> Probe {
                     needs_sdl3 = true;
                 }
             }
+            b'v' => {
+                if eq_at(buf, i, b"vkQueuePresentKHR") {
+                    shows_vulkan = true;
+                }
+            }
             _ => {}
         }
     }
@@ -506,6 +520,7 @@ fn scan_binary(buf: &[u8]) -> Probe {
         prefixes,
         needs_d3d12,
         needs_sdl3,
+        shows_vulkan,
     }
 }
 
@@ -877,6 +892,14 @@ fn read_bounded(path: &Path, cap: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vulkan_only_needs_vulkan_and_no_directx_12() {
+        assert!(scan_binary(b"MZ\0vulkan-1.dll\0vkQueuePresentKHR\0dxgi.dll").vulkan_only());
+        assert!(!scan_binary(b"MZ\0vkQueuePresentKHR\0D3D12Core.dll").vulkan_only(), "it may use either");
+        assert!(!scan_binary(b"MZ\0vulkan-1.dll\0D3D12Core.dll").vulkan_only());
+        assert!(!scan_binary(b"MZ").vulkan_only());
+    }
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};

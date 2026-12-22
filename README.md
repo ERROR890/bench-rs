@@ -42,6 +42,8 @@ Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. 
 1. Keep the `virage` folder beside `Dora-Bench.exe` and open **Freecam**. To use another copy of VIrage, enter its folder there and press **Save**.
 2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
 
+Freecam can only measure builds that show their frames through DirectX. For a Vulkan build, such as qfv, Dora says so and does not start the flight. Use Save-Game Kit (kit4) for it.
+
 Dora clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results, logs and the check of the log are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
 
 ## Requirements

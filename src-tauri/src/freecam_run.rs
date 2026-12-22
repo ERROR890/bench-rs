@@ -254,7 +254,14 @@ impl Flight {
         let read = tokio::task::spawn_blocking(move || {
             let run = freecam::find_run(&runs_dir)?;
             let log = audit::read_log_tail(&run.join("victory.log"), LOG_TAIL_BYTES).unwrap_or_default();
-            freecam::read_report(&run).map(|report| Flown { report: Some(report), log, exit_note })
+            freecam::read_report(&run).map(|mut report| {
+                let mut exit_note = exit_note;
+                if exit_note.is_some() && exit == 14 && freecam::never_counted(&run) {
+                    exit_note = Some(freecam::NEVER_COUNTED);
+                    report.reason = Some(freecam::NEVER_COUNTED.to_string());
+                }
+                Flown { report: Some(report), log, exit_note }
+            })
         }).await.map_err(|err| err.to_string())?;
         Ok(read.unwrap_or_else(|err| {
             if !self.aborted() { log(&self.app, "stderr", format!("Freecam: {}", err)); }
@@ -490,6 +497,7 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     let tool = freecam::find_tool(&tool)?;
     let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
     if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
+    if preflight::probe_exe(&build_exe).is_ok_and(|probe| probe.vulkan_only()) { return Err(freecam::vulkan_message(&name)); }
     let game_exe = PathBuf::from(text(project, "game"));
     if !game_exe.is_file() { return Err("Set the game's exe in Settings first.".into()); }
     let work = work_dir(project);
