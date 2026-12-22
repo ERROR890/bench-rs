@@ -2216,7 +2216,7 @@
     if (!builds.some((card) => card.slug === freecamForm.slug)) {
       freecamForm.slug = (builds.find((card) => card.slug === selectedBuildSlug) || builds[0] || {}).slug || "";
     }
-    const toolNote = tool.ok ? `VIrage ${tool.version || ""} ${tool.bundled ? "comes with Dora" : "found"}.${tool.verified ? "" : " Freecam was made for version 0.7.3, so this copy may behave differently."}`
+    const toolNote = tool.ok ? `VIrage ${tool.version || ""} ${tool.bundled ? "comes with Dora" : "found"}.${tool.verified ? "" : " Freecam was made for version 0.1.0+dora.1, so this copy may behave differently."}`
       : tool.message || "Freecam needs VIrage, a separate tool. Download it yourself, unpack it, then enter its folder here.";
     const running = Boolean(state.live?.running);
     const ready = tool.ok && freecamForm.slug && !running;

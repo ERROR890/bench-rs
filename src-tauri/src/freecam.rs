@@ -26,12 +26,17 @@ const TITLE_ID: &str = "7952987A";
 const DEFAULT_FPS_CAP: u32 = 240;
 
 /// Dora's version of VIrage, which comes with Dora: https://github.com/ERROR890/VIrage
-pub const FORK_VERSION: &str = "0.7.3+dora.2";
+pub const FORK_VERSION: &str = "0.1.0+dora.1";
 
 // VIrage release pins: the exe and dll digests must match as a pair.
-const PINS: [(&str, &str, &str); 3] = [
+const PINS: [(&str, &str, &str); 4] = [
     (
         FORK_VERSION,
+        "c40a7fb252724c2d6f76ab4ad748049b2f4e19a77c023385b204c0982f5ef571",
+        "f355287bdc07ca237b9f6050a290bf4ae443b2db6d7e2489d3302e7dd2ce00fa",
+    ),
+    (
+        "0.7.3+dora.2",
         "c1073ad255e8c251db86b691efd8f2a9cc038b9a3ac2cb6576d2b4aba07be486",
         "9836cb0fb0bc1de5b24f40f952aa98d5b8281198c46fcc2fdb847cacd552c3de",
     ),
@@ -202,7 +207,8 @@ pub fn find_tool(path: &Path) -> Result<Tool, String> {
     }
     let exe_sha = sha256_file(&exe)?;
     let dll_sha = sha256_file(&dll)?;
-    let version = match_pins(&exe_sha, &dll_sha);
+    let version = known_pin_version(&exe_sha, &dll_sha)
+        .map_err(|message| format!("VIrage at {}: {message}", root.display()))?;
     Ok(Tool {
         exe,
         version: version.map(str::to_string),
@@ -214,6 +220,37 @@ fn match_pins(exe_sha: &str, dll_sha: &str) -> Option<&'static str> {
     PINS.iter()
         .find(|(_, exe_pin, dll_pin)| exe_sha == *exe_pin && dll_sha == *dll_pin)
         .map(|(version, _, _)| *version)
+}
+
+/// A matching pin pair, `Ok(None)` for an unknown pair, or a clear error when one half
+/// is a known VIrage version and the other half does not belong to it.
+fn known_pin_version(exe_sha: &str, dll_sha: &str) -> Result<Option<&'static str>, String> {
+    if let Some(version) = match_pins(exe_sha, dll_sha) {
+        return Ok(Some(version));
+    }
+    let exe = PINS
+        .iter()
+        .find(|(_, pin, _)| exe_sha == *pin)
+        .map(|(version, _, _)| *version);
+    let dll = PINS
+        .iter()
+        .find(|(_, _, pin)| dll_sha == *pin)
+        .map(|(version, _, _)| *version);
+    match (exe, dll) {
+        (None, None) => Ok(None),
+        (Some(exe), Some(dll)) => Err(format!(
+            "virage.exe is from VIrage {exe} but tools\\virage.dll is from {dll}; \
+             use the virage.exe and virage.dll from the same release"
+        )),
+        (Some(exe), None) => Err(format!(
+            "virage.exe is from VIrage {exe} but tools\\virage.dll is not from a known VIrage \
+             release; use the virage.exe and virage.dll from the same release"
+        )),
+        (None, Some(dll)) => Err(format!(
+            "tools\\virage.dll is from VIrage {dll} but virage.exe is not from a known VIrage \
+             release; use the virage.exe and virage.dll from the same release"
+        )),
+    }
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -1352,6 +1389,20 @@ mod tests {
     fn tool_pin_pairs() {
         assert_eq!(
             match_pins(
+                "c40a7fb252724c2d6f76ab4ad748049b2f4e19a77c023385b204c0982f5ef571",
+                "f355287bdc07ca237b9f6050a290bf4ae443b2db6d7e2489d3302e7dd2ce00fa"
+            ),
+            Some(FORK_VERSION)
+        );
+        assert_eq!(
+            match_pins(
+                "c1073ad255e8c251db86b691efd8f2a9cc038b9a3ac2cb6576d2b4aba07be486",
+                "9836cb0fb0bc1de5b24f40f952aa98d5b8281198c46fcc2fdb847cacd552c3de"
+            ),
+            Some("0.7.3+dora.2")
+        );
+        assert_eq!(
+            match_pins(
                 "333c0016fd0c1bb5bddbf230bc75de6ba0f35e13dd11e4d7b1e5c06bf117081c",
                 "17c17de93b19e736ef7fdb3d0563879ed5033e275593cb5288d12f30638b4593"
             ),
@@ -1372,6 +1423,22 @@ mod tests {
             None
         );
         assert_eq!(match_pins("0000", "0000"), None);
+    }
+
+    #[test]
+    fn tool_pin_halves_must_match() {
+        let (_, new_exe, new_dll) = PINS[0];
+        let (_, old_exe, old_dll) = PINS[1];
+        assert_eq!(known_pin_version(new_exe, new_dll), Ok(Some(FORK_VERSION)));
+        assert_eq!(known_pin_version(old_exe, old_dll), Ok(Some("0.7.3+dora.2")));
+        assert_eq!(known_pin_version("0000", "0000"), Ok(None));
+        let err = known_pin_version(new_exe, old_dll).unwrap_err();
+        assert!(err.contains(FORK_VERSION) && err.contains("0.7.3+dora.2"), "{err}");
+        assert!(err.contains("virage.exe") && err.contains("tools\\virage.dll"), "{err}");
+        let err = known_pin_version(new_exe, "0000").unwrap_err();
+        assert!(err.contains(FORK_VERSION) && err.contains("not from a known"), "{err}");
+        let err = known_pin_version("0000", old_dll).unwrap_err();
+        assert!(err.contains("0.7.3+dora.2") && err.contains("not from a known"), "{err}");
     }
 
     #[test]

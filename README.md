@@ -37,7 +37,7 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 
 ## Freecam
 
-Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains a version of VIrage 0.7.3 modified for Dora, `0.7.3+dora.2`, in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). It is not an official VIrage release. Dora never downloads it.
+Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains a version of VIrage 0.7.3 modified for Dora, `0.1.0+dora.1`, in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). It is not an official VIrage release. Dora never downloads it.
 
 1. Keep the `virage` folder beside `Dora-Bench.exe` and open **Freecam**. To use another copy of VIrage, enter its folder there and press **Save**.
 2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
