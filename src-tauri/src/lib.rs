@@ -5735,6 +5735,18 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
     }
 }
 
+/// Removes the STOP file an earlier run left in the kit, such as the one the disk guard writes: with it the kit
+/// ends each new run at once. Only for a run the user starts, so a STOP still ends a queue between two builds.
+fn clear_old_stop(kit_root: &Path) -> Result<Option<String>, String> {
+    let stop = kit_root.join("STOP");
+    let why = fs::read(&stop).map(|text| String::from_utf8_lossy(&text).trim().to_string()).unwrap_or_default();
+    match fs::remove_file(&stop) {
+        Ok(()) => Ok(Some(format!("Removed the STOP file of an earlier run ({}).", if why.is_empty() { "no reason given" } else { &why }))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("STOP: cannot write to {} (needed for removing the STOP file of an earlier run): {}", display_path(kit_root), err)),
+    }
+}
+
 async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool) -> Result<Value, String> {
     spawn_run_inner(app, state, slug, queue_mode, true).await
 }
@@ -5799,6 +5811,16 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     if refresh_setup {
         if let Some(refresh) = stale_setup(&prepared, slug, queue_mode) {
             if let Some(started) = start_setup_refresh(&app, state, &prepared, refresh).await { return Ok(started); }
+        }
+    }
+    match clear_old_stop(&prepared.guard_stop_root) {
+        Ok(None) => {}
+        Ok(Some(note)) => prepared.pre_run_notes.push(note),
+        Err(message) => {
+            set_queue_status(prepared.item_id.as_deref(), "error", &message);
+            if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
+            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Run blocked: {}", message)}));
+            return Ok(json!({"ok": false, "message": message}));
         }
     }
     for note in prepared.pre_run_notes.iter() {
@@ -7082,6 +7104,17 @@ mod tests {
         newer.push(0);
         fs::write(&file, newer).unwrap();
         assert_eq!(presentmon_file_problem(&file), None);
+    }
+
+    #[test]
+    fn an_old_stop_file_does_not_end_the_next_run() {
+        let tmp = TestDir::new("old-stop");
+        assert_eq!(clear_old_stop(tmp.path()), Ok(None));
+        fs::write(tmp.path().join("STOP"), "Run stopped by Dora Bench disk guard\n").unwrap();
+        assert!(clear_old_stop(tmp.path()).unwrap().unwrap().contains("(Run stopped by Dora Bench disk guard)"));
+        assert!(!tmp.path().join("STOP").exists());
+        fs::create_dir(tmp.path().join("STOP")).unwrap();
+        assert!(clear_old_stop(tmp.path()).unwrap_err().starts_with("STOP: cannot write to "));
     }
 
     #[test]
