@@ -6984,6 +6984,15 @@ mod tests {
     }
 
     #[test]
+    fn bench_loop_start_time_is_set_before_it_is_read() {
+        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
+            let source = fs::read_to_string(repo_assets().join(kit).join("scripts").join("bench.ps1")).unwrap();
+            let first = source.lines().find(|l| l.contains("$loopStart")).unwrap();
+            assert!(first.starts_with("$loopStart = Get-Date"), "{}: {}", kit, first);
+        }
+    }
+
+    #[test]
     fn ported_kit4_setup_accepts_the_default_work_folder() {
         let source = fs::read_to_string(repo_assets().join("kit4").join("scripts").join("setup.ps1")).unwrap();
         assert!(source.contains("Press Enter to use $BuildsDir, or type another folder"));
