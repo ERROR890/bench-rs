@@ -41,6 +41,9 @@ and process control depend on Windows.
    **Baseline**. Use the same hardware, preset and capture settings for both
    runs so the comparison reflects the build change.
 
+**Run** and **Run Queue** build any selected build that is not built yet, then run it.
+If a build fails, its queue row is marked as an error and the queue moves on.
+
 Dora Bench imports completed result archives automatically. Use **Import ZIP**
 to add a saved result. New archives are also copied into separate run folders under
 `Documents/Dora Bench/Results`. Change **ZIP output folder** to redirect them. **Export CSV** saves the run history, and

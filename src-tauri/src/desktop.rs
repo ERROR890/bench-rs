@@ -38,6 +38,10 @@ const SPLASH_WINDOW_SIZE: Size = Size::new(380.0, 168.0);
 const BUTTON_TEXT: f32 = 12.0;
 const REGULAR_BUTTON_TEXT: f32 = 13.0;
 const KIT_BUTTON_TEXT: f32 = 12.0;
+const QUEUE_ROW_INSET: f32 = 13.0;
+// How wide table columns may spread. Raise or lower these to move the columns apart or together.
+const CATALOG_COLUMNS_MAX: f32 = 1050.0;
+const QUEUE_COLUMNS_MAX: f32 = 820.0;
 const SELECT_TEXT: f32 = 13.0;
 const STATUS_TEXT: f32 = 13.5;
 const PAGE_TITLE_TEXT: f32 = 27.0;
@@ -314,8 +318,9 @@ pub fn run() {
             min_size: Some(window_min_size(splash)),
             max_size: splash.then_some(SPLASH_WINDOW_SIZE),
             position: iced::window::Position::Centered,
-            // Wayland fixes the maximum to the splash size on non-resizable windows.
-            resizable: !splash || cfg!(target_os = "linux"),
+            // Always created resizable: otherwise the maximise button stays disabled after the
+            // splash. Equal minimum and maximum sizes already hold the splash at its size.
+            resizable: true,
             // Shown once the screen reader adapter is attached.
             visible: !cfg!(windows),
             icon: window_icon(),
@@ -1883,6 +1888,7 @@ impl Studio {
                 .width(Length::Fill)
                 .center_x(Length::Fill),
             )
+            .push(self.build_progress_card())
             .push(
                 container(text(&self.status).size(12))
                     .width(Length::Fill)
@@ -2337,41 +2343,69 @@ impl Studio {
             );
         } else {
             queue = queue.push(text("Select rows to reorder, pause, remove or run.").size(12));
+            // The header is inset like a row button's content, so both share column edges.
             queue = queue.push(
-                text(
-                    "Build          Commit/Tag          Test Kit          Profile          Status",
-                )
-                .size(12),
+                container(queue_columns(
+                    "",
+                    ["Build", "Commit/Tag", "Test Kit", "Profile", "Status"].map(String::from),
+                ))
+                .padding([0.0, QUEUE_ROW_INSET]),
             );
             for item in &rows {
                 let id = item["id"].as_str().unwrap_or("").to_string();
                 let selected = self.queue_selected.contains(&id);
-                let label = format!(
-                    "{}  {}  {}  {}  {}  {}{}",
+                let field = |key: &str| item[key].as_str().unwrap_or("").to_string();
+                let profile = match item["profile"].as_str() {
+                    Some("series-x") => "Series X",
+                    Some("series-s") => "Series S",
+                    _ => "Both",
+                };
+                let mut status = field("status");
+                let result = field("lastResult");
+                if !result.is_empty() {
+                    status = format!("{status}  {result}");
+                }
+                let cells = queue_columns(
                     if selected { "[x]" } else { "[ ]" },
-                    item["name"].as_str().unwrap_or(""),
-                    item["revision"].as_str().unwrap_or(""),
-                    item["testKit"].as_str().unwrap_or(""),
-                    match item["profile"].as_str() {
-                        Some("series-x") => "Series X",
-                        Some("series-s") => "Series S",
-                        _ => "Both",
-                    },
-                    item["status"].as_str().unwrap_or(""),
-                    item["lastResult"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(|s| format!("  {s}"))
-                        .unwrap_or_default(),
+                    [
+                        field("name"),
+                        short_ref(&field("revision")),
+                        field("testKit"),
+                        profile.to_string(),
+                        status,
+                    ],
                 );
                 queue = queue.push(
-                    self.studio_button(text(label).size(BUTTON_TEXT))
+                    self.quiet_button(cells, selected)
+                        .padding([8.0, QUEUE_ROW_INSET])
                         .width(Length::Fill)
                         .on_press(Message::ToggleQueue(id)),
                 );
             }
+        }
+        let running = self.data["live"]["running"].as_bool().unwrap_or(false);
+        // Tools for the selected rows only appear once something is selected.
+        let selection = !rows.is_empty() && !self.selected_queue().is_empty();
+        if selection {
+            let tool = |label: &'static str, message: Message| {
+                self.quiet_button(text(label).size(BUTTON_TEXT), false)
+                    .on_press(message)
+            };
             queue = queue.push(
                 row![
+                    tool("Run Selected", Message::QueueRunSelected),
+                    tool("Up", Message::QueueUp),
+                    tool("Down", Message::QueueDown),
+                    tool("Pause / Resume", Message::QueuePause),
+                    tool("Duplicate selected", Message::QueueDuplicate),
+                    tool("Remove", Message::QueueRemove),
+                ]
+                .spacing(6)
+                .wrap(),
+            );
+            queue = queue.push(
+                row![
+                    text("Change to").size(BUTTON_TEXT),
                     pick_list(
                         vec!["both".into(), "series-s".into(), "series-x".into()],
                         Some(self.queue_profile.clone()),
@@ -2390,60 +2424,20 @@ impl Studio {
                     .text_size(SELECT_TEXT)
                     .style(self.pick_style())
                     .menu_style(self.dropdown_menu_style()),
-                    self.studio_button(text("Apply to selected").size(BUTTON_TEXT))
-                        .on_press(Message::QueueEdit),
-                    self.studio_button(text("Duplicate selected").size(BUTTON_TEXT))
-                        .on_press(Message::QueueDuplicate),
+                    tool("Apply to selected", Message::QueueEdit),
                 ]
-                .spacing(6),
+                .spacing(6)
+                .align_y(iced::Alignment::Center),
             );
         }
-        let running = self.data["live"]["running"].as_bool().unwrap_or(false);
-        if queue_shows_actions(rows.is_empty(), running) && size.width < 1280.0 {
-            let mut first = row![
-                self.studio_button(text("Up").size(BUTTON_TEXT))
-                    .on_press(Message::QueueUp),
-                self.studio_button(text("Down").size(BUTTON_TEXT))
-                    .on_press(Message::QueueDown),
-                self.studio_button(text("Pause / Resume").size(BUTTON_TEXT))
-                    .on_press(Message::QueuePause),
-                self.studio_button(text("Remove").size(BUTTON_TEXT))
-                    .on_press(Message::QueueRemove),
-            ]
-            .spacing(6);
-            let second = row![
-                self.studio_button(text("Run Selected").size(BUTTON_TEXT))
-                    .on_press(Message::QueueRunSelected),
-                self.studio_button(text("Run Queue").size(BUTTON_TEXT))
-                    .on_press(Message::QueueRunAll),
-            ]
-            .spacing(6);
-            if running {
-                first = first.push(
-                    self.studio_button(text("Abort").size(BUTTON_TEXT))
-                        .on_press(Message::Abort),
-                );
-            }
-            queue = queue.push(first).push(second);
-        } else if queue_shows_actions(rows.is_empty(), running) {
-            let mut actions = row![
-                self.studio_button(text("Up").size(BUTTON_TEXT))
-                    .on_press(Message::QueueUp),
-                self.studio_button(text("Down").size(BUTTON_TEXT))
-                    .on_press(Message::QueueDown),
-                self.studio_button(text("Pause / Resume").size(BUTTON_TEXT))
-                    .on_press(Message::QueuePause),
-                self.studio_button(text("Remove").size(BUTTON_TEXT))
-                    .on_press(Message::QueueRemove),
-                self.studio_button(text("Run Selected").size(BUTTON_TEXT))
-                    .on_press(Message::QueueRunSelected),
-                self.studio_button(text("Run Queue").size(BUTTON_TEXT))
-                    .on_press(Message::QueueRunAll),
-            ]
+        if queue_shows_actions(rows.is_empty(), running) {
+            let mut actions = row![self
+                .studio_button(text("Run Queue").size(REGULAR_BUTTON_TEXT))
+                .on_press(Message::QueueRunAll)]
             .spacing(6);
             if running {
                 actions = actions.push(
-                    self.studio_button(text("Abort").size(BUTTON_TEXT))
+                    self.quiet_button(text("Abort").size(REGULAR_BUTTON_TEXT), false)
                         .on_press(Message::Abort),
                 );
             }
@@ -2730,8 +2724,28 @@ impl Studio {
         page.into()
     }
 
+    /// The sidebar's build progress, shown only while a build is running.
+    fn build_progress_card(&self) -> Option<Element<'_, Message>> {
+        let live = &self.data["live"];
+        if live["state"] != "BUILDING" {
+            return None;
+        }
+        let progress = live["progress"].as_f64().unwrap_or(0.0) as f32;
+        Some(
+            column![
+                text(format!("Building {}", live["label"].as_str().unwrap_or(""))).size(12),
+                iced::widget::progress_bar(0.0..=1.0, progress).girth(8),
+                text(live["progressText"].as_str().unwrap_or("").to_string()).size(11),
+            ]
+            .spacing(4)
+            .width(Length::Fill)
+            .align_x(iced::Alignment::Center)
+            .into(),
+        )
+    }
+
     fn catalog_columns(&self) -> Element<'_, Message> {
-        row![
+        let columns = row![
             text("").width(28),
             text("BUILD")
                 .size(TABLE_HEAD_TEXT)
@@ -2758,8 +2772,8 @@ impl Studio {
                 .color(self.accent_color())
                 .width(Length::FillPortion(2)),
         ]
-        .spacing(8)
-        .into()
+        .spacing(8);
+        container(columns).max_width(CATALOG_COLUMNS_MAX).into()
     }
 
     fn build_history_card(&self) -> Element<'_, Message> {
@@ -2898,7 +2912,7 @@ impl Studio {
         } else {
             actions = actions.push(text("-").size(12));
         }
-        container(
+        let columns = container(
             row![
                 container(select).width(28),
                 column![
@@ -2910,7 +2924,7 @@ impl Studio {
                 text(ellipsize(&entry.source, 42))
                     .size(CARD_SUB_TEXT)
                     .width(Length::FillPortion(3)),
-                text(entry.reference.clone()).size(12).width(80),
+                text(short_ref(&entry.reference)).size(12).width(80),
                 text(entry.gpu.clone()).size(12).width(90),
                 text(entry.status.clone()).size(CARD_SUB_TEXT).width(110),
                 actions.width(Length::FillPortion(2)).wrap(),
@@ -2918,6 +2932,8 @@ impl Studio {
             .spacing(8)
             .align_y(iced::Alignment::Center),
         )
+        .max_width(CATALOG_COLUMNS_MAX);
+        container(columns)
         .padding([8, 4])
         .width(Length::Fill)
         .style(|_| container::Style {
@@ -4680,6 +4696,37 @@ impl Studio {
             })
     }
 
+    /// A secondary button: outlined, and tinted when it marks a selected item.
+    fn quiet_button<'a>(
+        &self,
+        content: impl Into<Element<'a, Message>>,
+        selected: bool,
+    ) -> crate::a11y::controls::Button<'a, Message> {
+        let radius = self.ctrl_radius();
+        let accent = self.accent_color();
+        let border = if selected { accent } else { self.field_border() };
+        let text_color = self.color("--text", Color::WHITE);
+        control(content)
+            .padding([8, 13])
+            .style(move |_, status| {
+                let tint: f32 = if selected { 0.22 } else { 0.0 };
+                let hover = match status {
+                    button::Status::Hovered | button::Status::Pressed => 0.14,
+                    _ => 0.0,
+                };
+                button::Style {
+                    background: Some(Color { a: tint + hover, ..accent }.into()),
+                    text_color,
+                    border: iced::Border {
+                        color: border,
+                        width: 1.0,
+                        radius: radius.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+    }
+
     fn studio_button<'a>(
         &self,
         content: impl Into<Element<'a, Message>>,
@@ -5171,6 +5218,28 @@ struct Pair {
     label: &'static str,
     actual: f64,
     reference: Option<f64>,
+}
+
+/// A tag or commit sized for a table column: a full hash is cut to its usual short form.
+fn short_ref(reference: &str) -> String {
+    if reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        reference[..10].to_string()
+    } else {
+        ellipsize(reference, 12)
+    }
+}
+
+/// One line of the Run Queue table. The header and every row use this, so columns line up.
+fn queue_columns<'a>(mark: &'a str, cells: [String; 5]) -> container::Container<'a, Message> {
+    let mut line = row![text(mark).size(BUTTON_TEXT).width(22)].spacing(8);
+    for (cell, portion) in cells.into_iter().zip([3, 3, 3, 2, 3]) {
+        line = line.push(
+            text(cell)
+                .size(BUTTON_TEXT)
+                .width(Length::FillPortion(portion)),
+        );
+    }
+    container(line).max_width(QUEUE_COLUMNS_MAX)
 }
 
 fn merge_catalog(catalog: &[Value], builds: &[Value]) -> Vec<CatalogEntry> {

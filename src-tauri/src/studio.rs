@@ -4837,6 +4837,28 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
     })
 }
 
+/// How far a build has got, from 0 to 1, with what it is doing. The compile share is an
+/// estimate: Cargo.lock also lists packages for other platforms.
+fn build_progress(work: &Path, slug: &str, since: SystemTime) -> (f32, String) {
+    let log = work.join("logs").join(format!("build-{slug}.log"));
+    let current = fs::metadata(&log)
+        .and_then(|m| m.modified())
+        .is_ok_and(|modified| modified >= since);
+    if !current {
+        return (0.05, "Getting the source".into());
+    }
+    let text = String::from_utf8_lossy(&fs::read(&log).unwrap_or_default()).into_owned();
+    if text.lines().any(|line| line.trim_start().starts_with("Finished ")) {
+        return (0.95, "Preparing the build".into());
+    }
+    let compiled = text.lines().filter(|line| line.trim_start().starts_with("Compiling ")).count();
+    let total = fs::read_to_string(work.join(format!("{slug}-src")).join("Cargo.lock"))
+        .map(|lock| lock.lines().filter(|line| line.trim() == "[[package]]").count())
+        .unwrap_or(0);
+    let share = if total == 0 { 0.0 } else { (compiled as f32 / total as f32).min(1.0) };
+    (0.1 + 0.8 * share, format!("Compiling: {compiled} packages"))
+}
+
 fn live_status(state: &AppState, project: &Value) -> Value {
     #[cfg(windows)]
     if let Ok(mut guard) = state.job_pid.lock() {
@@ -4867,6 +4889,15 @@ fn live_status(state: &AppState, project: &Value) -> Value {
                     let elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
                     if let Some(obj) = live.as_object_mut() {
                         obj.insert("elapsed".to_string(), json!(elapsed));
+                    }
+                    if live["state"] == "BUILDING" {
+                        // A log older than this build belongs to an earlier one.
+                        let since = SystemTime::now() - (t0.elapsed() + Duration::from_secs(2));
+                        let work = PathBuf::from(live["work"].as_str().unwrap_or(""));
+                        let slug = live["slug"].as_str().unwrap_or("").to_string();
+                        let (progress, step) = build_progress(&work, &slug, since);
+                        live["progress"] = json!(progress);
+                        live["progressText"] = json!(step);
                     }
                 }
             }
@@ -6647,6 +6678,21 @@ fn deepest_existing_dir(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// A drive root such as C:\ lets a normal account create folders but not files, so probing
+/// the root says nothing about a folder that does not exist yet (the default work folder is
+/// C:\activity-bench-work). Creates that first folder so it is the one probed.
+fn create_below_root(dir: PathBuf, path: &Path) -> PathBuf {
+    if dir.parent().is_none() {
+        if let Some(first) = path.strip_prefix(&dir).ok().and_then(|rest| rest.components().next()) {
+            let folder = dir.join(first);
+            if fs::create_dir(&folder).is_ok() {
+                return folder;
+            }
+        }
+    }
+    dir
+}
+
 /// One folder a pre-flight write probe could not write to. `permission_denied` is true
 /// when Windows answered Access is denied (os error 5), which an elevated permission
 /// reset (takeown plus icacls) can repair: a folder left behind by an earlier run of an
@@ -6666,7 +6712,7 @@ struct BlockedFolder {
 /// folder that was probed, or a structured `BlockedFolder` naming the blocked folder.
 /// `what` says what the folder is needed for, for the error message.
 fn probe_folder_writable_detailed(path: &Path, what: &str) -> Result<PathBuf, BlockedFolder> {
-    let dir = match deepest_existing_dir(path) {
+    let dir = match deepest_existing_dir(path).map(|dir| create_below_root(dir, path)) {
         Ok(dir) => dir,
         Err(reason) => {
             return Err(BlockedFolder {
@@ -6902,30 +6948,14 @@ fn archive_previous_stop(root: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(backup))
 }
 
-fn prepare_run_for(
+/// The queue row (or bare build) that a run request refers to.
+fn select_run_item(
+    project: &Value,
+    queue: &[Value],
     slug: Option<String>,
     queue_mode: bool,
     selected: Option<&[String]>,
-) -> Result<PreparedRun, String> {
-    prepare_run_for_opts(slug, queue_mode, None, selected)
-}
-
-/// `heap_override` replaces the build's own NVIDIA heap profile for this run: the
-/// Standard Kit heap retry re-runs a failed build once with a forced 2048 MB profile.
-fn prepare_run_for_opts(
-    slug: Option<String>,
-    queue_mode: bool,
-    heap_override: Option<u32>,
-    selected: Option<&[String]>,
-) -> Result<PreparedRun, String> {
-    let st = read_state();
-    let idx = active_index(&st);
-    let project = st["projects"][idx].clone();
-    let queue = project
-        .get("run_queue")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+) -> Result<Value, String> {
     let requested = normalize_run_slug(slug);
     let item: Value;
     if let Some(requested) = &requested {
@@ -6962,6 +6992,11 @@ fn prepare_run_for_opts(
         };
         item = found;
     }
+    Ok(item)
+}
+
+/// A row's queue id, if it has one, and the slug of the build it runs.
+fn run_item_ids(item: &Value) -> (Option<String>, String) {
     let item_id = item
         .get("id")
         .and_then(|v| v.as_str())
@@ -6971,9 +7006,37 @@ fn prepare_run_for_opts(
         .get("slug")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .or_else(|| requested.clone())
         .or_else(|| item_id.clone())
         .unwrap_or_default();
+    (item_id, target_slug)
+}
+
+fn prepare_run_for(
+    slug: Option<String>,
+    queue_mode: bool,
+    selected: Option<&[String]>,
+) -> Result<PreparedRun, String> {
+    prepare_run_for_opts(slug, queue_mode, None, selected)
+}
+
+/// `heap_override` replaces the build's own NVIDIA heap profile for this run: the
+/// Standard Kit heap retry re-runs a failed build once with a forced 2048 MB profile.
+fn prepare_run_for_opts(
+    slug: Option<String>,
+    queue_mode: bool,
+    heap_override: Option<u32>,
+    selected: Option<&[String]>,
+) -> Result<PreparedRun, String> {
+    let st = read_state();
+    let idx = active_index(&st);
+    let project = st["projects"][idx].clone();
+    let queue = project
+        .get("run_queue")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let item = select_run_item(&project, &queue, slug, queue_mode, selected)?;
+    let (item_id, target_slug) = run_item_ids(&item);
     if target_slug.is_empty() {
         return prepare_fail(item_id.as_deref(), "No queued build selected.".to_string());
     }
@@ -8213,6 +8276,12 @@ async fn run_task_loop(
         // Prepare and spawn next unpaused queued item; skip items whose preparation fails.
         let mut next: Option<(tokio::process::Child, PreparedRun)> = None;
         loop {
+            if let Ok(mut active)=ctx.run_active.lock() {
+                if build_missing(&ctx.app,&ctx.state,None,true,ctx.selected_ids.clone()).is_some(){
+                    *active=false;
+                    return;
+                }
+            }
             match prepare_run_for(None, true, ctx.selected_ids.as_deref()) {
                 Ok(mut next_prepared) => {
                     if let Ok(mut active)=ctx.run_active.lock() {
@@ -8285,10 +8354,16 @@ async fn run_task_loop(
     }
 }
 
+/// A run waiting for its build to finish.
 struct PendingRun {
     slug: String,
     queue: bool,
     selection: Option<Vec<String>>,
+    /// Set when an installed build's setup is being redone; unset for a first build.
+    refresh: Option<SetupRefresh>,
+}
+
+struct SetupRefresh {
     version: String,
     info_path: PathBuf,
     previous: String,
@@ -8304,7 +8379,7 @@ fn refresh_old_setup(app:&Host, state:&AppState, prepared:&PreparedRun, queue:bo
         return None;
     }
     let slug=prepared.item_id.clone().unwrap_or_else(||prepared.target_slug.clone());
-    let pending=PendingRun{slug,queue,selection,version,info_path,previous};
+    let pending=PendingRun{slug,queue,selection,refresh:Some(SetupRefresh{version,info_path,previous})};
     let result=start_build(app.clone(),state,prepared.target_slug.clone(),Some(pending)).unwrap_or_else(|e|json!({"message":e}));
     if result["ok"]==true {
         set_queue_status(prepared.item_id.as_deref(),"queued","");
@@ -8314,6 +8389,37 @@ fn refresh_old_setup(app:&Host, state:&AppState, prepared:&PreparedRun, queue:bo
         let _=app.emit("run:log",json!({"stream":"stderr","line":format!("Using existing setup. {}",result["message"])}));
         None
     }
+}
+
+/// Starts the build for the next run when it has no executable yet. The run, or the queue,
+/// resumes when the build finishes. `None` means there is nothing to build. A queue skips
+/// rows whose build cannot start.
+fn build_missing(app:&Host, state:&AppState, slug:Option<String>, queue:bool, selection:Option<Vec<String>>) -> Option<Value> {
+    let mut failed=None;
+    loop {
+        let st=read_state();
+        let project=active_project(&st);
+        let rows=project["run_queue"].as_array().cloned().unwrap_or_default();
+        let Ok(item)=select_run_item(project,&rows,slug.clone(),queue,selection.as_deref()) else {break};
+        let (item_id,target)=run_item_ids(&item);
+        let job=paths::for_job(&st,project,&project_root(project));
+        if target.is_empty() || Path::new(&resolve_executable_path(&job,&item,&target)).is_file() {return None;}
+        let pending=PendingRun{slug:item_id.clone().unwrap_or_else(||target.clone()),queue,selection:selection.clone(),refresh:None};
+        set_queue_status(item_id.as_deref(),"queued","");
+        let _=app.emit("run:log",json!({"stream":"stdout","line":format!("{target} is not built yet. Building it first; the run starts when the build finishes.")}));
+        let result=start_build(app.clone(),state,target,Some(pending)).unwrap_or_else(|e|json!({"ok":false,"message":e}));
+        if result["ok"]==true {return Some(result);}
+        let message=result["message"].as_str().unwrap_or("Could not start the build.");
+        set_queue_status(item_id.as_deref(),"error",message);
+        let _=app.emit("run:log",json!({"stream":"stderr","line":format!("Run blocked: {message}")}));
+        failed=Some(result);
+        // Only a queue row, now marked as an error, lets the queue move on to another.
+        if !queue || item_id.is_none() {break;}
+    }
+    if failed.is_some() {
+        if let Ok(mut running)=state.queue_running.lock(){*running=false;}
+    }
+    failed
 }
 
 fn spawn_run(app:Host,state:&AppState,slug:Option<String>,queue_mode:bool,selected_ids:Option<Vec<String>>)->Result<Value,String>{
@@ -8352,6 +8458,12 @@ fn launch_run(
     }
     if let Ok(mut ab) = state.abort_flag.lock() {
         *ab = false;
+    }
+    // A resume that names a row has just built it, so it must not build it again.
+    if slug.as_deref() != Some("__custom_kit__") && (!resuming || slug.is_none()) {
+        if let Some(result) = build_missing(&app, state, slug.clone(), queue_mode, selected_ids.clone()) {
+            return Ok(result);
+        }
     }
     let plan = if slug.as_deref() == Some("__custom_kit__") && !queue_mode {
         custom_kit::run(active_project(&read_state()))
@@ -9002,7 +9114,7 @@ fn start_build(app:Host,state:&AppState,slug:String,pending:Option<PendingRun>)-
     let queue_path =
         std::env::temp_dir().join(format!("dora-build-{}-{}.queue", safe_slug, next_id()));
     let _ = fs::remove_file(&queue_path);
-    let ref_text = if let Some(refresh)=&pending {refresh.version.clone()} else if revision.is_empty()
+    let ref_text = if let Some(refresh)=pending.as_ref().and_then(|p|p.refresh.as_ref()) {refresh.version.clone()} else if revision.is_empty()
         || revision.eq_ignore_ascii_case("latest")
         || revision.eq_ignore_ascii_case("HEAD")
     {
@@ -9041,7 +9153,7 @@ fn start_build(app:Host,state:&AppState,slug:String,pending:Option<PendingRun>)-
     let pid = child.id();
     if let Ok(mut guard)=shared.job_pid.lock(){*guard=pid;}
     if let Ok(mut started)=shared.started_at.lock(){*started=Some(Instant::now());}
-    if let Ok(mut status)=shared.job_status.lock(){*status=json!({"state":"BUILDING","running":true,"elapsed":0.0,"label":name,"scene":"Setup","fps":"-","vram":"-"});}
+    if let Ok(mut status)=shared.job_status.lock(){*status=json!({"state":"BUILDING","running":true,"elapsed":0.0,"label":name,"scene":"Setup","fps":"-","vram":"-","slug":slug,"work":work_dir});}
     let app_task = app.clone();
     let name_task = name.clone();
     let slug_task = slug.clone();
@@ -9196,14 +9308,23 @@ fn start_build(app:Host,state:&AppState,slug:String,pending:Option<PendingRun>)-
         if let Ok(mut status)=shared.job_status.lock(){*status=json!({});}
         if let Ok(mut started)=shared.started_at.lock(){*started=None;}
         let cancelled=aborted();
-        if let Some(refresh)=&pending {
+        if let Some(refresh)=pending.as_ref().and_then(|p|p.refresh.as_ref()) {
             if !ok && !refresh.info_path.exists(){let _=fs::write(&refresh.info_path,&refresh.previous);}
         }
         if let Ok(mut active) = build_active.lock() { *active = false; }
-        if let Some(refresh)=pending {
+        if let Some(pending)=pending {
             if cancelled {return;}
-            if !ok {let _=app_task.emit("run:log",json!({"stream":"stderr","line":"Setup refresh failed. Trying the previously installed version."}));}
-            if let Err(err)=launch_run(app_task.clone(),&shared,Some(refresh.slug),refresh.queue,refresh.selection,true) {
+            let mut next=Some(pending.slug.clone());
+            if !ok {
+                if pending.refresh.is_some() {
+                    let _=app_task.emit("run:log",json!({"stream":"stderr","line":"Setup refresh failed. Trying the previously installed version."}));
+                } else {
+                    set_queue_status(Some(&pending.slug),"error",&format!("{message}. See Live Console."));
+                    if !pending.queue {return;}
+                    next=None;
+                }
+            }
+            if let Err(err)=launch_run(app_task.clone(),&shared,next,pending.queue,pending.selection,true) {
                 let _=app_task.emit("run:log",json!({"stream":"stderr","line":err}));
             }
         }
