@@ -32,7 +32,7 @@
   let freecam = null; // last freecam_state answer
   let freecamPath = null; // the VIrage folder as typed
   let freecamNotice = ""; // why the last flight did not start or finish
-  let freecamForm = { slug: "", consoles: "series-s", profile: "relaxed", cap: "240", skipWarmup: false };
+  let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false };
 
   let lastFailure = null; // the last failed run: reason, build, scene, kit, its log and the banner text
   let runScene = ""; // the pass that runs now
@@ -108,7 +108,8 @@
         if (payload.freecam) {
           freecamNotice = payload.ok ? "" : payload.reason || "The freecam flight did not finish.";
           await loadFreecam();
-          toast(payload.ok ? "Freecam flight complete" : payload.reason || "The freecam flight did not finish");
+          const zips = (payload.zips || []).map((zip) => ` Results ZIP: ${cleanPath(zip)}`).join("");
+          toast(`${payload.ok ? "Freecam flight complete." : payload.reason || "The freecam flight did not finish."}${zips}`);
           return;
         }
         if (payload.ok) {
@@ -291,7 +292,7 @@
       freecam_state: async () => await tauriInvoke("freecam_state"),
       set_freecam_tool: async (path) => await tauriInvoke("set_freecam_tool", { path }),
       start_freecam: async (form) => await tauriInvoke("start_freecam", {
-        slug: form.slug, consoles: form.consoles, fpsCap: Number(form.cap), skipWarmup: form.skipWarmup, profile: form.profile,
+        slug: form.slug, consoles: form.consoles, fpsCap: Number(form.cap), skipWarmup: form.skipWarmup,
       }),
       open_failed_folder: async (name) => {
         const row = (state?.failedRuns || []).find((r) => r.name === name);
@@ -394,6 +395,7 @@
       abort_run: async () => await tauriInvoke("abort_active_run"),
       live_status: async () => await tauriInvoke("get_live_status"),
       export_results_png: async (path = "") => await tauriInvoke("export_results_png", { path: path || null }),
+      zip_flight: async (dir) => await tauriInvoke("zip_flight", { dir }),
       open_result_zip: async (path) => await tauriInvoke("open_result_zip", { path }),
       open_result_zip_folder: async (path) => await tauriInvoke("open_result_zip_folder", { path }),
       set_background_image: async (path) => await tauriInvoke("set_background_image", { path }),
@@ -1873,7 +1875,7 @@
     const title = [name, version, flight.console_label || flight.console, `cap ${flight.fps_cap}`, fullDate].filter(Boolean).join(DOT);
     return `<div class="run-row ${open ? "open" : ""}" role="listitem">
       <button class="run-row-head" type="button" data-run-toggle="${esc(id)}" aria-expanded="${open}" aria-controls="${detailId}" title="${esc(title)}">
-        <span class="run-cell run-cell-build"><span class="run-cell-name"><strong>${esc(name)}</strong>${profilePill(flight)}</span>${version ? `<span class="run-cell-sub mono">${esc(version)}</span>` : ""}</span>
+        <span class="run-cell run-cell-build"><span class="run-cell-name"><strong>${esc(name)}</strong></span>${version ? `<span class="run-cell-sub mono">${esc(version)}</span>` : ""}</span>
         <span class="run-cell run-cell-date mono" title="${esc(fullDate)}">${esc(dateShort || "-")}</span>
         <span class="run-cell run-cell-status">${badge}</span>
         <span class="run-cell run-cell-num mono"><span class="run-cell-k">Avg FPS</span>${esc(fpsText(report.fps))}</span>
@@ -2084,19 +2086,6 @@
   const freecamMemory = (consoles) => consoles === "series-s"
     ? "Recommended for Series S: a graphics card with 12 GB of video memory. With 8 GB the game can stutter or crash. Also have 32 GB of RAM and close other programs."
     : "Recommended for Series X: a graphics card with 16 GB of video memory. With 12 GB or less the game can stutter or crash. Also have 32 GB of RAM and close other programs.";
-  const FREECAM_PROFILES = [
-    { value: "relaxed", label: "Relaxed (Default)" },
-    { value: "strict", label: "Strict" },
-  ];
-  const freecamProfileText = (profile) => profile === "strict"
-    ? "The rules of the official VIrage. About a second of freeze or lost camera can end the flight, and one short load spike marks a zone."
-    : "Flies on through hitches. A zone only stops counting when a disturbance lasts 5 seconds. The flight still ends when the game exits or stands still for 20 seconds.";
-  const PROFILE_LABEL = { relaxed: "Relaxed", strict: "Strict" };
-  /** Only for flights whose VIrage wrote its profile down: older ones did not. */
-  function profilePill(flight) {
-    const label = PROFILE_LABEL[flight?.virage_profile];
-    return label ? pill(label, "", `VIrage profile. Compare only ${label} flights with each other.`) : "";
-  }
   const FREECAM_CAPS = [{ value: "240", label: "240 (default)" }, { value: "60", label: "60" }];
 
   const fpsText = (value) => (Number.isFinite(value) ? value.toFixed(1) : "-");
@@ -2147,13 +2136,14 @@
   }
 
   function renderFreecamCompare(history) {
-    // The newest full flight of each build, per console, frame rate cap, VIrage version and profile: only those are comparable.
+    // The newest full flight of each build, per console, frame rate cap and VIrage version: only those are comparable.
     const groups = new Map();
     for (const flight of history) {
       const fps = flight.measured?.fps;
       if (!flight.comparable || !Number.isFinite(fps)) continue;
-      const profile = PROFILE_LABEL[flight.virage_profile];
-      const key = `${flight.console_label}, cap ${flight.fps_cap}, VIrage ${flight.tool?.version || "unknown"}${profile ? `, ${profile}` : ""}`;
+      // The VIrage of Dora v0.2.0-rc1 had two profiles and wrote down which one flew.
+      const early = flight.virage_profile ? `, ${flight.virage_profile} profile of v0.2.0-rc1` : "";
+      const key = `${flight.console_label}, cap ${flight.fps_cap}, VIrage ${flight.virage_version || flight.tool?.version || "unknown"}${early}`;
       if (!groups.has(key)) groups.set(key, new Map());
       if (!groups.get(key).has(flight.slug)) groups.get(key).set(flight.slug, flight);
     }
@@ -2193,9 +2183,12 @@
       <div class="section-head" style="justify-content:space-between;">
         <div><h2>${esc(flight.build || flight.slug)}</h2>
         <span class="hint">${esc(`${flight.console_label || flight.console}, cap ${flight.fps_cap}, ${flightDate(flight.started_utc)}`)}</span></div>
-        <div class="run-head-controls">${profilePill(flight)}${statusPill}
+        <div class="run-head-controls">${statusPill}
+        ${flight.zip ? `<button class="btn btn-sm" data-flight-zip="${esc(flight.zip)}" title="${esc(`Show in folder: ${cleanPath(flight.zip)}`)}">Show ZIP</button>`
+          : `<button class="btn btn-sm" data-flight-pack="${esc(flight.dir)}" title="This flight has no results ZIP yet">Create ZIP</button>`}
         <button class="btn btn-sm" data-flight-dir="${esc(flight.dir)}">Open Folder</button></div>
       </div>
+      ${flight.zip ? `<div class="hint flight-zip">Results ZIP: <span class="mono">${esc(cleanPath(flight.zip))}</span></div>` : ""}
       ${why ? `<div class="flight-why">${esc(why)}</div>` : ""}
       ${outcomeReasonHtml(flight)}
       ${measured || !flight.warmup ? "" : `<div class="hint">These numbers are from the warm-up flight. The measured flight did not run.</div>`}
@@ -2238,16 +2231,13 @@
             <button class="btn btn-sm" id="freecamSave">Save</button>
           </div>
           <span></span><div class="hint ${tool.ok ? "" : "freecam-warn"}">${esc(freecam ? toolNote : "Loading...")}</div>
+          ${tool.ok && !tool.bundled && !/\+dora/.test(tool.version || "") ? `<span></span><div class="hint" id="freecamOtherTool">This copy is not Dora's version of VIrage: about a second of freeze or lost camera can end the flight. To use the version that comes with Dora, empty the VIrage folder above and press Save.</div>` : ""}
           <label class="field-label" for="freecamBuild">Build</label>
           ${builds.length ? selectHtml("freecamBuild", builds.map((card) => ({ value: card.slug, label: card.name || card.slug })), freecamForm.slug)
             : `<div class="hint">No build has an exe yet. Build one on the Benchmarks page first.</div>`}
           <label class="field-label" for="freecamConsole">Console settings</label>
           ${selectHtml("freecamConsole", FREECAM_CONSOLES, freecamForm.consoles)}
           <span></span><div class="hint" id="freecamMemory">${esc(freecamMemory(freecamForm.consoles))}</div>
-          <label class="field-label" for="freecamProfile">VIrage profile</label>
-          ${tool.ok && !tool.profiles ? `<div class="hint" id="freecamNoProfile">This copy of VIrage has no profiles and flies by its own strict rules.${tool.path ? " For Relaxed, empty the VIrage folder above and press Save to use the version that comes with Dora." : ""}</div>`
-            : `${selectHtml("freecamProfile", FREECAM_PROFILES, freecamForm.profile)}
-          <span></span><div class="hint" id="freecamProfileText">${esc(freecamProfileText(freecamForm.profile))}</div>`}
           <label class="field-label" for="freecamCap">Frame rate cap</label>
           ${selectHtml("freecamCap", FREECAM_CAPS, freecamForm.cap)}
           <span></span><label class="freecam-check"><input type="checkbox" id="freecamSkip" ${freecamForm.skipWarmup ? "checked" : ""} /> Skip the warm-up flight (only if this build already flew: shader stutter lowers the result)</label>
@@ -2295,7 +2285,6 @@
     });
     on("#freecamBuild", "onchange", (el) => { freecamForm.slug = el.value; });
     on("#freecamConsole", "onchange", (el) => { freecamForm.consoles = el.value; $("#freecamMemory").textContent = freecamMemory(el.value); });
-    on("#freecamProfile", "onchange", (el) => { freecamForm.profile = el.value; $("#freecamProfileText").textContent = freecamProfileText(el.value); });
     on("#freecamCap", "onchange", (el) => { freecamForm.cap = el.value; });
     on("#freecamSkip", "onchange", (el) => { freecamForm.skipWarmup = el.checked; });
     on("#freecamStart", "onclick", async () => {
@@ -2315,6 +2304,21 @@
       btn.onclick = (event) => {
         event.stopPropagation();
         call("open_folder", btn.dataset.flightDir);
+      };
+    });
+    $$("[data-flight-zip]", root).forEach((btn) => {
+      btn.onclick = (event) => {
+        event.stopPropagation();
+        call("open_result_zip_folder", btn.dataset.flightZip);
+      };
+    });
+    $$("[data-flight-pack]", root).forEach((btn) => {
+      btn.onclick = async (event) => {
+        event.stopPropagation();
+        btn.disabled = true;
+        const result = await call("zip_flight", btn.dataset.flightPack);
+        toast(result?.ok ? `Results ZIP: ${result.zip}` : result?.message || "Could not create the results ZIP");
+        await loadFreecam();
       };
     });
   }

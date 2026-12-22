@@ -321,8 +321,10 @@ pub(crate) fn of_flight(row: &Value) -> Value {
     let part = last_part(row);
     let failure_code = nested_text(row, part, "failure_code").unwrap_or_default();
     let lowered = status.to_lowercase();
-    // In the relaxed profile a zone that does not count no longer ends the flight.
-    if status == "contaminated" && !crashed && failure_code.is_empty() && row["virage_profile"] == "relaxed" {
+    // In Dora's version of VIrage a zone that does not count no longer ends the flight. Its first build, in
+    // v0.2.0-rc1, wrote down a profile instead of the version.
+    let flies_on = row["virage_version"].is_string() || row["virage_profile"] == "relaxed";
+    if status == "contaminated" && !crashed && failure_code.is_empty() && flies_on {
         return outcome("marked", &nested_text(row, part, "reason").or_else(|| text_field(row, "note")).unwrap_or_default());
     }
     if !complete
@@ -594,14 +596,16 @@ mod tests {
     }
 
     #[test]
-    fn relaxed_flight_with_a_marked_zone_is_no_failure() {
-        let mut row = json!({"kind": "freecam", "status": "contaminated", "complete": false, "virage_profile": "relaxed",
+    fn a_flight_with_a_marked_zone_is_no_failure() {
+        let mut row = json!({"kind": "freecam", "status": "contaminated", "complete": false, "virage_version": "0.7.3+dora.2",
             "measured": {"frames": 100, "reason": "All zones flew, but not all of them count. Zone 6: x."}});
         let out = of_flight(&row);
         assert_eq!((&out["code"], &out["label"]), (&json!("marked"), &json!("Completed, not comparable")));
         assert!(out["reason"].as_str().unwrap().contains("Zone 6"));
-        row["virage_profile"] = Value::Null;
+        row["virage_version"] = Value::Null;
         assert_eq!(of_flight(&row)["code"], "failed");
+        row["virage_profile"] = json!("relaxed");
+        assert_eq!(of_flight(&row)["code"], "marked");
     }
 
     #[test]

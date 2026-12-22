@@ -115,6 +115,12 @@ fn clean(text: &str, names: &[String]) -> String {
     text
 }
 
+/// `text` as it may go into a file that users share.
+pub(crate) fn clean_copy(text: &str) -> String {
+    static NAMES: LazyLock<Vec<String>> = LazyLock::new(private_names);
+    clean(text, &NAMES)
+}
+
 /// The names `clean` must take out. Names that say nothing about a person stay, or logs get hard to read.
 fn private_names() -> Vec<String> {
     const COMMON: [&str; 8] = ["admin", "administrator", "user", "owner", "default", "public", "guest", "system"];

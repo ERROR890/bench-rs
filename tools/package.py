@@ -21,17 +21,17 @@ ASSETS = REPO / "assets"
 KITS = {"kit4": ("activity-bench-kit.zip", "activity-bench-kit"), "kit3": ("kit3.zip", "kit3")}
 
 
-VIRAGE = "virage-v0.7.3-dora.1-win-x64.zip"
-VIRAGE_SHA = "693a40c8a18b3dac44ce5e1207d6d14b03826a213d8582515ec5c435cb3157df"
-VIRAGE_SOURCE = "virage-v0.7.3-dora.1-source.zip"
-VIRAGE_SOURCE_SHA = "29e3b7bc4dd2e91c2819da8689197bbe77937b4b45a137de79e0cedb0b83136d"
+VIRAGE = "virage-v0.7.3-dora.2-win-x64.zip"
+VIRAGE_SHA = "0512e3b8c25c4dceeffe31ac944584ceba79116a9729e79bbea0f90a004c2874"
+VIRAGE_SOURCE = "virage-v0.7.3-dora.2-source.zip"
+VIRAGE_SOURCE_SHA = "2128d93527489bc1e0669c3aed90a1739a305ddfa6d2756ea76f31dfd9ddbbb5"
 
 
 def checked(name, sha):
     path = REPO / "artifacts" / name
     if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
         sys.exit(f"{path} is missing or not the file of the release. "
-                 "Get it from https://github.com/ERROR890/VIrage/releases/tag/v0.7.3-dora.1")
+                 "Get it from https://github.com/ERROR890/VIrage/releases/tag/v0.7.3-dora.2")
     return path
 
 

@@ -37,17 +37,20 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 
 ## Freecam
 
-Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains a version of VIrage 0.7.3 modified for Dora, `0.7.3+dora.1`, in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). It is not an official VIrage release. Dora never downloads it.
+Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains a version of VIrage 0.7.3 modified for Dora, `0.7.3+dora.2`, in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). It is not an official VIrage release. Dora never downloads it.
 
 1. Keep the `virage` folder beside `Dora-Bench.exe` and open **Freecam**. To use another copy of VIrage, enter its folder there and press **Save**.
-2. Choose a build that is already built, the console settings, the VIrage profile and the frame rate cap, then press **Start Flight**.
+2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
 
-| VIrage profile | What it does |
-| --- | --- |
-| **Relaxed (Default)** | Flies on through hitches. A zone stops counting only when a disturbance lasts 5 seconds, such as a freeze, a camera that stands still or background load over 25% CPU or 30% GPU. A lost camera is switched on again. The flight ends when the game exits or shows no frame for 20 seconds. |
-| **Strict** | The rules of the official VIrage 0.7.3: about a second of freeze or lost camera can end the flight, and one load sample over 15% CPU or 20% GPU marks a zone. |
+Flights go on through hitches:
 
-Every flight records its VIrage version and profile, and Results shows a **Relaxed** or **Strict** badge. Dora compares only flights with the same console settings, frame rate cap, VIrage version and profile. The official VIrage has no profiles: with your own copy of it, Dora flies by its rules and shows no badge.
+- A zone stops counting only when a disturbance lasts 5 seconds, such as a freeze, a camera that stands still or background load over 25% CPU or 30% GPU.
+- When the game hitches or the picture falls behind the route, the camera slows down and then returns to its normal speed. A zone can take up to 20 seconds longer for it. A lost camera is switched on again.
+- The flight ends when the game exits or shows no frame for 20 seconds.
+
+Every flight records its VIrage version. Dora compares only flights with the same console settings, frame rate cap and VIrage version. With your own copy of the official VIrage 0.7.3, its rules apply: about a second of freeze or lost camera can end the flight.
+
+Every flight also gets a results ZIP in `freecam\zips` in your build destination, whether it finished, failed or was cancelled. It holds `freecam.json`, and `run.json`, `victory.log` and the measurements of each part. The Live Console and **Results** show its path. Names of accounts and home folders are taken out of the copies in the ZIP as far as Dora recognizes them, so check it before you share it.
 
 Freecam can only measure builds that show their frames through DirectX. For a Vulkan build, such as qfv, Dora says so and does not start the flight. Use Save-Game Kit (kit4) for it.
 
@@ -80,7 +83,7 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 `0.1.0-beta -> 0.1.0-rc1 -> 0.1.0-rc2 -> 0.1.0`
 
-The upcoming pre-release target is `0.2.0-rc1`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
+The upcoming pre-release target is `0.2.0-rc2`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
 
 ## Troubleshooting & Notes
 

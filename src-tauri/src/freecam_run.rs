@@ -2,7 +2,7 @@
 //! warm-up flight that fills the shader cache, then the measured flight. Everything stays in
 //! `<work folder>\freecam`; the kits, their results and the game folder are not touched.
 use super::*;
-use crate::freecam::{self, Console, Profile};
+use crate::freecam::{self, Console};
 use crate::{audit, preflight};
 
 const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
@@ -81,8 +81,6 @@ struct Flight {
     switches: Value,
     fps_cap: u32,
     skip_warmup: bool,
-    /// None when the chosen VIrage has no profiles.
-    profile: Option<Profile>,
     /// The NVIDIA shader heap the flight runs with (`nv_heap::ensure`), None without an NVIDIA GPU.
     nvidia_heap: Option<Value>,
 }
@@ -110,8 +108,11 @@ impl Flight {
     async fn run(self, consoles: Vec<Console>) {
         let mut all_ok = true;
         let mut reason = String::new();
+        let mut zips = Vec::new();
         for console in consoles {
-            if let Err(message) = self.run_console(console).await {
+            let (result, zip) = self.run_console(console).await;
+            zips.extend(zip);
+            if let Err(message) = result {
                 all_ok = false;
                 log(&self.app, "stderr", format!("Freecam: {}", message));
                 reason = message;
@@ -135,7 +136,7 @@ impl Flight {
         };
         set_queue_status(self.queue_item_id.as_deref(), status, &detail);
         let _ = self.app.emit("run:status", json!({"state": "FINISHED", "code": if all_ok { 0 } else { 1 }, "label": "Freecam", "build": self.slug.clone(), "status": status, "detail": reason}));
-        let _ = self.app.emit("run:completed", json!({"ok": all_ok, "freecam": true, "reason": reason}));
+        let _ = self.app.emit("run:completed", json!({"ok": all_ok, "freecam": true, "reason": reason, "zips": zips}));
         if self.queue_mode {
             let still_queue = self.queue_running.lock().ok().map(|q| *q).unwrap_or(false);
             if !aborted && still_queue {
@@ -146,12 +147,32 @@ impl Flight {
         }
     }
 
-    async fn run_console(&self, console: Console) -> Result<(), String> {
-        let label = console.label();
+    /// Flies one console and packs the results, whatever came of it. Returns the ZIP too.
+    async fn run_console(&self, console: Console) -> (Result<(), String>, Option<String>) {
         let started_utc = memguard::utc_now_rfc3339();
         let stamp: String = started_utc.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         let flight = self.root.join(format!("{}-{}-{}", stamp, self.slug, console.id()));
-        fs::create_dir_all(&flight).map_err(|err| format!("Could not create {}: {}", display_path(&flight), err))?;
+        let result = self.fly_console(console, &flight, &started_utc).await;
+        // Without a flight there are no results.
+        if !flight.join("freecam.json").is_file() { return (result, None); }
+        let packed = tokio::task::spawn_blocking(move || flight_zip::write(&flight)).await.unwrap_or_else(|err| Err(err.to_string()));
+        let zip = match packed {
+            Ok((zip, unread)) => {
+                if !unread.is_empty() { log(&self.app, "stderr", format!("Freecam: not in the results ZIP, because they could not be read: {}", unread.join(", "))); }
+                log(&self.app, "stdout", format!("Freecam: results ZIP: {}", display_path(&zip)));
+                Some(display_path(&zip))
+            }
+            Err(message) => {
+                log(&self.app, "stderr", format!("Freecam: no results ZIP. {}", message));
+                None
+            }
+        };
+        (result, zip)
+    }
+
+    async fn fly_console(&self, console: Console, flight: &Path, started_utc: &str) -> Result<(), String> {
+        let label = console.label();
+        fs::create_dir_all(flight).map_err(|err| format!("Could not create {}: {}", display_path(flight), err))?;
         let cache_root = self.root.join("cache");
         let cache = cache_root.join(format!("{}-{}", self.slug, console.id()));
         fs::create_dir_all(&cache).map_err(|err| format!("Could not create {}: {}", display_path(&cache), err))?;
@@ -159,7 +180,7 @@ impl Flight {
         let ini = fs::read_to_string(&ini).map_err(|err| format!("The kit's console profile {} could not be read: {}", display_path(&ini), err))?;
         let settings = freecam::write_title_settings(&ini, self.fps_cap, &flight.join("settings"))
             .map_err(|err| format!("Could not write the console settings: {}", err))?;
-        log(&self.app, "stdout", format!("Freecam: {} at {} settings, frame rate cap {}. Results: {}", self.name, label, self.fps_cap, display_path(&flight)));
+        log(&self.app, "stdout", format!("Freecam: {} at {} settings, frame rate cap {}. Results: {}", self.name, label, self.fps_cap, display_path(flight)));
 
         let mut warmup = None;
         let mut wiped = None;
@@ -167,24 +188,37 @@ impl Flight {
             let wipe = freecam::clear_cache(&cache, &cache_root)?;
             log(&self.app, "stdout", format!("Freecam: cleared this build's freecam shader cache ({} files, {} in use).", wipe.removed, wipe.locked));
             wiped = Some(wipe.locked == 0);
-            let mut flown = self.fly(&console, true, &flight, &cache, &settings).await?;
+            let mut flown = self.fly(&console, true, flight, &cache, &settings).await?;
             // Freezes are common while shaders compile. The cache keeps what is done, so a second try gets further.
             if flown.report.as_ref().is_some_and(|report| report.froze) && !self.aborted()
                 && fs::rename(flight.join("warmup"), flight.join("warmup-frozen")).is_ok() {
                 log(&self.app, "stdout", "Freecam: the game froze during the warm-up, so it flies once more. The compiled shaders are kept.".to_string());
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                flown = self.fly(&console, true, &flight, &cache, &settings).await?;
+                match self.fly(&console, true, flight, &cache, &settings).await {
+                    Ok(again) => flown = again,
+                    Err(message) => {
+                        self.save(&console, flight, started_utc, Some(&flown), None, wiped);
+                        return Err(message);
+                    }
+                }
             }
             let zones = flown.report.as_ref().map(|r| r.passes.iter().filter(|p| matches!(p.status.as_str(), "complete" | "contaminated")).count()).unwrap_or(0);
             if self.aborted() || zones == 0 {
-                self.save(&console, &flight, &started_utc, Some(&flown), None, wiped);
+                self.save(&console, flight, started_utc, Some(&flown), None, wiped);
                 return Err(if self.aborted() { "Cancelled.".to_string() } else { self.failure("The warm-up flight finished no zone", &flown) });
             }
             warmup = Some(flown);
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        let measured = self.fly(&console, false, &flight, &cache, &settings).await?;
-        self.save(&console, &flight, &started_utc, warmup.as_ref(), Some(&measured), wiped);
+        let measured = match self.fly(&console, false, flight, &cache, &settings).await {
+            Ok(measured) => measured,
+            Err(message) => {
+                // The warm-up flight is a result too.
+                if warmup.is_some() { self.save(&console, flight, started_utc, warmup.as_ref(), None, wiped); }
+                return Err(message);
+            }
+        };
+        self.save(&console, flight, started_utc, warmup.as_ref(), Some(&measured), wiped);
         if self.aborted() { return Err("Cancelled.".to_string()); }
         match measured.report.as_ref().filter(|report| report.complete()) {
             Some(report) => {
@@ -215,7 +249,6 @@ impl Flight {
             build_exe: self.build_exe.clone(), game_exe: self.game_exe.clone(),
             prefixes: self.prefixes.clone(), title_settings: Some(settings.to_path_buf()), cache_dir: cache.to_path_buf(),
             runs_dir: runs_dir.clone(),
-            profile: self.profile,
         };
         let mut command = tokio::process::Command::new(&self.tool.exe);
         command.args(freecam::arguments(&plan)).current_dir(flight)
@@ -398,7 +431,7 @@ fn tool_state(project: &Value) -> Value {
         return json!({"path": "", "ok": false, "message": ""});
     };
     match freecam::find_tool(&folder) {
-        Ok(tool) => json!({"path": path, "ok": true, "version": tool.version, "verified": tool.verified, "profiles": tool.profiles,
+        Ok(tool) => json!({"path": path, "ok": true, "version": tool.version, "verified": tool.verified,
             "bundled": path.trim().is_empty()}),
         Err(message) => json!({"path": path, "ok": false, "message": message}),
     }
@@ -431,14 +464,29 @@ pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
     Ok(json!({"ok": true, "message": "VIrage folder saved."}))
 }
 
+/// Packs the results of a flight that has no ZIP, such as one an older Dora flew.
+#[tauri::command]
+pub(crate) async fn zip_flight(dir: String) -> Value {
+    let packed = tokio::task::spawn_blocking(move || {
+        let flight = PathBuf::from(dir.trim());
+        let real = |path: &Path| fs::canonicalize(path).ok();
+        let root = flights_root(active_project(&read_state()));
+        // Only a flight of Dora's own, so the page cannot pack another folder.
+        if real(&root).is_none() || flight.parent().and_then(real) != real(&root) || !flight.join("freecam.json").is_file() {
+            return Err(format!("Not a freecam flight: {}", display_path(&flight)));
+        }
+        flight_zip::write(&flight)
+    }).await.unwrap_or_else(|err| Err(err.to_string()));
+    match packed {
+        Ok((zip, _)) => json!({"ok": true, "zip": display_path(&zip)}),
+        Err(message) => json!({"ok": false, "message": message}),
+    }
+}
+
 /// `consoles`: "series-s", "series-x" or "both". Refuses with a message when something is wrong.
 #[tauri::command]
-pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool, profile: Option<String>) -> Result<Value, String> {
+pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool) -> Result<Value, String> {
     let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
-    let profile = match profile.as_deref().map_or(Ok(Profile::DEFAULT), Profile::parse) {
-        Ok(profile) => profile,
-        Err(message) => return refuse(message),
-    };
     if state.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
     let consoles = match consoles.as_str() {
         "both" => vec![Console::S, Console::X],
@@ -450,16 +498,16 @@ pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, sl
     let (pid, active) = (state.job_pid.lock().ok().and_then(|pid| *pid), state.build_active.lock().map(|active| *active).unwrap_or(false));
     if let Err(message) = may_start(pid, active) { return refuse(message.to_string()); }
     if let Ok(mut flag) = state.abort_flag.lock() { *flag = false; }
-    launch_flight(app, AppStateParts::from(&*state), slug, consoles, fps_cap, skip_warmup, profile, None, false).await
+    launch_flight(app, AppStateParts::from(&*state), slug, consoles, fps_cap, skip_warmup, None, false).await
 }
 
-/// Starts a queued freecam flight with the default console and VIrage profiles, 240 fps cap and warm-up.
+/// Starts a queued freecam flight with the default console settings, 240 fps cap and warm-up.
 pub(crate) async fn start_selected_flight(app: AppHandle, state: &AppState, item: Value, queue_mode: bool) -> Result<Value, String> {
     let slug = text(&item, "slug").to_string();
-    launch_flight(app, AppStateParts::from(state), slug, vec![Console::DEFAULT], 240, false, Profile::DEFAULT, Some(item), queue_mode).await
+    launch_flight(app, AppStateParts::from(state), slug, vec![Console::DEFAULT], 240, false, Some(item), queue_mode).await
 }
 
-async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, consoles: Vec<Console>, fps_cap: u32, skip_warmup: bool, profile: Profile, selected: Option<Value>, queue_mode: bool) -> Result<Value, String> {
+async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, consoles: Vec<Console>, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool) -> Result<Value, String> {
     let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
     if parts.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
     let queue_item_id = selected.as_ref().and_then(|item| item.get("id")).and_then(|v| v.as_str())
@@ -468,7 +516,7 @@ async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, conso
         let app_for_prepare = app.clone();
         let parts_for_prepare = parts.clone();
         let item_id_for_prepare = queue_item_id.clone();
-        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, profile, selected, queue_mode, item_id_for_prepare)).await.map_err(|err| err.to_string())? {
+        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare)).await.map_err(|err| err.to_string())? {
             Ok(flight) => flight,
             Err(message) => {
                 if let Some(id) = queue_item_id.as_deref() { set_queue_status(Some(id), "error", &message); }
@@ -516,7 +564,7 @@ impl From<&AppState> for AppStateParts {
     }
 }
 
-fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, profile: Profile, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>) -> Result<Flight, String> {
+fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>) -> Result<Flight, String> {
     let st = read_state();
     let project = active_project(&st);
     let mut slug = slug.trim().to_string();
@@ -536,10 +584,9 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     let tool = tool_folder(project, std::env::current_exe().ok().as_deref())
         .ok_or("Choose the folder with virage.exe first.")?;
     let tool = freecam::find_tool(&tool)?;
-    let profile = tool.profiles.then_some(profile);
-    log(&app, "stdout", match profile {
-        Some(profile) => format!("Freecam: VIrage {}, profile {}.", freecam::FORK_VERSION, profile.id()),
-        None => "Freecam: this VIrage has no profiles, so it flies by its own strict rules.".to_string(),
+    log(&app, "stdout", match tool.version.as_deref() {
+        Some(freecam::FORK_VERSION) => format!("Freecam: VIrage {}.", freecam::FORK_VERSION),
+        version => format!("Freecam: VIrage {}, not the version that comes with Dora. It flies by its own rules.", version.unwrap_or("of an unknown version")),
     });
     let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
     if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
@@ -568,7 +615,7 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     Ok(Flight { app, nvidia_heap, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
         abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active,
         queue_mode, queue_item_id, tool, slug, name, build_exe, game_exe, prefixes, shader_replace, root, fair_dir, switches,
-        fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup, profile })
+        fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup })
 }
 
 /// Read-only checks of the chosen files. Kit runs show them as notes and go on; freecam stops at a block.

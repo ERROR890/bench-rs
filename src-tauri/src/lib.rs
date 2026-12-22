@@ -15,6 +15,7 @@ mod build_files;
 mod build_repairs;
 mod family;
 mod freecam;
+mod flight_zip;
 mod freecam_run;
 mod hw_meta;
 mod issue_report;
@@ -6863,6 +6864,7 @@ pub fn run() {
             freecam_run::freecam_state,
             freecam_run::set_freecam_tool,
             freecam_run::start_freecam,
+            freecam_run::zip_flight,
             load_project_state,
             save_project_settings,
             save_build_settings,

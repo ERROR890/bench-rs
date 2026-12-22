@@ -26,14 +26,14 @@ const TITLE_ID: &str = "7952987A";
 const DEFAULT_FPS_CAP: u32 = 240;
 
 /// Dora's version of VIrage, which comes with Dora: https://github.com/ERROR890/VIrage
-pub const FORK_VERSION: &str = "0.7.3+dora.1";
+pub const FORK_VERSION: &str = "0.7.3+dora.2";
 
 // VIrage release pins: the exe and dll digests must match as a pair.
 const PINS: [(&str, &str, &str); 3] = [
     (
         FORK_VERSION,
-        "1e8755b81e2c95c35ca8c9df15ed93bada3e4a25b001dcc5499c6a58e32e6be4",
-        "22bb939a6b2a93e8a524f2c6fbe282a19687fb41c1c2f2d28a13ecf53252bce5",
+        "c1073ad255e8c251db86b691efd8f2a9cc038b9a3ac2cb6576d2b4aba07be486",
+        "9836cb0fb0bc1de5b24f40f952aa98d5b8281198c46fcc2fdb847cacd552c3de",
     ),
     (
         "0.7.3",
@@ -158,51 +158,11 @@ impl Console {
     }
 }
 
-/// What a flight tolerates. Only Dora's version of VIrage knows profiles; the official one always
-/// flies by the strict rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    /// Flies on through hitches, and marks a zone only when a disturbance lasts.
-    Relaxed,
-    /// The rules of the official VIrage: about a second off the course ends the flight.
-    Strict,
-}
-
-impl Profile {
-    /// What the Freecam page starts with and what a run from the queue flies with.
-    pub const DEFAULT: Profile = Profile::Relaxed;
-
-    pub fn parse(text: &str) -> Result<Profile, String> {
-        match text.trim() {
-            "relaxed" => Ok(Profile::Relaxed),
-            "strict" => Ok(Profile::Strict),
-            _ => Err(format!("Unknown VIrage profile '{text}'. Use relaxed or strict.")),
-        }
-    }
-
-    pub fn id(&self) -> &'static str {
-        match self {
-            Profile::Relaxed => "relaxed",
-            Profile::Strict => "strict",
-        }
-    }
-
-    /// The options of virage.exe for this profile.
-    fn arguments(&self) -> &'static [&'static str] {
-        match self {
-            Profile::Relaxed => &["--profile", "relaxed", "--idle-timeout", "60", "--max-background-cpu", "25", "--max-background-gpu", "30"],
-            Profile::Strict => &["--profile", "strict"],
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tool {
     pub exe: PathBuf,
     pub version: Option<String>,
     pub verified: bool,
-    /// Whether this VIrage knows `--profile`. The official one stops at an option it does not know.
-    pub profiles: bool,
 }
 
 /// Locate the unpacked VIrage tool. `path` is either the unpacked folder or
@@ -247,7 +207,6 @@ pub fn find_tool(path: &Path) -> Result<Tool, String> {
         exe,
         version: version.map(str::to_string),
         verified: version.is_some(),
-        profiles: version == Some(FORK_VERSION),
     })
 }
 
@@ -286,8 +245,6 @@ pub struct Plan {
     pub title_settings: Option<PathBuf>,
     pub cache_dir: PathBuf,
     pub runs_dir: PathBuf,
-    /// None for a VIrage without profiles.
-    pub profile: Option<Profile>,
 }
 
 /// Command line arguments for one virage.exe flight, without the program
@@ -316,9 +273,6 @@ pub fn arguments(plan: &Plan) -> Vec<OsString> {
         args.push(OsString::from(prefix.as_str()));
         args.push(OsString::from("--load-dlls-env"));
         args.push(OsString::from(format!("{prefix}LOAD_DLLS")));
-    }
-    if let Some(profile) = plan.profile {
-        args.extend(profile.arguments().iter().map(OsString::from));
     }
     // The first launch may compile shaders for a long time.
     args.push(OsString::from("--startup-timeout"));
@@ -640,14 +594,14 @@ pub struct Pass {
     pub p95_ms: Option<f64>,
     pub p99_ms: Option<f64>,
     pub frames: u64,
-    /// What disturbed the zone in the relaxed profile, one sentence part each.
+    /// What disturbed the zone, one sentence part each. Only Dora's version of VIrage writes it down.
     pub disturbances: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
-    /// "relaxed" or "strict", None for a run of a VIrage without profiles.
-    pub profile: Option<String>,
+    /// The version in run.json, None for the official VIrage, which does not write it down.
+    pub virage_version: Option<String>,
     pub status: String,
     pub reason: Option<String>,
     pub failure_code: Option<String>,
@@ -681,7 +635,7 @@ fn within_limits_without_defender(sample: &Value, limits: &Value, processors: f6
     gpu <= max_gpu && cpu - defender / processors <= max_cpu
 }
 
-/// Seconds of the longest unbroken load over the limits, by the rule of VIrage's relaxed profile: a sample
+/// Seconds of the longest unbroken load over the limits, by the rule of Dora's version of VIrage: a sample
 /// stands for the time since the one before it, and a single one is a spike. `samples` are the times and
 /// whether each is over the limits.
 fn longest_overload(samples: &[(i64, bool)], begin: i64) -> f64 {
@@ -699,12 +653,14 @@ fn longest_overload(samples: &[(i64, bool)], begin: i64) -> f64 {
     longest as f64 / 1e9
 }
 
-/// What disturbed a zone in the relaxed profile, as parts of a sentence. Only what made VIrage mark the zone
-/// when `marked`. A freeze shows up as a gap between frames and as a zone that ran late: the gap says it all.
+/// What disturbed a zone, as parts of a sentence. Only what made VIrage mark the zone
+/// when `marked`. A freeze shows up as a gap between frames, as a slower camera and as a zone that ran late: the
+/// first of them says it all.
 fn disturbance_texts(entry: &Value, marked: bool) -> Vec<String> {
     let list: Vec<&Value> = entry["disturbances"].as_array().into_iter().flatten()
         .filter(|item| !marked || item["contaminates"] == true).collect();
-    let froze = list.iter().any(|item| item["cause"] == "frame_gap");
+    let has = |cause: &str| list.iter().any(|item| item["cause"] == cause);
+    let (froze, slowed) = (has("frame_gap"), has("camera_slowdown"));
     list.iter().filter_map(|item| {
         let seconds = item["seconds"].as_f64()?;
         let tries = item["recovery_attempts"].as_u64().unwrap_or(0);
@@ -713,7 +669,9 @@ fn disturbance_texts(entry: &Value, marked: bool) -> Vec<String> {
             "camera_off_route" if item["recovered"] == true => format!("the view stood still for {seconds:.1} s and came back after {tries}"),
             "camera_off_route" => format!("the view stood still for {seconds:.1} s, and {tries} did not bring it back"),
             "frame_gap" => format!("the game froze for {seconds:.1} s"),
-            "phase_timing" if froze => return None,
+            "camera_slowdown" if froze => return None,
+            "camera_slowdown" => format!("the camera slowed down for the game, which took {seconds:.1} s longer"),
+            "phase_timing" if froze || slowed => return None,
             "phase_timing" => format!("the camera ran {seconds:.1} s off its schedule"),
             "background_load" => format!("other programs loaded the PC for {seconds:.1} s"),
             "load_unknown" => format!("Windows gave no load data for {seconds:.0} s"),
@@ -724,7 +682,7 @@ fn disturbance_texts(entry: &Value, marked: bool) -> Vec<String> {
 
 /// Marks the contaminated zones complete in which only Defender was over the limit, and returns how many
 /// samples that were. A zone with any other cause, or without a sample that explains it, stays as it is.
-/// In the relaxed profile (`sustained_seconds` in the limits) the rest may still be over for a short time.
+/// In Dora's version of VIrage (`sustained_seconds` in the limits) the rest may still be over for a short time.
 fn forgive_defender(run_dir: &Path, run: &Value, passes: &mut [Pass], processors: f64) -> usize {
     let Ok(text) = fs::read_to_string(run_dir.join("load.jsonl")) else { return 0 };
     let samples: Vec<Value> = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).collect();
@@ -867,7 +825,7 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
     if defender_samples > 0 && status == "contaminated" && passes.iter().all(|pass| pass.status == "complete") {
         status = "complete".to_string();
     }
-    let profile = run["build"]["virage_profile"].as_str().map(str::to_string);
+    let virage_version = run["build"]["virage_version"].as_str().map(str::to_string);
     let reason = if status == "contaminated" && reason.is_none() {
         let zones: Vec<String> = run["passes"].as_array().into_iter().flatten().zip(&passes)
             .filter(|(_, pass)| pass.status == "contaminated")
@@ -876,7 +834,7 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
         (!zones.is_empty()).then(|| format!("All zones flew, but not all of them count. {}", zones.join(" ")))
     } else { reason };
     Ok(Report {
-        profile,
+        virage_version,
         froze,
         defender_samples,
         status,
@@ -1107,7 +1065,7 @@ pub fn explain_exit(code: i32) -> Option<&'static str> {
         11 => "No flight started in time. A first launch can compile shaders for a long time; check the game starts, then retry.",
         12 => "A flight had started but an expected event did not arrive in time. Check victory.log to see where it stopped, then retry.",
         13 => "The game process ended during the flight. Its exit code is in run.json; check the game and the port, then retry.",
-        14 => "No frame was presented for 12 s (20 s in the Relaxed profile) during the capture, so the game froze. Lower the settings or check the build, then retry.",
+        14 => "No frame was presented for 20 s (12 s with the official VIrage) during the capture, so the game froze. Lower the settings or check the build, then retry.",
         15 => "The port could not write a game save. Check that its data folder is writable, then retry.",
         16 => "Background load stayed above the limits before the launch. Close other programs and wait for the PC to be idle.",
         17 => "The flight events did not match the track order, timing or start position. Check the track and the build, then retry.",
@@ -1180,7 +1138,7 @@ pub fn summary(meta: &Meta, warmup: Option<&Report>, measured: Option<&Report>) 
         "ranked": false,
         "tool": serde_json::to_value(meta.tool).unwrap_or(Value::Null),
         // From VIrage's own report, so a flight without one stays unlabelled.
-        "virage_profile": measured.or(warmup).and_then(|r| r.profile.as_deref()),
+        "virage_version": measured.or(warmup).and_then(|r| r.virage_version.as_deref()),
         "reference_track": reference,
         "comparable": measured.map(|r| r.complete() && reference).unwrap_or(false),
         "status": match measured { Some(r) => json!(r.status), None => Value::Null },
@@ -1335,6 +1293,8 @@ pub fn history(root: &Path) -> Vec<Value> {
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
         object.insert("dir".to_string(), Value::String(dir.display().to_string()));
+        let zip = crate::flight_zip::path_for(&dir).filter(|zip| zip.is_file());
+        object.insert("zip".to_string(), zip.map_or(Value::Null, |zip| Value::String(zip.display().to_string())));
         items.push((mtime, name, value));
     }
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -1479,7 +1439,6 @@ mod tests {
             title_settings,
             cache_dir: PathBuf::from(r"D:\bench\flight-cache"),
             runs_dir: PathBuf::from(r"D:\bench\flights\20261222T101010Z\measured"),
-            profile: None,
             }
     }
 
@@ -1521,24 +1480,11 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_reaches_the_command_line() {
-        let mut plan = sample_plan(Vec::new(), None);
-        let base = as_strings(&arguments(&plan));
-        assert!(!base.iter().any(|a| a == "--profile" || a == "--idle-timeout" || a.starts_with("--max-background")),
-            "the official VIrage stops at options it does not know: {base:?}");
-        let with = |plan: &Plan| {
-            let args = as_strings(&arguments(plan));
-            let (options, startup) = args[base.len() - 2..].split_at(args.len() - base.len());
-            assert_eq!(startup, ["--startup-timeout", "2400"]);
-            options.to_vec()
-        };
-        plan.profile = Some(Profile::Relaxed);
-        assert_eq!(with(&plan), ["--profile", "relaxed", "--idle-timeout", "60", "--max-background-cpu", "25", "--max-background-gpu", "30"]);
-        plan.profile = Some(Profile::Strict);
-        assert_eq!(with(&plan), ["--profile", "strict"]);
-        assert_eq!(Profile::DEFAULT, Profile::Relaxed);
-        assert_eq!(Profile::parse("strict"), Ok(Profile::Strict));
-        assert!(Profile::parse("loose").is_err());
+    fn no_option_only_one_version_of_virage_knows() {
+        let args = as_strings(&arguments(&sample_plan(Vec::new(), None)));
+        assert!(!args.iter().any(|a| a == "--profile" || a == "--idle-timeout" || a.starts_with("--max-background")),
+            "the limits are built into Dora's version of VIrage: {args:?}");
+        assert_eq!(args[args.len() - 2..], ["--startup-timeout", "2400"]);
     }
 
     #[test]
@@ -2222,12 +2168,12 @@ texture_level_bias = -1.5
         assert!(flight["note"].is_null());
     }
 
-    fn relaxed_run(guard: &TempDir, tag: &str, disturbances: Value, load: &[(f64, f64, f64)]) -> Report {
+    fn marked_run(guard: &TempDir, tag: &str, disturbances: Value, load: &[(f64, f64, f64)]) -> Report {
         // One zone of 60 s that VIrage marked; `load` is time, total CPU and Defender's share of it.
         let processors = std::thread::available_parallelism().map_or(1, usize::from) as f64;
         let mut run = complete_run_json();
         run["status"] = json!("contaminated");
-        run["build"] = json!({"virage_profile": "relaxed", "virage_version": FORK_VERSION});
+        run["build"] = json!({"virage_version": FORK_VERSION});
         run["limits"] = json!({"background_cpu_percent": 25, "background_gpu_engine_percent": 30, "sustained_seconds": 5});
         run["passes"][1]["status"] = json!("contaminated");
         run["passes"][1]["capture_start_qpc_ns"] = json!(0);
@@ -2242,18 +2188,18 @@ texture_level_bias = -1.5
     }
 
     #[test]
-    fn relaxed_defender_load_follows_the_five_second_rule() {
+    fn defender_load_follows_the_five_second_rule() {
         let guard = TempDir::new("relaxeddefender");
         let load = |seconds: f64| json!([{"cause": "background_load", "seconds": seconds, "contaminates": true}]);
         // Defender for 6 s, and another program over the limit for 3 s of it.
         let mixed = [(10.0, 5.0, 0.0), (11.5, 40.0, 30.0), (13.0, 60.0, 30.0), (14.5, 60.0, 30.0), (16.0, 40.0, 30.0), (17.5, 5.0, 0.0)];
-        let report = relaxed_run(&guard, "mixed", load(6.0), &mixed);
+        let report = marked_run(&guard, "mixed", load(6.0), &mixed);
         assert!(report.complete(), "{report:?}");
         assert_eq!(report.defender_samples, 2);
         assert_eq!(report.reason, None);
         // The other program alone lasts 6 s.
         let other: Vec<_> = mixed.iter().map(|(at, cpu, defender)| (*at, if *cpu > 25.0 { 60.0 } else { *cpu }, *defender)).collect();
-        let report = relaxed_run(&guard, "other", load(6.0), &other);
+        let report = marked_run(&guard, "other", load(6.0), &other);
         assert_eq!(report.status, "contaminated");
         assert_eq!(report.reason.as_deref(), Some("All zones flew, but not all of them count. Zone 2: other programs loaded the PC for 6.0 s."));
         assert!(report.explained());
@@ -2264,7 +2210,7 @@ texture_level_bias = -1.5
         let guard = TempDir::new("relaxedcamera");
         let lost = json!([{"cause": "camera_off_route", "seconds": 157.6, "recovery_attempts": 78, "recovered": false, "contaminates": true},
             {"cause": "background_load", "seconds": 6.0, "contaminates": true}]);
-        let report = relaxed_run(&guard, "run", lost, &[(10.0, 40.0, 30.0), (12.0, 40.0, 30.0), (16.0, 40.0, 30.0)]);
+        let report = marked_run(&guard, "run", lost, &[(10.0, 40.0, 30.0), (12.0, 40.0, 30.0), (16.0, 40.0, 30.0)]);
         assert_eq!((report.status.as_str(), report.defender_samples), ("contaminated", 0));
         let reason = report.reason.unwrap();
         assert!(reason.contains("Zone 2: the view stood still for 157.6 s, and 78 tries did not bring it back, other programs"), "{reason}");
@@ -2276,6 +2222,9 @@ texture_level_bias = -1.5
             {"cause": "camera_off_route", "seconds": 1.5, "recovery_attempts": 1, "recovered": true, "contaminates": false}]});
         assert_eq!(disturbance_texts(&entry, false), ["the game froze for 3.0 s", "the view stood still for 1.5 s and came back after 1 try"]);
         assert!(disturbance_texts(&entry, true).is_empty());
+        // The slower camera also makes the zone late, which is the same thing.
+        let slowed = json!({"disturbances": [{"cause": "camera_slowdown", "seconds": 6.2, "contaminates": true}, {"cause": "phase_timing", "seconds": 5.1, "contaminates": true}]});
+        assert_eq!(disturbance_texts(&slowed, true), ["the camera slowed down for the game, which took 6.2 s longer"]);
     }
 
     #[test]
@@ -2502,7 +2451,7 @@ texture_level_bias = -1.5
             reason: None,
             failure_code: None,
             game_exit_code: None,
-            profile: Some("relaxed".into()),
+            virage_version: Some(FORK_VERSION.into()),
             track_sha256: sha.map(str::to_string),
             passes,
             fps,
@@ -2520,7 +2469,6 @@ texture_level_bias = -1.5
             exe: PathBuf::from(r"D:\Game\virage\virage.exe"),
             version: Some("0.7.3".to_string()),
             verified: true,
-            profiles: false,
         };
         let meta = Meta {
             build: "mybuild",
@@ -2546,7 +2494,7 @@ texture_level_bias = -1.5
         assert_eq!(summary["status"], json!("complete"));
         assert_eq!(summary["tool"]["verified"], json!(true));
         assert_eq!(summary["tool"]["version"], json!("0.7.3"));
-        assert_eq!(summary["virage_profile"], json!("relaxed"), "from run.json");
+        assert_eq!(summary["virage_version"], json!(FORK_VERSION), "from run.json");
         assert_eq!(summary["measured"]["status"], json!("complete"));
         assert_eq!(summary["measured"]["fps"], json!(61.0));
         assert_eq!(summary["measured"]["fps_mean_of_passes"], json!(61.0));
@@ -2557,7 +2505,7 @@ texture_level_bias = -1.5
 
     #[test]
     fn summary_without_measured() {
-        let tool = Tool { exe: PathBuf::from(r"D:\Game\virage\virage.exe"), version: None, verified: false, profiles: false };
+        let tool = Tool { exe: PathBuf::from(r"D:\Game\virage\virage.exe"), version: None, verified: false };
         let meta = Meta {
             build: "mybuild",
             console: Console::S,
@@ -2576,7 +2524,7 @@ texture_level_bias = -1.5
 
     #[test]
     fn summary_flags_foreign_track() {
-        let tool = Tool { exe: PathBuf::from(r"D:\Game\virage\virage.exe"), version: None, verified: false, profiles: false };
+        let tool = Tool { exe: PathBuf::from(r"D:\Game\virage\virage.exe"), version: None, verified: false };
         let meta = Meta {
             build: "mybuild",
             console: Console::S,
