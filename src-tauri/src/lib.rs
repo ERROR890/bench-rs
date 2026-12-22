@@ -3243,6 +3243,7 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
         "status": status,
         "presentmonProblem": presentmon_problem(project),
         "runsWithoutAdmin": session_user::in_log_users(),
+        "version": env!("CARGO_PKG_VERSION"),
     })
 }
 

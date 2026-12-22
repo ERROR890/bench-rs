@@ -649,6 +649,7 @@
     }
     $("#sidebarRemoveKit").disabled = false;
     $("#sidebarStatus").textContent = state.status || "Ready";
+    $("#appVersion").textContent = state.version ? `v${state.version}` : "";
     renderView();
   }
 
