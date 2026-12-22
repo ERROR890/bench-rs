@@ -105,6 +105,8 @@ jobs:
           ref: ${{ needs.check.outputs.sha }}
 
       - name: Test
+        # Git Bash turns on admin privileges that get past the denied folders in the tests.
+        shell: pwsh
         run: cargo test --locked -p bench-studio
 
       - name: Build

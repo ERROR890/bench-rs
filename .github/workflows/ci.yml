@@ -67,4 +67,6 @@ jobs:
         run: cargo check --locked -p bench-studio
 
       - name: Run native tests
+        # Git Bash turns on admin privileges that get past the denied folders in the tests.
+        shell: pwsh
         run: cargo test --locked -p bench-studio
