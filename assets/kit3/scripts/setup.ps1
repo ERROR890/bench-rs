@@ -153,7 +153,7 @@ function Install-WithWinget([string]$id, [string]$what, [string[]]$extra) {
 function Read-Catalog {
     @(Get-Content $CatalogFile | Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') } | ForEach-Object {
         $f = $_ -split '\|'
-        [pscustomobject]@{ Name = $f[0].Trim(); Display = $f[1].Trim(); Url = $f[2].Trim(); Version = $f[3].Trim(); Cards = $f[4].Trim(); Launcher = $f[5].Trim() }
+        [pscustomobject]@{ Name = $f[0].Trim(); Display = $f[1].Trim(); Url = $f[2].Trim().TrimEnd('/'); Version = $f[3].Trim(); Cards = $f[4].Trim(); Launcher = $f[5].Trim() }
     })
 }
 function Get-BuildInfo([string]$name) {
