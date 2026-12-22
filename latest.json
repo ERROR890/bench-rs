@@ -1,0 +1,11 @@
+{
+  "version": "0.2.0-rc3",
+  "notes": "Freecam ZIP metadata, VIrage 0.1.0+dora.1, signed in-app updates.",
+  "pub_date": "2026-12-22T21:16:45Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbEV5bXlDdXg0cUlPN3Fwam1rZlFpVnVWLzh6cVFMNzBHUWtUQ0pXZzZ1SnhKUWx3L1pERVlJUmljc0gwU2pRYTZZVDdKeHlXNU5xaHltWjJLVjVqTHdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTc0MTk1CWZpbGU6RG9yYS1CZW5jaC0wLjIuMC1yYzMtd2luLXg2NC56aXAJdmVyc2lvbjowLjIuMC1yYzMKNHJ0TFduQmx2RndWRlhHblZSZHN5OUtHVUp4MzlVS0NTc2NWaFAxUFNGLzYrSmg5eFI3VkhYTlpGZEpoVU1aNGFrdGh0cFNEaHB4MU5GOFhQWGhuQmc9PQo=",
+      "url": "https://github.com/ERROR890/bench-rs/releases/download/v0.2.0-rc3/Dora-Bench-0.2.0-rc3-win-x64.zip"
+    }
+  }
+}
