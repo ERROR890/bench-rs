@@ -393,6 +393,7 @@ $vrows = New-Object Collections.Generic.List[string]; $vrows.Add('t,used_mb,tota
 $grows = New-Object Collections.Generic.List[string]; $grows.Add('t,gpu_util_pct,vram_used_mb,vram_total_mb,source,gpu_core_clock_mhz,gpu_mem_clock_mhz,board_power_w,gpu_temp_c,hotspot_temp_c')
 $world = $null; $nextEnter = $EnterAt; $presses = 0; $wDown = $false; $nextV = 0; $nextRam = 0; $shotAt = 5; $shotN = 0
 $crashed = $false; $reason = 'time'
+$loopStart = Get-Date   # the ReVIve scan below counts from here
 while ($true) {
     # Before the world, for the first 30 s: a victory.exe that starts ReVIve.exe hands the frames to it.
     if (-not $revive -and -not $world -and ((Get-Date) - $loopStart).TotalSeconds -lt 30 -and ((Get-Date) - $loopStart).TotalSeconds -ge $nextReviveScan) {
