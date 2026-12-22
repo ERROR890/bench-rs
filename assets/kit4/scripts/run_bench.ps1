@@ -218,6 +218,7 @@ function Register-DeviceRemoved([object]$j) {
 # Frame-time gate: after a measured pass there must be real frames, or PresentMon is broken (FrameView 1.9's 0-byte
 # capture) or the run is not privileged. Abort the whole run so later passes and a frame-less zip are never produced.
 function Assert-Frames([string]$tag, [string]$outDir) {
+    if ($script:oom) { return }   # stopped by the memory watchdog: that is the result, and it still gets its zip
     $csv = Join-Path $outDir "$tag.frames.csv"
     $rows = 0
     if (Test-Path -LiteralPath $csv) {
