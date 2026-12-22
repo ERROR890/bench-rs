@@ -22,6 +22,7 @@ mod memguard;
 mod preflight;
 mod receipt;
 mod saved_paths;
+mod session_user;
 mod setup_script;
 
 #[derive(Default)]
@@ -75,9 +76,15 @@ struct FinishedRun {
     elevated_handoff: Option<String>,
 }
 
+/// The user's local data folder. It stays the same when Dora runs elevated under another account.
+fn local_app_data() -> Option<PathBuf> {
+    session_user::behind_elevation().map(|user| user.local_app_data.clone())
+        .or_else(|| std::env::var("LOCALAPPDATA").ok().map(PathBuf::from))
+}
+
 fn app_data_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local).join("Benchmark Studio");
+    if let Some(local) = local_app_data() {
+        return local.join("Benchmark Studio");
     }
     if let Ok(home) = std::env::var("HOME") {
         return PathBuf::from(home).join(".local/share/benchmark-studio");
@@ -545,10 +552,19 @@ fn runner_args_for_build(slug: &str, nvidia_heap_mb: Option<u32>) -> Vec<String>
     args
 }
 
+/// Set in a state that stands in for saved settings Dora could not read. Such a state is never saved.
+const LOAD_ERROR: &str = "load_error";
+
 fn read_state() -> Value {
-    let path = state_path();
-    if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(mut state) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+    read_state_from(&state_path())
+}
+
+fn read_state_from(path: &Path) -> Value {
+    let text = fs::read(path);
+    let load_error = text.as_ref().err().filter(|err| err.kind() != std::io::ErrorKind::NotFound)
+        .map(|err| settings_blocked_message(path, err));
+    if let Ok(text) = text {
+        if let Ok(mut state) = serde_json::from_slice::<Value>(text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text)) {
             if state.get("projects").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
                 if state.get("active").and_then(|v| v.as_u64()).is_none() {
                     state["active"] = json!(0);
@@ -556,8 +572,10 @@ fn read_state() -> Value {
                 return state;
             }
         }
+        // The next save replaces this file, so keep what was in it.
+        let _ = fs::write(path.with_extension("json.broken"), &text);
     }
-    json!({
+    let mut state = json!({
         "active": 0,
         "projects": [{
             "name": "Standard Kit",
@@ -578,7 +596,19 @@ fn read_state() -> Value {
             "build_registry": {}
         }],
         "theme": "Nova Blue"
-    })
+    });
+    if let Some(message) = load_error { state[LOAD_ERROR] = json!(message); }
+    state
+}
+
+/// Names the folder the way the other write checks do, so the page can offer the permission repair for it.
+fn settings_blocked_message(path: &Path, err: &std::io::Error) -> String {
+    let folder = path.parent().unwrap_or(path);
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        format!("STOP: cannot write to {} (needed for Dora's saved settings): {}. Your saved settings were not changed. Click Fix Permissions (Admin), then try again.", display_path(folder), err)
+    } else {
+        format!("Dora could not use its saved settings in {}: {}. They were not changed.", display_path(path), err)
+    }
 }
 
 fn state_for_save(state: &Value) -> Value {
@@ -597,14 +627,19 @@ fn state_for_save(state: &Value) -> Value {
 }
 
 fn write_state(state: &Value) -> Result<(), String> {
-    let path = state_path();
+    write_state_to(&state_path(), state)
+}
+
+fn write_state_to(path: &Path, state: &Value) -> Result<(), String> {
+    if let Some(message) = state.get(LOAD_ERROR).and_then(|v| v.as_str()) { return Err(message.to_string()); }
+    let blocked = |err: std::io::Error| settings_blocked_message(path, &err);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent).map_err(blocked)?;
     }
     let text = serde_json::to_string_pretty(&state_for_save(state)).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    fs::write(&tmp, text).map_err(blocked)?;
+    fs::rename(&tmp, path).map_err(blocked)?;
     Ok(())
 }
 
@@ -1235,9 +1270,14 @@ fn log_permission_reset_warning(message: impl AsRef<str>) {
     eprintln!("[permission-reset] Warning: {}", message.as_ref());
 }
 
+/// The account that must be able to write to the kit folders: the user's own, also when Dora runs under another one.
+fn current_user_account() -> Option<String> {
+    session_user::behind_elevation().map(|user| user.account.clone()).or_else(own_account)
+}
+
 /// The account this process runs as, as USERDOMAIN\USERNAME (or USERNAME when no domain
 /// is set), so icacls grant lines can name the interactive user.
-fn current_user_account() -> Option<String> {
+fn own_account() -> Option<String> {
     std::env::var("USERDOMAIN").ok()
         .map(|domain| domain.trim().to_string())
         .filter(|domain| !domain.is_empty())
@@ -1321,7 +1361,18 @@ fn permission_repair_targets() -> Vec<PathBuf> {
     if let Some(kit3) = find_kit3_root(project) {
         targets.extend(kit_permission_reset_paths(true, &kit3));
     }
+    // An error without a folder name can also come from these two, so add them when they are the locked ones.
+    targets.extend(locked_folders(&[standard, work_dir(project)]));
     targets
+}
+
+/// The folders of these that deny access and that a permission repair may change.
+fn locked_folders(folders: &[PathBuf]) -> Vec<PathBuf> {
+    folders.iter()
+        .filter_map(|folder| probe_folder_writable_detailed(folder, "the repair").err())
+        .filter(|blocked| blocked.permission_denied)
+        .map(|blocked| blocked.path)
+        .collect()
 }
 
 /// Base64 of the UTF-16LE encoding `powershell -EncodedCommand` expects, so the repair
@@ -1418,8 +1469,7 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
 /// write-denied (os error 5): <LOCALAPPDATA>\DoraBench\results\<kit>-<hash>, one folder
 /// per kit so two kits never share results.
 fn results_fallback_root(kit_root: &Path) -> PathBuf {
-    let base_local = std::env::var("LOCALAPPDATA").ok()
-        .map(|value| PathBuf::from(value))
+    let base_local = local_app_data()
         .unwrap_or_else(|| PathBuf::from("."));
     let kit_dir = kit_root.file_name().and_then(|name| name.to_str()).unwrap_or("kit");
     let clean: String = kit_dir.chars()
@@ -3103,7 +3153,9 @@ fn live_status(state: &State<'_, AppState>, project: &Value) -> Value {
 fn load_project_state(state: State<'_, AppState>) -> Value {
     let st = read_state();
     let project = active_project(&st);
-    full_state(project, &st, live_status(&state, project), "Ready")
+    let mut loaded = full_state(project, &st, live_status(&state, project), "Ready");
+    if let Some(message) = st.get(LOAD_ERROR) { loaded[LOAD_ERROR] = message.clone(); }
+    loaded
 }
 
 #[tauri::command]
@@ -4511,7 +4563,7 @@ fn blocked_stop_message(blocked: &[BlockedFolder]) -> String {
         listed.join("; ")
     );
     if blocked.iter().any(|blocked| blocked.permission_denied) {
-        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: Dora runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it.");
+        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: Dora runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it. You do not need to run Dora itself as administrator.");
     }
     text
 }
@@ -6902,6 +6954,44 @@ mod tests {
             .filter(|name| name.contains("dora_write_probe"))
             .collect();
         assert!(leftovers.is_empty(), "probe files must be removed, found {:?}", leftovers);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_never_replaced_by_defaults() {
+        let tmp = TestDir::new("settings");
+        let path = tmp.path().join("projects.json");
+        assert!(read_state_from(&path).get(LOAD_ERROR).is_none(), "a first start is no error");
+        let saved = json!({"active": 0, "projects": [{"name": "mine", "game": "D:\\game\\game.exe"}]});
+        write_state_to(&path, &saved).unwrap();
+        assert_eq!(read_state_from(&path), saved);
+
+        // RD is the right to read data, so the folder still lets the file be replaced.
+        let deny = Command::new("icacls").arg(&path).args(["/deny", "*S-1-1-0:(RD)"]).output().unwrap();
+        assert!(deny.status.success());
+        let defaults = read_state_from(&path);
+        let refused = write_state_to(&path, &defaults);
+        let _ = Command::new("icacls").arg(&path).args(["/remove:d", "*S-1-1-0"]).output();
+        assert!(refused.unwrap_err().contains(&format!("cannot write to {} (needed for ", display_path(tmp.path()))));
+        assert_eq!(read_state_from(&path), saved);
+
+        fs::write(&path, "{ half a fi").unwrap();
+        write_state_to(&path, &read_state_from(&path)).unwrap();
+        assert_eq!(fs::read_to_string(path.with_extension("json.broken")).unwrap(), "{ half a fi");
+    }
+
+    #[test]
+    fn a_locked_work_folder_is_repaired_and_open_ones_are_left_alone() {
+        let tmp = TestDir::new("locked-work");
+        let (locked, open) = (tmp.path().join("activity-bench-work"), tmp.path().join("kit"));
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(&open).unwrap();
+        let deny = Command::new("icacls").arg(&locked).args(["/deny", "*S-1-1-0:(WD,AD)"]).output().unwrap();
+        assert!(deny.status.success());
+        let found = locked_folders(&[open, locked.clone()]);
+        let stop = check_folders_writable(&[("the build work folder", locked.join("demo"))]);
+        let _ = Command::new("icacls").arg(&locked).args(["/remove:d", "*S-1-1-0"]).output();
+        assert_eq!(found, [locked]);
+        assert!(stop.unwrap_err().contains("Fix Permissions (Admin)"));
     }
 
     #[test]
