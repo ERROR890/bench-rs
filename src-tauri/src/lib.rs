@@ -4873,7 +4873,9 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         cmd
     };
     command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let _ = &target_slug;
+    if let Some(problem) = game_path_problem(&game_exe, &guard_stop_root) {
+        return prepare_fail(item_id.as_deref(), problem);
+    }
     pre_run_notes.insert(0, format!("Build family: {}", family));
     // Notes only: a finding never changes or stops a kit run.
     pre_run_notes.extend(freecam_run::pre_run_findings(Path::new(&exe_path), Path::new(&game_exe), family)
@@ -4892,6 +4894,21 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         use_kit3, configured_heap_mb, target_slug,
         pre_run_notes, game_names,
     })
+}
+
+/// Why the kit would stop at once with "Game not found", in words that say where to fix it in Dora.
+/// Without a path from Dora the kit uses the one in its own config.ps1. Kits that name no game there are left alone.
+fn game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
+    let config = fs::read(kit_root.join("config.ps1")).ok()?;
+    let config = String::from_utf8_lossy(&config);
+    let own = config.lines().find_map(|line| line.trim().strip_prefix("$GameExe")?.trim_start().strip_prefix('='))?;
+    let game = if game_exe.is_empty() { own.trim().trim_matches(['\'', '"']) } else { game_exe };
+    if game.is_empty() {
+        return Some("No game is chosen yet. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again. The build is fine and does not need to be built again.".to_string());
+    }
+    // A path the kit puts together from variables is the kit's business.
+    if Path::new(game).is_file() || (game_exe.is_empty() && own.contains(['$', '('])) { return None; }
+    Some(format!("The game was not found at {}. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again.", game))
 }
 
 /// Refuses a GUI launcher, installer or updater as the benched exe: the bench must start the
@@ -6885,6 +6902,25 @@ mod tests {
             .filter(|name| name.contains("dora_write_probe"))
             .collect();
         assert!(leftovers.is_empty(), "probe files must be removed, found {:?}", leftovers);
+    }
+
+    #[test]
+    fn a_run_without_a_game_says_where_to_choose_it() {
+        let tmp = TestDir::new("no-game");
+        let kit = tmp.path();
+        assert_eq!(game_path_problem("", kit), None, "a kit without config.ps1");
+        fs::write(kit.join("config.ps1"), "# kit\r\n$GameExe = ''\r\nif ($env:BENCH_GAME_EXE) { $GameExe = $env:BENCH_GAME_EXE }\r\n").unwrap();
+        assert!(game_path_problem("", kit).unwrap().contains("Open Settings"));
+        assert!(game_path_problem(r"Q:\gone\game.exe", kit).unwrap().contains(r"Q:\gone\game.exe"));
+        let game = kit.join("game.exe");
+        fs::write(&game, "MZ").unwrap();
+        assert_eq!(game_path_problem(&game.to_string_lossy(), kit), None);
+        fs::write(kit.join("config.ps1"), format!("$GameExe = '{}'", game.display())).unwrap();
+        assert_eq!(game_path_problem("", kit), None, "the kit's own choice");
+        for bundled in ["kit3", "kit4"] {
+            let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets").join(bundled);
+            assert!(game_path_problem("", &kit).is_some(), "{bundled}");
+        }
     }
 
     #[test]
