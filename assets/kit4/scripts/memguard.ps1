@@ -11,10 +11,12 @@ $ErrorActionPreference = 'Continue'
 $limits = Get-Content (Join-Path $Kit 'fair\memory.json') -Raw | ConvertFrom-Json
 $step = 0.5
 $script:recent = New-Object System.Collections.Generic.List[double]   # free memory, the last 2 s
+$script:recentLeft = New-Object System.Collections.Generic.List[double]   # and what was left to hand out
 $script:lowFor = 0.0
 # Why the build has to stop, or nothing. Same rule as MemoryRule in universal\fair_mode.py.
 function Test-Memory([double]$free, [double]$left) {
     $script:recent.Add($free); while ($script:recent.Count -gt 5) { $script:recent.RemoveAt(0) }
+    $script:recentLeft.Add($left); while ($script:recentLeft.Count -gt 5) { $script:recentLeft.RemoveAt(0) }
     if ($free -lt $limits.free_low_mb) { $script:lowFor += $step } else { $script:lowFor = 0.0 }
     if ($free -lt $limits.free_critical_mb) { return "only $([int]$free) MB of memory free" }
     if ($script:lowFor -ge $limits.free_low_seconds) { return "under $($limits.free_low_mb) MB of memory free for $($limits.free_low_seconds) s" }
@@ -22,7 +24,9 @@ function Test-Memory([double]$free, [double]$left) {
         if ($left -lt $limits.commit_left_mb) { return "only $([int]$free) MB of memory free and $([int]$left) MB left to hand out" }
         if ($script:recent.Count -ge 3) {
             $perSecond = ($script:recent[0] - $free) / (($script:recent.Count - 1) * $step)
-            if ($perSecond -gt 0 -and ($free - $perSecond * $limits.falling_look_ahead_seconds) -lt 0) {
+            # A build that uses memory up takes it from what is left to hand out too; a passing dip does not.
+            $takenPerSecond = ($script:recentLeft[0] - $left) / (($script:recentLeft.Count - 1) * $step)
+            if ($perSecond -gt 0 -and $takenPerSecond -ge $perSecond / 2 -and ($free - $perSecond * $limits.falling_look_ahead_seconds) -lt 0) {
                 return "$([int]$free) MB of memory free and falling $([int]$perSecond) MB a second"
             }
         }
@@ -74,7 +78,7 @@ while ($true) {
                 Say "STOPPED ($why): $what"
                 Start-Sleep -Seconds 3
             }
-            $script:recent.Clear(); $script:lowFor = 0.0
+            $script:recent.Clear(); $script:recentLeft.Clear(); $script:lowFor = 0.0
         }
     }
     Start-Sleep -Milliseconds ([int]($step * 1000))

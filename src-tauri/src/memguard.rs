@@ -13,6 +13,8 @@ pub struct MemGuardConfig {
     pub hard_floor_mb: u64,
     pub soft_floor_mb: u64,
     pub soft_hold_ms: u64,
+    /// Under the soft floor, a run stops at once when Windows has less than this left to hand out.
+    pub commit_floor_mb: u64,
 }
 
 impl Default for MemGuardConfig {
@@ -21,7 +23,9 @@ impl Default for MemGuardConfig {
             poll_ms: 500,
             hard_floor_mb: 500,
             soft_floor_mb: 1000,
-            soft_hold_ms: 2000,
+            // Free RAM can dip for a few seconds and come back while Windows still has plenty to hand out.
+            soft_hold_ms: 10_000,
+            commit_floor_mb: 2048,
         }
     }
 }
@@ -31,6 +35,7 @@ impl Default for MemGuardConfig {
 pub enum TripReason {
     HardFloor,
     SoftFloorHold,
+    CommitFloor,
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +52,7 @@ impl Decider {
         }
     }
 
-    pub fn observe(&mut self, free_mb: u64, now_ms: u64) -> Option<TripReason> {
+    pub fn observe(&mut self, free_mb: u64, commit_left_mb: u64, now_ms: u64) -> Option<TripReason> {
         if free_mb < self.cfg.hard_floor_mb {
             return Some(TripReason::HardFloor);
         }
@@ -55,6 +60,10 @@ impl Decider {
         if free_mb >= self.cfg.soft_floor_mb {
             self.soft_since_ms = None;
             return None;
+        }
+
+        if commit_left_mb < self.cfg.commit_floor_mb {
+            return Some(TripReason::CommitFloor);
         }
 
         match self.soft_since_ms {
@@ -97,6 +106,7 @@ pub struct MemGuardReport {
     pub utc: String,
     pub reason: TripReason,
     pub free_mb: u64,
+    pub commit_left_mb: u64,
     pub hard_floor_mb: u64,
     pub soft_floor_mb: u64,
     pub soft_hold_ms: u64,
@@ -153,31 +163,27 @@ mod win {
     }
 }
 
-#[cfg(windows)]
-pub fn free_ram_mb() -> Option<u64> {
-    ram_mb().map(|(_, free)| free)
+/// Total and free RAM.
+pub fn ram_mb() -> Option<(u64, u64)> {
+    memory_mb().map(|(total, free, _)| (total, free))
 }
 
-/// Total and free RAM.
+/// Total RAM, free RAM and what Windows can still hand out (RAM plus page file).
 #[cfg(windows)]
-pub fn ram_mb() -> Option<(u64, u64)> {
+pub fn memory_mb() -> Option<(u64, u64, u64)> {
     unsafe {
         let mut status: win::MemoryStatusEx = std::mem::zeroed();
         status.dw_length = std::mem::size_of::<win::MemoryStatusEx>() as u32;
         if win::GlobalMemoryStatusEx(&mut status) == 0 {
             return None;
         }
-        Some((status.ull_total_phys / (1024 * 1024), status.ull_avail_phys / (1024 * 1024)))
+        const MB: u64 = 1024 * 1024;
+        Some((status.ull_total_phys / MB, status.ull_avail_phys / MB, status.ull_avail_page_file / MB))
     }
 }
 
 #[cfg(not(windows))]
-pub fn ram_mb() -> Option<(u64, u64)> {
-    None
-}
-
-#[cfg(not(windows))]
-pub fn free_ram_mb() -> Option<u64> {
+pub fn memory_mb() -> Option<(u64, u64, u64)> {
     None
 }
 
@@ -453,9 +459,9 @@ pub fn start(
                     break;
                 }
 
-                if let Some(free_mb) = free_ram_mb() {
+                if let Some((_, free_mb, commit_left_mb)) = memory_mb() {
                     let now_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                    if let Some(reason) = decider.observe(free_mb, now_ms) {
+                    if let Some(reason) = decider.observe(free_mb, commit_left_mb, now_ms) {
                         let targets = tree_targets(&snapshot, root_pid, &game_names);
                         if targets.is_empty() {
                             // No game process in the tree yet (for example still building):
@@ -470,6 +476,7 @@ pub fn start(
                             utc: utc_now_rfc3339(),
                             reason,
                             free_mb,
+                            commit_left_mb,
                             hard_floor_mb: cfg.hard_floor_mb,
                             soft_floor_mb: cfg.soft_floor_mb,
                             soft_hold_ms: cfg.soft_hold_ms,
@@ -517,14 +524,15 @@ mod tests {
         assert_eq!(cfg.poll_ms, 500);
         assert_eq!(cfg.hard_floor_mb, 500);
         assert_eq!(cfg.soft_floor_mb, 1000);
-        assert_eq!(cfg.soft_hold_ms, 2000);
+        assert_eq!(cfg.soft_hold_ms, 10_000);
+        assert_eq!(cfg.commit_floor_mb, 2048);
     }
 
     #[test]
     fn decider_steady_700_mb_does_not_trip() {
         let mut decider = Decider::new(MemGuardConfig::default());
-        for now_ms in [0, 250, 500, 750, 1000, 1250, 1500] {
-            assert_eq!(decider.observe(700, now_ms), None);
+        for now_ms in [0, 500, 2000, 4000, 9500] {
+            assert_eq!(decider.observe(700, 19_000, now_ms), None);
         }
     }
 
@@ -532,11 +540,11 @@ mod tests {
     fn decider_hard_floor_trips_once_below_hard() {
         let mut decider = Decider::new(MemGuardConfig::default());
         assert_eq!(
-            decider.observe(450, 0),
+            decider.observe(450, 19_000, 0),
             Some(TripReason::HardFloor)
         );
         assert_eq!(
-            decider.observe(499, 10),
+            decider.observe(499, 19_000, 10),
             Some(TripReason::HardFloor)
         );
     }
@@ -544,23 +552,30 @@ mod tests {
     #[test]
     fn decider_soft_floor_trips_after_hold() {
         let mut decider = Decider::new(MemGuardConfig::default());
-        assert_eq!(decider.observe(900, 0), None);
-        assert_eq!(decider.observe(900, 500), None);
-        assert_eq!(decider.observe(900, 1000), None);
-        assert_eq!(decider.observe(900, 1500), None);
-        assert_eq!(decider.observe(900, 2000), Some(TripReason::SoftFloorHold));
-        assert_eq!(decider.observe(900, 2500), Some(TripReason::SoftFloorHold));
+        assert_eq!(decider.observe(900, 19_000, 0), None);
+        assert_eq!(decider.observe(900, 19_000, 2000), None);
+        assert_eq!(decider.observe(900, 19_000, 9500), None);
+        assert_eq!(decider.observe(900, 19_000, 10_000), Some(TripReason::SoftFloorHold));
+        assert_eq!(decider.observe(900, 19_000, 10_500), Some(TripReason::SoftFloorHold));
+    }
+
+    #[test]
+    fn decider_low_ram_trips_at_once_when_windows_is_nearly_out_too() {
+        let mut decider = Decider::new(MemGuardConfig::default());
+        assert_eq!(decider.observe(900, 2048, 0), None);
+        assert_eq!(decider.observe(900, 2047, 500), Some(TripReason::CommitFloor));
+        assert_eq!(decider.observe(1000, 100, 1000), None, "enough RAM is free");
     }
 
     #[test]
     fn decider_soft_floor_hold_resets_above_soft() {
         let mut decider = Decider::new(MemGuardConfig::default());
-        assert_eq!(decider.observe(900, 0), None);
-        assert_eq!(decider.observe(900, 1500), None);
-        assert_eq!(decider.observe(1500, 1600), None);
-        assert_eq!(decider.observe(900, 1700), None);
-        assert_eq!(decider.observe(900, 3600), None);
-        assert_eq!(decider.observe(900, 3700), Some(TripReason::SoftFloorHold));
+        assert_eq!(decider.observe(900, 19_000, 0), None);
+        assert_eq!(decider.observe(900, 19_000, 9500), None);
+        assert_eq!(decider.observe(1500, 19_000, 9600), None);
+        assert_eq!(decider.observe(900, 19_000, 9700), None);
+        assert_eq!(decider.observe(900, 19_000, 19_600), None);
+        assert_eq!(decider.observe(900, 19_000, 19_700), Some(TripReason::SoftFloorHold));
     }
 
     #[test]
@@ -640,6 +655,7 @@ mod tests {
             utc: "2026-01-02T03:04:05Z".to_string(),
             reason: TripReason::SoftFloorHold,
             free_mb: 450,
+            commit_left_mb: 9000,
             hard_floor_mb: 500,
             soft_floor_mb: 1000,
             soft_hold_ms: 2000,
@@ -657,6 +673,7 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "commitLeftMb",
                 "freeMb",
                 "hardFloorMb",
                 "killed",
@@ -697,8 +714,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn free_ram_mb_returns_some_on_windows() {
-        assert!(free_ram_mb().is_some());
+    fn memory_mb_returns_some_on_windows() {
+        assert!(memory_mb().is_some_and(|(total, free, left)| total > free && left > 0));
     }
 
     #[cfg(windows)]

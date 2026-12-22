@@ -5496,6 +5496,7 @@ fn memguard_message(report: &memguard::MemGuardReport) -> String {
     let why = match report.reason {
         memguard::TripReason::HardFloor => format!("under {} MB", report.hard_floor_mb),
         memguard::TripReason::SoftFloorHold => format!("under {} MB for {:.1} s", report.soft_floor_mb, report.soft_hold_ms as f64 / 1000.0),
+        memguard::TripReason::CommitFloor => format!("under {} MB with only {} MB left to hand out", report.soft_floor_mb, report.commit_left_mb),
     };
     let stopped = if report.killed.is_empty() {
         "nothing (the game had already exited)".to_string()

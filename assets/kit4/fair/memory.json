@@ -1,8 +1,8 @@
 {
-  "_about": "When the memory watchdog stops a build, so it can't freeze the PC. Read by scripts/memguard.ps1 and universal/fair_mode.py, checked twice a second. All values in MB or seconds. A build that only uses a lot of memory is left alone (dagorhir ran fine on a 32 GB PC with 1.2 GB free); one that is about to use it all is stopped.",
+  "_about": "When the memory watchdog stops a build, so it can't freeze the PC. Read by scripts/memguard.ps1 and universal/fair_mode.py, checked twice a second. All values in MB or seconds. A build that only uses a lot of memory is left alone (dagorhir ran fine on a 32 GB PC with 1.2 GB free); one that is about to use it all is stopped. Free memory can dip under free_low_mb for a few seconds and come back while Windows still has plenty to hand out (qfv, 22 Dec 2026), so only a long dip counts, or a short one with less than commit_left_mb left to hand out.",
   "free_critical_mb": 500,
   "free_low_mb": 1000,
-  "free_low_seconds": 2,
+  "free_low_seconds": 10,
   "falling_below_mb": 4000,
   "falling_look_ahead_seconds": 2,
   "commit_left_mb": 2048

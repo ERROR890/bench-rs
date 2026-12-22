@@ -311,11 +311,13 @@ class MemoryRule:
     def __init__(self, kit_root: Path):
         self.limits = json.loads((fair_dir(kit_root) / "memory.json").read_text(encoding="utf-8"))
         self.recent = []
+        self.recent_left = []
         self.low_for = 0.0
 
     def check(self, free: float, left: float):
         m = self.limits
         self.recent = (self.recent + [free])[-5:]
+        self.recent_left = (self.recent_left + [left])[-5:]
         self.low_for = self.low_for + self.STEP if free < m["free_low_mb"] else 0.0
         if free < m["free_critical_mb"]:
             return f"only {int(free)} MB of memory free"
@@ -326,7 +328,9 @@ class MemoryRule:
                 return f"only {int(free)} MB of memory free and {int(left)} MB left to hand out"
             if len(self.recent) >= 3:
                 per_second = (self.recent[0] - free) / ((len(self.recent) - 1) * self.STEP)
-                if per_second > 0 and free - per_second * m["falling_look_ahead_seconds"] < 0:
+                # A build that uses memory up takes it from what is left to hand out too; a passing dip does not.
+                taken = (self.recent_left[0] - left) / ((len(self.recent_left) - 1) * self.STEP)
+                if per_second > 0 and taken >= per_second / 2 and free - per_second * m["falling_look_ahead_seconds"] < 0:
                     return f"{int(free)} MB of memory free and falling {int(per_second)} MB a second"
         return None
 
