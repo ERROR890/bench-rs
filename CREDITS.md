@@ -16,6 +16,6 @@ Bundled third-party files keep their own licenses, for example Intel PresentMon 
 
 ## Luna Bench contributors
 
-**ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Parts of `src-tauri/src/safeguard.rs` and `src-tauri/src/studio.rs` are translated from that Python app. ScikuVRC's work stays under ScikuVRC's own copyright.
+**ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Dora Bench grew out of that app; its code here is our own.
 
 This repository keeps the Luna Bench work as a few combined commits. The commit by commit history, with each author's changes, is in [ScikuVRC/luna-benchmark-studio](https://github.com/ScikuVRC/luna-benchmark-studio) and [Pepelespooder/luna-benchmark-studio](https://github.com/Pepelespooder/luna-benchmark-studio).

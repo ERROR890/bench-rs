@@ -233,46 +233,6 @@ impl<'a, M: Clone + 'a> From<Toggle<'a, M>> for Element<'a, M> {
     }
 }
 
-pub(crate) struct Check<'a, M> {
-    inner: widget::Checkbox<'a, M>,
-    on: bool,
-    enabled: bool,
-    name: String,
-}
-
-pub(crate) fn check<'a, M: Clone + 'a>(on: bool) -> Check<'a, M> {
-    Check {
-        inner: widget::checkbox(on),
-        on,
-        enabled: false,
-        name: "Checkbox".into(),
-    }
-}
-
-impl<'a, M: Clone + 'a> Check<'a, M> {
-    pub(crate) fn named(mut self, name: impl Into<String>) -> Self {
-        self.name = name.into();
-        self
-    }
-    pub(crate) fn on_toggle(mut self, message: impl Fn(bool) -> M + 'a) -> Self {
-        self.inner = self.inner.on_toggle(message);
-        self.enabled = true;
-        self
-    }
-}
-
-impl<'a, M: Clone + 'a> From<Check<'a, M>> for Element<'a, M> {
-    fn from(check: Check<'a, M>) -> Self {
-        Accessible::new(
-            check.inner,
-            Kind::Toggle(check.on),
-            Some(check.name),
-            check.enabled,
-        )
-        .into()
-    }
-}
-
 pub(crate) struct Slide<'a, M> {
     inner: widget::Slider<'a, f32, M>,
     range: (f32, f32),
@@ -350,10 +310,6 @@ pub(crate) fn field<'a, M: Clone + 'a>(placeholder: &str, value: &str) -> Field<
 impl<'a, M: Clone + 'a> Field<'a, M> {
     pub(crate) fn named(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
-        self
-    }
-    pub(crate) fn id(mut self, id: impl Into<widget::Id>) -> Self {
-        self.inner = self.inner.id(id);
         self
     }
     pub(crate) fn size(mut self, size: impl Into<Pixels>) -> Self {

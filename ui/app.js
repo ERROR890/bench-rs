@@ -26,9 +26,6 @@
   let liveLogLines = [];
   let benchNotice = "";
   let tauriEventsWired = false;
-  let catalogSearchText = "";
-  let catalogFilter = "all";
-  let catalogSelected = new Set();
   let freecam = null; // last freecam_state answer
   let freecamPath = null; // the VIrage folder as typed
   let freecamNotice = ""; // why the last flight did not start or finish
@@ -231,8 +228,6 @@
       },
       add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
       save_build_settings: async (slug, payload) => await tauriInvoke("save_build_settings", { slug, payload }),
-      catalog_rows: async () => await tauriInvoke("list_catalog_rows"),
-      add_catalog_rows: async (slugs, queue) => await tauriInvoke("add_catalog_rows", { slugs, queue }),
       enqueue_build: async (slug) => await tauriInvoke("enqueue_build", { slug }),
       build_build: async (slug) => {
         const res = await tauriInvoke("build_selected_build", { slug });
@@ -701,147 +696,41 @@
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
   }
 
-  function catalogMergedRows() {
-    const catalogRows = Array.isArray(state.catalog) ? state.catalog : [];
+  function renderBuildRows() {
     const builds = Array.isArray(state.builds) ? state.builds : [];
-    const buildBySlug = new Map();
-    for (const card of builds) {
-      const key = String((card && card.slug) || "").toLowerCase();
-      if (key) buildBySlug.set(key, card);
+    if (!builds.length) {
+      return `<tr><td colspan="5" class="empty-state">No builds yet. Use + Add Build and paste a repo URL.</td></tr>`;
     }
-    const used = new Set();
-    const merged = [];
-    for (const row of catalogRows) {
-      const key = String((row && row.slug) || "").toLowerCase();
-      const card = buildBySlug.get(key) || null;
-      if (card) used.add(key);
-      merged.push({ row, card });
-    }
-    for (const card of builds) {
-      const key = String((card && card.slug) || "").toLowerCase();
-      if (key && used.has(key)) continue;
-      merged.push({ row: null, card });
-    }
-    return merged;
-  }
-
-  function catalogFilteredRows() {
-    const query = catalogSearchText.trim().toLowerCase();
-    return catalogMergedRows().filter(({ row, card }) => {
-      const added = Boolean((row && row.added) || card);
-      if (catalogFilter === "added" && !added) return false;
-      if (catalogFilter === "not-added" && added) return false;
-      if (!query) return true;
-      return [row?.slug, row?.name, row?.source, row?.ref, row?.gpu, row?.family,
-        card?.slug, card?.name, card?.revision, card?.path]
-        .some((value) => String(value ?? "").toLowerCase().includes(query));
-    });
-  }
-
-  function renderCatalogRows() {
-    const entries = catalogFilteredRows();
-    if (!entries.length) {
-      return `<tr><td colspan="7" class="empty-state">No builds or catalog entries match this view.</td></tr>`;
-    }
-    return entries.map(({ row, card }) => {
-      const slug = String((card && card.slug) || (row && row.slug) || "");
-      const selectSlug = String((row && row.slug) || slug);
-      const name = (card && card.name) || (row && row.name) || slug;
-      const blocked = Boolean((card && card.blocked) || (row && row.blocked));
-      const blockReason = (card && card.blocked && card.unsafeReason) || (row && row.blocked && row.reason) || "unsafe build";
-      const added = Boolean((row && row.added) || card);
-      const disabled = blocked || added || Boolean(card);
-      const checked = !disabled && catalogSelected.has(selectSlug);
-      const status = blocked ? "Blocked \u00b7 unsafe" : card ? buildStatusFor(card) : (row && row.added ? "Added" : "Available");
-      const statusTip = blocked ? `Why blocked: ${blockReason}` : "";
-      let statusHtml;
-      if (blocked) {
-        statusHtml = `<span class="status-dot blocked"></span><span class="status-label" title="${esc(statusTip)}">Blocked \u00b7 unsafe</span>`;
-      } else if (card) {
-        statusHtml = `<span class="status-dot ${buildDotClassFor(card)}"></span><span class="status-label">${esc(status)}</span>`;
-      } else if (row && row.added) {
-        statusHtml = `<span class="status-dot installed"></span><span class="status-label">Added</span>`;
-      } else {
-        statusHtml = `<span class="status-label catalog-available">Available</span>`;
-      }
-      const source = (row && row.source) || "";
-      const path = card && card.path && card.path !== "not built yet" && card.path !== "not installed" ? card.path : "";
-      const sourceMain = source || path || "-";
-      const pathMeta = source && path ? `<div class="build-meta catalog-path-meta" title="${esc(path)}">${esc(path)}</div>` : "";
-      const ref = (row && row.ref) || (card && card.revision) || "latest";
-      const gpu = (row && row.gpu) || "?";
-      let actionsHtml;
-      if (card) {
-        const canRun = !blocked && buildHasExe(card);
-        const needsRepair = Boolean(card.needsLauncherRepair);
-        const actionButtons = blocked
-          ? `<button class="btn btn-sm row-build" disabled title="${esc(statusTip)}">Build</button><button class="btn btn-sm row-run" disabled title="${esc(statusTip)}">Run</button><button class="btn btn-sm row-action" disabled title="${esc(statusTip)}">Queue</button>`
-          : `${needsRepair ? `<button class="btn btn-sm row-repair" data-build-repair="${esc(card.slug)}" title="Rebuild ${esc(name)} with the native mod hook so this kit can run its linked game copy">Repair launcher</button>` : ""}
-          ${!canRun ? `<button class="btn btn-sm row-build" data-build-build="${esc(card.slug)}">Build</button>` : ""}
-          ${canRun ? `<button class="btn btn-sm row-run" data-build-run="${esc(card.slug)}">Run</button>` : ""}
-          ${!card.queued && canRun ? `<button class="btn btn-sm row-action" data-build-queue="${esc(card.slug)}">Queue</button>` : ""}`;
-        actionsHtml = `<div class="row-actions">${actionButtons}
-          <button class="icon-btn" data-build-open="${esc(card.slug)}" ${card.folder ? `title="Open Folder: ${esc(card.folder)}" aria-label="Open Folder"` : `disabled title="Build folder not created yet" aria-label="Build folder not created yet" aria-disabled="true"`}>
+    return builds.map((card) => {
+      const slug = esc(card.slug);
+      const name = card.name || card.slug;
+      const blocked = Boolean(card.blocked);
+      const statusTip = blocked ? `Why blocked: ${card.unsafeReason || "unsafe build"}` : "";
+      const statusHtml = blocked
+        ? `<span class="status-dot blocked"></span><span class="status-label" title="${esc(statusTip)}">Blocked \u00b7 unsafe</span>`
+        : `<span class="status-dot ${buildDotClassFor(card)}"></span><span class="status-label">${esc(buildStatusFor(card))}</span>`;
+      const path = card.path && card.path !== "not built yet" && card.path !== "not installed" ? card.path : "";
+      const sourceMain = card.source || path || "-";
+      const pathMeta = card.source && path ? `<div class="build-meta builds-path-meta" title="${esc(path)}">${esc(path)}</div>` : "";
+      const canRun = !blocked && buildHasExe(card);
+      const actionButtons = blocked
+        ? ["Build", "Run", "Queue"].map((label) => `<button class="btn btn-sm" disabled title="${esc(statusTip)}">${label}</button>`).join("")
+        : `${card.needsLauncherRepair ? `<button class="btn btn-sm row-repair" data-build-repair="${slug}" title="Rebuild ${esc(name)} with the native mod hook so this kit can run its linked game copy">Repair launcher</button>` : ""}
+          ${canRun ? `<button class="btn btn-sm row-run" data-build-run="${slug}">Run</button>` : `<button class="btn btn-sm row-build" data-build-build="${slug}">Build</button>`}
+          ${!card.queued && canRun ? `<button class="btn btn-sm row-action" data-build-queue="${slug}">Queue</button>` : ""}`;
+      return `<tr class="build-row ${blocked ? "blocked-row" : ""} ${selectedBuildSlug === card.slug ? "selected" : ""}" data-build-row="${slug}">
+        <td class="build-name-cell"><strong>${esc(name)}</strong><div class="build-meta">${slug}${card.local ? " \u00b7 Local" : ""}</div></td>
+        <td class="builds-source-cell"><span class="mono path-text" title="${esc(sourceMain)}">${esc(sourceMain)}</span>${pathMeta}</td>
+        <td><span class="ref-pill mono">${esc(card.revision || "latest")}</span></td>
+        <td>${statusHtml}</td>
+        <td class="builds-actions-cell"><div class="row-actions">${actionButtons}
+          <button class="icon-btn" data-build-open="${slug}" ${card.folder ? `title="Open Folder: ${esc(card.folder)}" aria-label="Open Folder"` : `disabled title="Build folder not created yet" aria-label="Build folder not created yet" aria-disabled="true"`}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
           </button>
-          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${esc(card.slug)}" title="Delete build entry">Delete</button>
-        </div>`;
-      } else if (row && row.added) {
-        actionsHtml = `<div class="row-actions"><button class="btn btn-sm btn-danger row-delete" data-build-delete="${esc(selectSlug)}" title="Delete build entry">Delete</button></div>`;
-      } else {
-        actionsHtml = `<span class="build-meta">-</span>`;
-      }
-      const rowSelected = Boolean((card && selectedBuildSlug === card.slug) || checked);
-      const title = disabled ? esc(blocked ? blockReason : (card ? "Installed or added build" : "Already added")) : "Select build";
-      return `<tr class="build-row catalog-row ${blocked ? "blocked-row" : ""} ${rowSelected ? "selected" : ""}" data-catalog-row="${esc(selectSlug)}"${card ? ` data-build-row="${esc(card.slug)}"` : ""}>
-        <td class="catalog-check-cell"><input type="checkbox" class="catalog-check" data-catalog-select="${esc(selectSlug)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""} title="${title}" /></td>
-        <td class="build-name-cell"><strong>${esc(name)}</strong><div class="build-meta">${esc(slug)}${card && card.local ? " \u00b7 Local" : ""}</div></td>
-        <td class="catalog-source-cell"><span class="mono path-text" title="${esc(sourceMain)}">${esc(sourceMain)}</span>${pathMeta}</td>
-        <td><span class="ref-pill mono">${esc(ref)}</span></td>
-        <td>${esc(gpu)}</td>
-        <td>${statusHtml}</td>
-        <td class="catalog-actions-cell">${actionsHtml}</td>
+          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${slug}" title="Delete build entry">Delete</button>
+        </div></td>
       </tr>`;
     }).join("");
-  }
-
-  function updateCatalogRows() {
-    const body = $("#catalogBody");
-    if (body) body.innerHTML = renderCatalogRows();
-    const count = $("#catalogCount");
-    if (count) count.textContent = `${catalogFilteredRows().length}/${catalogMergedRows().length}`;
-  }
-
-  async function addCatalogSelected(queue) {
-    const slugs = Array.from(catalogSelected);
-    if (!slugs.length) {
-      toast("Select at least one catalog build first");
-      return;
-    }
-    const result = await call("add_catalog_rows", slugs, Boolean(queue));
-    if (result && result.ok) {
-      catalogSelected.clear();
-      if (current === "builds") renderView();
-    }
-  }
-
-  async function refreshCatalog() {
-    const bridge = api();
-    if (!bridge || typeof bridge.catalog_rows !== "function") return;
-    try {
-      const res = await bridge.catalog_rows();
-      if (res && res.ok) {
-        if (!state) state = {};
-        state.catalog = res.rows || res.catalog || [];
-        catalogSelected.clear();
-        if (current === "builds") renderView();
-        toast("Catalog refreshed");
-      } else if (res && res.message) {
-        toast(res.message);
-      }
-    } catch (err) {
-      toast(String(err && err.message ? err.message : err));
-    }
   }
 
   function nvidiaHeapSelectValue(raw) {
@@ -866,7 +755,7 @@
     const card = selectedBuildCardForConfig();
     const heapValue = nvidiaHeapSelectValue(card ? card.nvidia_heap_mb : null);
     const target = card ? (card.name || card.slug) : "No build selected";
-    const targetMeta = card ? card.slug : "Select an added build row in the catalog.";
+    const targetMeta = card ? card.slug : "Select a build in the list.";
     return `<div class="build-config-head">
         <h2>Build Configuration</h2>
         <span class="build-config-target" title="${esc(targetMeta)}">${esc(target)}</span>
@@ -912,34 +801,21 @@
   }
 
   function renderBuilds() {
-    const total = catalogMergedRows().length;
     return `<div class="view builds-view">
       <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && PERM_BLOCK_RE.test(benchNotice) ? ` ${permFixButtonHtml(benchNotice)}` : ""}</div>
       <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
-      <div class="glass-card catalog-card" id="catalogPanel">
-        <div class="builds-head catalog-head">
-          <h2>Build Catalog</h2><span class="build-count" id="catalogCount">${catalogFilteredRows().length}/${total}</span>
-          <div class="catalog-controls">
-            <input id="catalogSearch" class="catalog-search" type="search" placeholder="Search builds and catalog" value="${esc(catalogSearchText)}" aria-label="Search builds and catalog" />
-            <div class="select-wrap catalog-filter-wrap">
-              <select id="catalogFilter" aria-label="Filter catalog">
-                <option value="all" ${catalogFilter === "all" ? "selected" : ""}>All</option>
-                <option value="not-added" ${catalogFilter === "not-added" ? "selected" : ""}>Not added</option>
-                <option value="added" ${catalogFilter === "added" ? "selected" : ""}>Added</option>
-              </select>
-              <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            </div>
-            <button class="btn btn-sm" id="catalogRefresh">Refresh</button>
+      <div class="glass-card builds-list-card">
+        <div class="builds-list-head">
+          <h2>Builds</h2><span class="build-count">${(state.builds || []).length}</span>
+          <div class="builds-list-controls">
             <button class="btn btn-sm btn-primary" id="openAddBuild">+ Add Build</button>
             <button class="btn btn-sm" id="importLocalBuild">Import Local</button>
-            <button class="btn btn-sm" id="catalogAddSelected">Add selected</button>
-            <button class="btn btn-sm" id="catalogAddQueueSelected">Add &amp; queue selected</button>
           </div>
         </div>
-        <div class="table-wrap catalog-table-wrap" id="catalogTableWrap">
-          <table class="build-table catalog-table">
-            <thead><tr><th></th><th>Build</th><th>Source / Path</th><th>Ref</th><th>GPU</th><th>Status</th><th>Actions</th></tr></thead>
-            <tbody id="catalogBody">${renderCatalogRows()}</tbody>
+        <div class="table-wrap builds-list-wrap">
+          <table class="build-table builds-list">
+            <thead><tr><th>Build</th><th>Source / Path</th><th>Ref</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>${renderBuildRows()}</tbody>
           </table>
         </div>
       </div>
@@ -1022,45 +898,12 @@
         const result = await call("delete_build", slug);
         if (result && result.ok) {
           if (selectedBuildSlug === slug) selectedBuildSlug = null;
-          catalogSelected.delete(slug);
           await refreshState();
-          if (typeof refreshCatalog === "function") await refreshCatalog();
         }
       };
     });
-    wireCatalog();
     const consoleEl = $("#liveConsole");
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
-  }
-
-  function wireCatalog() {
-    const search = $("#catalogSearch");
-    if (search) search.oninput = () => { catalogSearchText = search.value; updateCatalogRows(); };
-    const filter = $("#catalogFilter");
-    if (filter) filter.onchange = () => { catalogFilter = filter.value; updateCatalogRows(); };
-    const wrap = $("#catalogTableWrap");
-    if (wrap) {
-      const syncSelection = () => {
-        $$(".catalog-check", wrap).forEach((box) => {
-          const row = box.closest("tr");
-          const selected = box.checked && !box.disabled;
-          if (row) row.classList.toggle("selected", selected);
-        });
-      };
-      wrap.onchange = (event) => {
-        const box = event.target && event.target.closest("[data-catalog-select]");
-        if (!box || box.disabled) return;
-        const slug = box.dataset.catalogSelect;
-        if (box.checked) catalogSelected.add(slug); else catalogSelected.delete(slug);
-        syncSelection();
-      };
-    }
-    const refresh = $("#catalogRefresh");
-    if (refresh) refresh.onclick = () => refreshCatalog();
-    const add = $("#catalogAddSelected");
-    if (add) add.onclick = () => addCatalogSelected(false);
-    const addQueue = $("#catalogAddQueueSelected");
-    if (addQueue) addQueue.onclick = () => addCatalogSelected(true);
   }
 
   function renderQueueCard() {
@@ -1077,7 +920,7 @@
         <tbody>${body}</tbody>
       </table></div>` : `<div class="queue-empty">
         <div class="queue-empty-title">Run queue is empty</div>
-        <div class="queue-empty-copy">Add builds from the catalog or paste a repo URL to get started.</div>
+        <div class="queue-empty-copy">Paste a repo URL to add a build.</div>
         <div class="queue-empty-actions">
           <button class="btn btn-sm" id="queueOpenBuilds">Open Builds</button>
           <button class="btn btn-sm btn-primary" id="queueAddBuild">+ Add build</button>

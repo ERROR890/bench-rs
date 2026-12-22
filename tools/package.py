@@ -46,8 +46,7 @@ def build_release(exe, outdir):
     cargo = (REPO / "src-tauri" / "Cargo.toml").read_text("utf-8")
     version = re.search(r'(?m)^version = "([^"]+)"', cargo).group(1)
     top = "Dora Bench"
-    entries = [(exe, f"{top}/Dora-Bench.exe"), (REPO / "LICENSE", f"{top}/LICENSE"),
-               (ASSETS / "activity-builds.json", f"{top}/activity-builds.json")]
+    entries = [(exe, f"{top}/Dora-Bench.exe"), (REPO / "LICENSE", f"{top}/LICENSE")]
     for kit in KITS:
         entries += [(path, f"{top}/{kit}/{rel}") for path, rel in kit_files(kit)]
     # The native window loads its themes and artwork from disk.

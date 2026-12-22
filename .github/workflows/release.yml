@@ -148,9 +148,9 @@ jobs:
         run: |
           mkdir -p package dist
           cp target/release/bench-studio package/dora-bench
-          # Upstream's layout: the kits and catalog sit next to the program.
+          # Upstream's layout: the kits sit next to the program.
           mkdir -p package/assets
-          cp -r assets/kit4 assets/kit3 assets/activity-builds.json package/
+          cp -r assets/kit4 assets/kit3 package/
           cp -r assets/themes assets/*.png package/assets/
           cp LICENSE CREDITS.md THIRD_PARTY.md package/
           tar -czf "dist/Dora-Bench-$VERSION-linux-x86_64.tar.gz" -C package .
