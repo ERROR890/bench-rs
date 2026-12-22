@@ -11,3 +11,14 @@ __pycache__/
 /.venv/
 /ui/studio-art/
 /docs/coding-standards.md
+# Run data and local work folders
+.orch/
+logs/
+out/
+failed_runs/
+zips/
+cache/
+saves/
+results/
+gamelogs/
+studio-logs/
