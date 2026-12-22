@@ -372,11 +372,7 @@
       if (result && result.ok === false) {
         const message = result.message || "Action failed";
         toast(message);
-        if (current === "benchmarks") {
-          benchNotice = message;
-          const notice = $("#benchInlineNotice");
-          if (notice) { notice.textContent = message; notice.classList.remove("hidden"); }
-        }
+        if (current === "benchmarks" || PERM_BLOCK_RE.test(message)) showBenchNotice(message);
         return result;
       }
       if (result && result.state) {
@@ -389,7 +385,9 @@
       if (result && result.message && result.ok !== false) toast(result.message);
       return result;
     } catch (err) {
-      toast(String(err && err.message ? err.message : err));
+      const message = String(err && err.message ? err.message : err);
+      toast(message);
+      if (PERM_BLOCK_RE.test(message)) showBenchNotice(message);
       return null;
     }
   }
@@ -418,8 +416,14 @@
   // data attribute so the elevated reset repairs exactly what the message names.
   function permFixButtonHtml(text) {
     const paths = blockedPathsFromText(text);
+    if (paths.some((path) => /^[a-z]:[\\/]*$/i.test(path))) return ""; // never offer it for a whole drive
     const data = paths.length ? ` data-fix-perms-paths="${esc(JSON.stringify(paths))}"` : "";
     return `<button class="btn btn-sm btn-primary" data-fix-perms="1"${data}>Fix Permissions (Admin)</button>`;
+  }
+
+  // The text of the yellow banner, with the repair button when the message is about access.
+  function noticeHtml(text) {
+    return `${esc(text)}${text && PERM_BLOCK_RE.test(text) ? ` ${permFixButtonHtml(text)}` : ""}`;
   }
 
   // Runs the elevated permission reset for kit folders a non-elevated run cannot write
@@ -514,7 +518,7 @@
     benchNotice = message || "";
     const el = $("#benchInlineNotice");
     if (el) {
-      el.textContent = benchNotice;
+      el.innerHTML = noticeHtml(benchNotice);
       el.classList.toggle("hidden", !benchNotice);
     }
   }
@@ -613,7 +617,7 @@
     return `<div class="view benchmarks-view">
       ${renderHardwareStrip()}
       ${renderRunSetupBar()}
-      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && PERM_BLOCK_RE.test(benchNotice) ? ` ${permFixButtonHtml(benchNotice)}` : ""}</div>
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
         <span class="state" id="liveState">IDLE</span>
@@ -802,7 +806,7 @@
 
   function renderBuilds() {
     return `<div class="view builds-view">
-      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}${benchNotice && PERM_BLOCK_RE.test(benchNotice) ? ` ${permFixButtonHtml(benchNotice)}` : ""}</div>
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
       <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
       <div class="glass-card builds-list-card">
         <div class="builds-list-head">
@@ -1751,7 +1755,7 @@
     if (!builds.some((card) => card.slug === freecamForm.slug)) {
       freecamForm.slug = (builds.find((card) => card.slug === selectedBuildSlug) || builds[0] || {}).slug || "";
     }
-    const toolNote = tool.ok ? `VIrage ${tool.version || ""} found.${tool.verified ? "" : " Freecam was made for version 0.7.3, so this copy may behave differently."}`
+    const toolNote = tool.ok ? `VIrage ${tool.version || ""} ${tool.bundled ? "comes with Dora" : "found"}.${tool.verified ? "" : " Freecam was made for version 0.7.3, so this copy may behave differently."}`
       : tool.message || "Freecam needs VIrage, a separate tool. Download it yourself, unpack it, then enter its folder here.";
     const running = Boolean(state.live?.running);
     const ready = tool.ok && freecamForm.slug && !running;
@@ -1762,7 +1766,7 @@
         <div class="freecam-form">
           <label class="field-label" for="freecamPath">VIrage folder</label>
           <div class="freecam-tool">
-            <input type="text" id="freecamPath" value="${esc(freecamPath || "")}" placeholder="Folder with virage.exe" spellcheck="false" />
+            <input type="text" id="freecamPath" value="${esc(freecamPath || "")}" placeholder="${tool.bundled ? "Bundled VIrage, or enter another folder" : "Folder with virage.exe"}" spellcheck="false" />
             <button class="btn btn-sm" id="freecamSave">Save</button>
           </div>
           <span></span><div class="hint ${tool.ok ? "" : "freecam-warn"}">${esc(freecam ? toolNote : "Loading...")}</div>
@@ -2206,6 +2210,7 @@
       state = await api().get_state();
       renderAll();
       setStatus(state.status || "Ready");
+      if (state.load_error) { toast(state.load_error); showBenchNotice(state.load_error); }
     } catch (err) {
       setStatus("Load error: " + String(err));
     }

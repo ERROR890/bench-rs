@@ -14,6 +14,14 @@ Both kits include Intel PresentMon 2.6.1, copyright (C) 2017-2024 Intel Corporat
 The MIT license and disclaimer accompany [Kit4](assets/kit4/tools/PresentMon-LICENSE.txt)
 and [Kit3](assets/kit3/tools/PresentMon-LICENSE.txt) and are in both ZIPs.
 
+## VIrage
+
+The Windows release holds the official [VIrage 0.7.3](https://github.com/VIrage-bench/VIrage/releases/tag/v0.7.3)
+by The VIrage Team, unchanged, in the `virage` folder. It is a separate program under GPL-3.0-or-later.
+Its licenses are in `virage/licenses`, and its sources are attached to each release as `virage-v0.7.3-source.zip`.
+Its addresses of the game's script functions come from the GTA VI NativeDB of
+[ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
+
 ## Rust packages
 
 Direct dependencies include iced and rfd (MIT), image, serde, serde_json,

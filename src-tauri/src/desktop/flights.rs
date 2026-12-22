@@ -23,7 +23,7 @@ impl Studio {
         let tool=&f.data["tool"];
         let choices:Vec<_>=self.data["builds"].as_array().into_iter().flatten().filter_map(|card|card["slug"].as_str().map(String::from)).collect();
         let installed=tool["ok"]==true;
-        let status=if installed {format!("VIrage {}  ·  {}  ·  {}",show(tool.get("version")),if tool["verified"]==true {"Verified"} else {"Unverified"},show(tool.get("path")))} else {tool["message"].as_str().filter(|s|!s.is_empty()).unwrap_or("Choose the folder containing virage.exe.").into()};
+        let status=if installed {format!("VIrage {}  ·  {}  ·  {}",show(tool.get("version")),if tool["verified"]==true {"Verified"} else {"Unverified"},if tool["bundled"]==true {"Comes with Dora".into()} else {show(tool.get("path"))})} else {tool["message"].as_str().filter(|s|!s.is_empty()).unwrap_or("Choose the folder containing virage.exe.").into()};
         let running=self.data["live"]["running"]==true;
         let start=installed && !running && f.slug.as_ref().is_some_and(|s|choices.contains(s)) && f.cap.parse::<u32>().is_ok_and(|n|(1..=1000).contains(&n));
         let setup=column![

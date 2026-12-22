@@ -113,8 +113,16 @@ jobs:
           export RUSTFLAGS="--remap-path-prefix $USERPROFILE\\.cargo=cargo"
           cargo build --release --locked -p bench-studio
 
+      # tools/package.py checks both files against their known SHA-256.
+      - name: Get VIrage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.7.3 -R VIrage-bench/VIrage -D artifacts -p 'virage-v0.7.3-*.zip'
+
       - name: Package
-        run: python tools/package.py release target/release/bench-studio.exe dist
+        run: |
+          python tools/package.py release target/release/bench-studio.exe dist
+          cp artifacts/virage-v0.7.3-source.zip dist/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -183,7 +191,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          (cd dist && sha256sum Dora-Bench-* > SHA256SUMS.txt)
+          (cd dist && sha256sum Dora-Bench-* virage-* > SHA256SUMS.txt)
           : > notes.md
           if [ -f "docs/releases/$TAG.md" ]; then
             cat "docs/releases/$TAG.md" > notes.md

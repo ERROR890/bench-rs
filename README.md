@@ -92,11 +92,10 @@ Permissions (Admin)** requests elevation to repair kit folders.
 
 ## Freecam
 
-Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate GPL-3.0 tool. Dora does not contain or download it.
+Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains the official VIrage 0.7.3, unchanged, in the `virage` folder. Dora never downloads it.
 
-1. Download `virage-v0.7.3-win-x64.zip` from the VIrage releases page and unpack it.
-2. In Dora, open **Freecam**, choose **Choose VIrage folder** and pick that folder.
-3. Choose a build that is already built, the console settings and the frame rate cap, then press **Start flight**.
+1. Keep the `virage` folder beside `Dora-Bench.exe` and open **Freecam**. To use another copy of VIrage, press **Choose VIrage folder** and pick its folder.
+2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start flight**.
 
 Dora clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results and logs are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
 

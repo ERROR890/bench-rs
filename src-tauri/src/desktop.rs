@@ -491,9 +491,9 @@ impl Studio {
             backend,
             host,
             events,
+            status: data[crate::LOAD_ERROR].as_str().unwrap_or("Ready").into(),
             data,
             page: Page::Benchmarks,
-            status: "Ready".into(),
             status_seen: ("Ready".into(), Instant::now()),
             graph_cache: Mutex::new(None),
             logs: Vec::new(),
@@ -694,7 +694,8 @@ impl Studio {
     fn reload(&mut self) {
         let previous_art_context = self.art_context();
         self.data = crate::load_project_state(&self.backend);
-        if let Some(status) = self.data["status"].as_str() {
+        let status = self.data[crate::LOAD_ERROR].as_str().or(self.data["status"].as_str());
+        if let Some(status) = status {
             self.status = status.to_string();
         }
         self.sync_settings();

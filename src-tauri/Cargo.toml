@@ -1,6 +1,6 @@
 [package]
 name = "bench-studio"
-version = "0.1.2-rc12"
+version = "0.1.2-rc15"
 license = "GPL-3.0-only"
 description = "Bench Studio desktop shell"
 edition = "2021"

@@ -314,11 +314,26 @@ fn last_fps(log: &str) -> Option<String> {
     })
 }
 
+/// The VIrage that comes with Dora: the `virage` folder beside its program. `None` when it is not there.
+fn bundled_tool(program: Option<&Path>) -> Option<PathBuf> {
+    let folder = program?.parent()?.join("virage");
+    folder.join("virage.exe").is_file().then_some(folder)
+}
+
+/// The VIrage to fly with: the folder the user chose, or else the one that comes with Dora.
+fn tool_folder(project: &Value, program: Option<&Path>) -> Option<PathBuf> {
+    let chosen = text(project, "freecam_tool").trim();
+    if chosen.is_empty() { bundled_tool(program) } else { Some(PathBuf::from(chosen)) }
+}
+
 fn tool_state(project: &Value) -> Value {
     let path = text(project, "freecam_tool");
-    if path.is_empty() { return json!({"path": "", "ok": false, "message": ""}); }
-    match freecam::find_tool(Path::new(path)) {
-        Ok(tool) => json!({"path": path, "ok": true, "version": tool.version, "verified": tool.verified}),
+    let Some(folder) = tool_folder(project, std::env::current_exe().ok().as_deref()) else {
+        return json!({"path": "", "ok": false, "message": ""});
+    };
+    match freecam::find_tool(&folder) {
+        Ok(tool) => json!({"path": path, "ok": true, "version": tool.version, "verified": tool.verified,
+            "bundled": path.trim().is_empty()}),
         Err(message) => json!({"path": path, "ok": false, "message": message}),
     }
 }
@@ -335,7 +350,10 @@ pub(crate) async fn freecam_state() -> Value {
 
 pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
     let path = path.trim().trim_matches('"').to_string();
-    if let Err(message) = freecam::find_tool(Path::new(&path)) { return Ok(json!({"ok": false, "message": message})); }
+    let back_to_bundled = path.is_empty() && bundled_tool(std::env::current_exe().ok().as_deref()).is_some();
+    if back_to_bundled {
+        // An empty field means the VIrage that comes with Dora.
+    } else if let Err(message) = freecam::find_tool(Path::new(&path)) { return Ok(json!({"ok": false, "message": message})); }
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["freecam_tool"] = json!(path);
@@ -400,8 +418,9 @@ fn prepare(app: Host, state: AppStateParts, slug: String, fps_cap: u32, skip_war
         .map(|card| text(card, "name").to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| slug.clone());
     let source = build_source_for(project, &item, &slug);
     if let Some(reason) = blocked_build_reason(&slug, &name, &source) { return Err(reason); }
-    if text(project, "freecam_tool").is_empty() { return Err("Choose the folder with virage.exe first.".into()); }
-    let tool = freecam::find_tool(Path::new(text(project, "freecam_tool")))?;
+    let tool = tool_folder(project, std::env::current_exe().ok().as_deref())
+        .ok_or("Choose the folder with virage.exe first.")?;
+    let tool = freecam::find_tool(&tool)?;
     let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
     if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
     let game_exe = PathBuf::from(text(project, "game"));
@@ -446,6 +465,19 @@ fn made_by_kit(exe: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_virage_goes_before_the_bundled_one() {
+        let dir = build_repairs::ScratchFolder::new("virage").unwrap();
+        let dora = dir.0.join("Dora-Bench.exe");
+        let folder = |project: Value| tool_folder(&project, Some(&dora));
+        assert_eq!(folder(json!({})), None);
+        fs::create_dir(dir.0.join("virage")).unwrap();
+        assert_eq!(folder(json!({})), None, "an empty folder is no VIrage");
+        fs::write(dir.0.join("virage/virage.exe"), "MZ").unwrap();
+        assert_eq!(folder(json!({"freecam_tool": " "})), Some(dir.0.join("virage")));
+        assert_eq!(folder(json!({"freecam_tool": "D:/own"})), Some(PathBuf::from("D:/own")));
+    }
 
     #[test]
     fn kit_built_engines_are_not_taken_for_launchers() {

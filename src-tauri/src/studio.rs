@@ -30,6 +30,7 @@ mod memguard;
 mod paths;
 mod receipt;
 mod saved_paths;
+mod session_user;
 mod setup_script;
 
 #[derive(Default, Clone)]
@@ -88,9 +89,16 @@ struct FinishedRun {
     elevated_handoff: Option<String>,
 }
 
+/// The user's local data folder. It stays the same when Dora runs elevated under another account.
+fn local_app_data() -> Option<PathBuf> {
+    session_user::behind_elevation()
+        .map(|user| user.local_app_data.clone())
+        .or_else(|| std::env::var("LOCALAPPDATA").ok().map(PathBuf::from))
+}
+
 fn app_data_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local).join("Benchmark Studio");
+    if let Some(local) = local_app_data() {
+        return local.join("Benchmark Studio");
     }
     if let Ok(home) = std::env::var("HOME") {
         return PathBuf::from(home).join(".local/share/benchmark-studio");
@@ -724,10 +732,22 @@ fn default_standard_root() -> PathBuf {
     standard_kit_next_to_exe().unwrap_or_else(|| app_data_dir().join("kits").join(STANDARD_KIT_DIR))
 }
 
+/// Set in a state that stands in for saved settings Dora could not read. Such a state is never saved.
+const LOAD_ERROR: &str = "load_error";
+
 fn read_state() -> Value {
-    let path = state_path();
-    if let Ok(text) = fs::read_to_string(&path) {
-        if let Some(mut state) = parse_saved_state(&text) {
+    read_state_from(&state_path())
+}
+
+fn read_state_from(path: &Path) -> Value {
+    let text = fs::read(path);
+    let load_error = text
+        .as_ref()
+        .err()
+        .filter(|err| err.kind() != std::io::ErrorKind::NotFound)
+        .map(|err| settings_blocked_message(path, err));
+    if let Ok(text) = text {
+        if let Some(mut state) = parse_saved_state(&String::from_utf8_lossy(&text)) {
             if state
                 .get("projects")
                 .and_then(|v| v.as_array())
@@ -745,8 +765,10 @@ fn read_state() -> Value {
                 return state;
             }
         }
+        // The next save replaces this file, so keep what was in it.
+        let _ = fs::write(path.with_extension("json.broken"), &text);
     }
-    json!({
+    let mut state = json!({
         "active": 0,
         "projects": [{
             "name": "Standard Kit",
@@ -767,7 +789,25 @@ fn read_state() -> Value {
             "build_registry": {}
         }],
         "theme": "Nova Blue"
-    })
+    });
+    if let Some(message) = load_error {
+        state[LOAD_ERROR] = json!(message);
+    }
+    state
+}
+
+/// Names the folder the way the other write checks do, so the page can offer the permission repair for it.
+fn settings_blocked_message(path: &Path, err: &std::io::Error) -> String {
+    let folder = path.parent().unwrap_or(path);
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        format!("STOP: cannot write to {} (needed for Dora's saved settings): {}. Your saved settings were not changed. Click Fix Permissions (Admin), then try again.", display_path(folder), err)
+    } else {
+        format!(
+            "Dora could not use its saved settings in {}: {}. They were not changed.",
+            display_path(path),
+            err
+        )
+    }
 }
 
 fn state_for_save(state: &Value) -> Value {
@@ -786,14 +826,21 @@ fn state_for_save(state: &Value) -> Value {
 }
 
 fn write_state(state: &Value) -> Result<(), String> {
-    let path = state_path();
+    write_state_to(&state_path(), state)
+}
+
+fn write_state_to(path: &Path, state: &Value) -> Result<(), String> {
+    if let Some(message) = state.get(LOAD_ERROR).and_then(|v| v.as_str()) {
+        return Err(message.to_string());
+    }
+    let blocked = |err: std::io::Error| settings_blocked_message(path, &err);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent).map_err(blocked)?;
     }
     let text = serde_json::to_string_pretty(&state_for_save(state)).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    fs::write(&tmp, text).map_err(blocked)?;
+    fs::rename(&tmp, path).map_err(blocked)?;
     Ok(())
 }
 
@@ -836,8 +883,10 @@ fn standard_kit_in(dir: &Path) -> Option<PathBuf> {
     kit.join("Start-Bench.ps1").is_file().then_some(kit)
 }
 
-const RUN_GROWTH_LIMIT_GB: f64 = 20.0;
+const RUN_GROWTH_LIMIT_GB: f64 = 40.0;
 const RUN_MIN_FREE_GB: f64 = 5.0;
+/// Set when the disk guard limit was saved by a version whose default is 40 GB.
+const DISK_GUARD_CHOSEN: &str = "disk_guard_chosen";
 const RUN_GUARD_INTERVAL: Duration = Duration::from_secs(15);
 const RUN_GUARD_MAX_HOURS: u64 = 72;
 const BLOCKED_BUILD_REPO: &str = "https://github.com/imtaneax/victory-rtx3050-4gb";
@@ -1110,12 +1159,19 @@ fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool, String> {
 }
 
 fn project_disk_guard_gb(project: &Value) -> f64 {
+    // Settings always saved this value too, so a 20 without the mark is the default of rc13 and earlier.
+    const OLD_DEFAULT_GB: f64 = 20.0;
+    let chosen = project
+        .get(DISK_GUARD_CHOSEN)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     project
         .get("disk_guard_gb")
         .and_then(|v| {
             v.as_f64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         })
+        .filter(|limit| chosen || *limit != OLD_DEFAULT_GB)
         .unwrap_or(RUN_GROWTH_LIMIT_GB)
         .clamp(1.0, 1000.0)
 }
@@ -1649,9 +1705,16 @@ fn log_permission_reset_warning(message: impl AsRef<str>) {
     eprintln!("[permission-reset] Warning: {}", message.as_ref());
 }
 
+/// The account that must be able to write to the kit folders: the user's own, also when Dora runs under another one.
+fn current_user_account() -> Option<String> {
+    session_user::behind_elevation()
+        .map(|user| user.account.clone())
+        .or_else(own_account)
+}
+
 /// The account this process runs as, as USERDOMAIN\USERNAME (or USERNAME when no domain
 /// is set), so icacls grant lines can name the interactive user.
-fn current_user_account() -> Option<String> {
+fn own_account() -> Option<String> {
     std::env::var("USERDOMAIN")
         .ok()
         .map(|domain| domain.trim().to_string())
@@ -1680,7 +1743,7 @@ fn current_user_account() -> Option<String> {
 fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let existing: Vec<String> = paths
         .iter()
-        .filter(|path| path.exists())
+        .filter(|path| path.exists() && may_repair_permissions(path))
         .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
         .collect();
     if existing.is_empty() {
@@ -1691,6 +1754,41 @@ fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> Str
         existing.join(","),
         elevated_repair_grant_line(account)
     )
+}
+
+/// Whether a permission reset may run on this folder. It changes the owner and the rights of everything below,
+/// so it must never reach a whole drive, Windows, the installed programs or all user folders.
+fn may_repair_permissions(folder: &Path) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    // A folder that denies everything cannot be resolved itself, but the one above it can.
+    let resolved = real(folder).or_else(|| Some(real(folder.parent()?)?.join(folder.file_name()?)));
+    let Some(folder) = resolved.filter(|folder| folder.parent().is_some()) else {
+        return false;
+    };
+    let known = |names: &[&str]| -> Vec<PathBuf> {
+        names
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|path| real(Path::new(&path)))
+            .collect()
+    };
+    let system = known(&[
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+    ]);
+    let shared = known(&[
+        "ProgramData",
+        "PUBLIC",
+        "USERPROFILE",
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+    ]);
+    !system.iter().any(|system| folder.starts_with(system))
+        && !shared.iter().any(|shared| shared.starts_with(&folder))
 }
 
 fn reset_kit_permissions(paths: &[PathBuf]) {
@@ -1745,7 +1843,19 @@ fn permission_repair_targets() -> Vec<PathBuf> {
         true,
         &app_data_dir().join("kits").join(ALTERNATE_KIT_DIR),
     ));
+    // The button names no folder, so add these when they are the locked ones.
+    targets.extend(locked_folders(&[standard, work_dir(project), app_data_dir()]));
     targets
+}
+
+/// The folders of these that deny access and that a permission repair may change.
+fn locked_folders(folders: &[PathBuf]) -> Vec<PathBuf> {
+    folders
+        .iter()
+        .filter_map(|folder| probe_folder_writable_detailed(folder, "the repair").err())
+        .filter(|blocked| blocked.permission_denied)
+        .map(|blocked| blocked.path)
+        .collect()
 }
 
 /// Base64 of the UTF-16LE encoding `powershell -EncodedCommand` expects, so the repair
@@ -1820,6 +1930,12 @@ fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
 }
 
 fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
+    if let Some(path) = paths.iter().find(|path| !may_repair_permissions(path)) {
+        return Err(format!(
+            "Dora does not change permissions on {}, because that would also change files that are not part of a kit. Choose another folder in Settings.",
+            display_path(path)
+        ));
+    }
     // The grant must name the interactive user's account, not the elevated window's
     // account, so it is captured from this non-elevated process before elevating.
     let account = current_user_account();
@@ -1854,8 +1970,7 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
 /// write-denied (os error 5): <LOCALAPPDATA>\DoraBench\results\<kit>-<hash>, one folder
 /// per kit so two kits never share results.
 fn results_fallback_root(kit_root: &Path) -> PathBuf {
-    let base_local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
+    let base_local = local_app_data()
         .filter(|p| p.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME")
@@ -4001,7 +4116,7 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         (
             "disk_guard_gb",
             "Run disk guard (GB)",
-            "Stop a run that grows kit/build folders past this; default 20 GB, 5 GB free floor",
+            "Stop a run that grows kit/build folders past this; default 40 GB, 5 GB free floor",
         ),
     ]
     .iter()
@@ -4346,7 +4461,11 @@ fn live_status(state: &AppState, project: &Value) -> Value {
 fn load_project_state(state: &AppState) -> Value {
     let st = read_state();
     let project = active_project(&st);
-    full_state(project, &st, live_status(state, project), "Ready")
+    let mut loaded = full_state(project, &st, live_status(state, project), "Ready");
+    if let Some(message) = st.get(LOAD_ERROR) {
+        loaded[LOAD_ERROR] = message.clone();
+    }
+    loaded
 }
 
 fn save_project_settings(payload: Value, state: &AppState) -> Result<Value, String> {
@@ -4412,6 +4531,7 @@ fn save_project_settings(payload: Value, state: &AppState) -> Result<Value, Stri
                         .unwrap_or(RUN_GROWTH_LIMIT_GB)
                         .clamp(1.0, 1000.0);
                     st["projects"][idx]["disk_guard_gb"] = json!(limit);
+                    st["projects"][idx][DISK_GUARD_CHOSEN] = json!(true);
                     ok_msg = format!("Run disk guard: {:.0} GB", limit);
                 }
                 "telemetry_enabled" => {}
@@ -6050,7 +6170,7 @@ struct BlockedFolder {
     permission_denied: bool,
 }
 
-/// Probe-writes a small temp file in `path` (or its deepest existing parent) and removes
+/// Probe-writes a small temp file in `path`, or makes a folder in its deepest existing parent, and removes
 /// it again, mirroring the Alternate Kit's Test-KitFolderWritable preflight. Returns the
 /// folder that was probed, or a structured `BlockedFolder` naming the blocked folder.
 /// `what` says what the folder is needed for, for the error message.
@@ -6068,6 +6188,11 @@ fn probe_folder_writable_detailed(path: &Path, what: &str) -> Result<PathBuf, Bl
     let probe = dir.join(format!("dora_write_probe_{}.tmp", std::process::id()));
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;
+        if dir != path {
+            // The next step is a new folder in here. In C:\ Windows allows that, but no new files.
+            fs::create_dir(&probe)?;
+            return fs::remove_dir(&probe);
+        }
         let mut file = fs::File::create(&probe)?;
         file.write_all(b"probe")?;
         file.sync_all().ok();
@@ -6083,7 +6208,8 @@ fn probe_folder_writable_detailed(path: &Path, what: &str) -> Result<PathBuf, Bl
             display_path(&probe),
             err
         ),
-        permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied,
+        permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied
+            && may_repair_permissions(&dir),
     })
 }
 
@@ -6129,7 +6255,7 @@ fn blocked_stop_message(blocked: &[BlockedFolder]) -> String {
         listed.join("; ")
     );
     if blocked.iter().any(|blocked| blocked.permission_denied) {
-        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: Dora runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it.");
+        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: Dora runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it. You do not need to run Dora itself as administrator.");
     }
     text
 }
@@ -6683,6 +6809,9 @@ fn prepare_run_for_opts(
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if let Some(problem) = game_path_problem(&game_exe, &guard_stop_root) {
+        return prepare_fail(item_id.as_deref(), problem);
+    }
     match archive_previous_stop(&guard_stop_root) {
         Ok(Some(path)) => pre_run_notes.push(format!(
             "Archived previous STOP marker at {}",
@@ -6725,6 +6854,32 @@ fn prepare_run_for_opts(
         pre_run_notes,
         game_names,
     })
+}
+
+/// Why the kit would stop at once with "Game not found", in words that say where to fix it in Dora.
+/// Without a path from Dora the kit uses the one in its own config.ps1. Kits that name no game there are left alone.
+fn game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
+    let config = fs::read(kit_root.join("config.ps1")).ok()?;
+    let config = String::from_utf8_lossy(&config);
+    let own = config.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("$GameExe")?
+            .trim_start()
+            .strip_prefix('=')
+    })?;
+    let game = if game_exe.is_empty() {
+        own.trim().trim_matches(['\'', '"'])
+    } else {
+        game_exe
+    };
+    if game.is_empty() {
+        return Some("No game is chosen yet. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again. The build is fine and does not need to be built again.".to_string());
+    }
+    // A path the kit puts together from variables is the kit's business.
+    if Path::new(game).is_file() || (game_exe.is_empty() && own.contains(['$', '('])) {
+        return None;
+    }
+    Some(format!("The game was not found at {}. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again.", game))
 }
 
 /// Refuses a GUI launcher, installer or updater as the benched exe: the bench must start the
@@ -10406,6 +10561,273 @@ mod tests {
             "probe files must be removed, found {:?}",
             leftovers
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shader_preparation_gives_each_build_the_path_it_asks_for() {
+        let tmp = TestDir::new("larp prep");
+        let game = tmp.path().join("my game").join("game.exe");
+        let work = tmp.path().join("work");
+        for dir in ["build-info", "demo-run"] {
+            fs::create_dir_all(work.join(dir)).unwrap();
+        }
+        fs::create_dir_all(game.parent().unwrap()).unwrap();
+        fs::write(&game, "MZ").unwrap();
+        fs::write(
+            work.join("build-info/demo.json"),
+            r#"{"runExe":"demo.cmd","prep":"precompile","envPrefix":"RAFX"}"#,
+        )
+        .unwrap();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        for bundled in ["kit3", "kit4"] {
+            let kit = tmp.path().join(bundled);
+            for file in [
+                "config.ps1",
+                "scripts/launch_env.ps1",
+                "builds/_auto/larp-env.ps1",
+                "builds/_auto/larp-prep.ps1",
+            ] {
+                fs::create_dir_all(kit.join(file).parent().unwrap()).unwrap();
+                fs::copy(assets.join(bundled).join(file), kit.join(file)).unwrap();
+            }
+            let script = kit.join("builds/_auto/larp-prep.ps1");
+            // A stand-in for the build: it answers --help and else writes down what it was given.
+            let prepare = |usage: &str, action: &str| {
+                fs::write(work.join("demo-run/demo.cmd"), format!(
+                    "@echo off\r\nif \"%~2\"==\"--help\" (\r\necho Usage: demo precompile {usage}\r\necho   --console\r\nexit /b 0\r\n)\r\necho got %*\r\necho saves %RAFX_DATA_DIR%\r\n{action}\r\n")).unwrap();
+                let run = Command::new("powershell")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+                    .arg(format!("$BuildName = 'demo'; . '{}'", script.display()))
+                    .env("BENCH_GAME_EXE", &game)
+                    .env("BENCH_BUILD_DIR", &work)
+                    .env("BENCH_PROFILE", "series-x")
+                    .env_remove("BENCH_CONSOLE")
+                    .env_remove("BENCH_ENV")
+                    .output()
+                    .unwrap();
+                let log = fs::read(kit.join("gamelogs/demo/prep.log")).unwrap();
+                let log = String::from_utf8_lossy(&log).replace('\0', "");
+                (
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&run.stdout),
+                        String::from_utf8_lossy(&run.stderr)
+                    ),
+                    log,
+                )
+            };
+
+            let (said, log) = prepare("[OPTIONS] ^<EXE^>", "exit /b 0");
+            assert!(
+                log.contains(&format!(
+                    "got precompile \"{}\" --console series-x",
+                    game.display()
+                )),
+                "{bundled}: {log}"
+            );
+            assert!(
+                log.contains(&format!(
+                    "saves {}",
+                    work.join("data").join("demo-prep").display()
+                )),
+                "{bundled}: {log}"
+            );
+            assert!(said.contains("precompile exit 0 in"), "{bundled}: {said}");
+
+            let (said, _) = prepare("[OPTIONS] ^<EXE^>", "exit /b 7");
+            assert!(
+                said.contains("shader preparation failed") && said.contains("precompile exit 7 in"),
+                "{bundled}: {said}"
+            );
+
+            let (said, log) = prepare("[PATHS]...", "exit /b 0");
+            assert!(
+                log.contains(&format!(
+                    "got precompile \"{}\"",
+                    game.parent().unwrap().display()
+                )) && !log.contains("--console"),
+                "{bundled}: {log}"
+            );
+            assert!(said.contains("precompile exit 0 in"), "{bundled}: {said}");
+
+            let text = fs::read_to_string(&script).unwrap();
+            assert!(text.contains("$limit = 2400"));
+            fs::write(&script, text.replace("$limit = 2400", "$limit = 2")).unwrap();
+            let began = Instant::now();
+            let (said, _) = prepare("[OPTIONS] ^<EXE^>", "ping -n 60 127.0.0.1 >nul");
+            assert!(said.contains("stopped after 2 s"), "{bundled}: {said}");
+            assert!(began.elapsed() < Duration::from_secs(40), "{bundled}");
+        }
+    }
+
+    #[test]
+    fn the_old_disk_guard_default_moves_to_40_gb() {
+        assert_eq!(project_disk_guard_gb(&json!({})), 40.0);
+        assert_eq!(
+            project_disk_guard_gb(&json!({"disk_guard_gb": 20.0})),
+            40.0,
+            "saved by an older version"
+        );
+        assert_eq!(
+            project_disk_guard_gb(&json!({"disk_guard_gb": 20.0, DISK_GUARD_CHOSEN: true})),
+            20.0
+        );
+        assert_eq!(project_disk_guard_gb(&json!({"disk_guard_gb": 12.0})), 12.0);
+        assert_eq!(project_disk_guard_gb(&json!({"disk_guard_gb": "60"})), 60.0);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn settings_that_cannot_be_read_are_never_replaced_by_defaults() {
+        let tmp = TestDir::new("settings");
+        let path = tmp.path().join("projects.json");
+        assert!(
+            read_state_from(&path).get(LOAD_ERROR).is_none(),
+            "a first start is no error"
+        );
+        let saved =
+            json!({"active": 0, "projects": [{"name": "mine", "game": "D:\\game\\game.exe"}]});
+        write_state_to(&path, &saved).unwrap();
+        assert_eq!(read_state_from(&path), saved);
+
+        // RD is the right to read data, so the folder still lets the file be replaced.
+        let deny = Command::new("icacls")
+            .arg(&path)
+            .args(["/deny", "*S-1-1-0:(RD)"])
+            .output()
+            .unwrap();
+        assert!(deny.status.success());
+        let defaults = read_state_from(&path);
+        let refused = write_state_to(&path, &defaults);
+        let _ = Command::new("icacls")
+            .arg(&path)
+            .args(["/remove:d", "*S-1-1-0"])
+            .output();
+        assert!(refused.unwrap_err().contains(&format!(
+            "cannot write to {} (needed for ",
+            display_path(tmp.path())
+        )));
+        assert_eq!(read_state_from(&path), saved);
+
+        fs::write(&path, "{ half a fi").unwrap();
+        write_state_to(&path, &read_state_from(&path)).unwrap();
+        assert_eq!(
+            fs::read_to_string(path.with_extension("json.broken")).unwrap(),
+            "{ half a fi"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_locked_work_folder_is_repaired_and_open_ones_are_left_alone() {
+        let tmp = TestDir::new("locked-work");
+        let (locked, open) = (
+            tmp.path().join("activity-bench-work"),
+            tmp.path().join("kit"),
+        );
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(&open).unwrap();
+        let deny = Command::new("icacls")
+            .arg(&locked)
+            .args(["/deny", "*S-1-1-0:(WD,AD)"])
+            .output()
+            .unwrap();
+        assert!(deny.status.success());
+        let found = locked_folders(&[open, locked.clone()]);
+        let stop = check_folders_writable(&[("the build work folder", locked.join("demo"))]);
+        let _ = Command::new("icacls")
+            .arg(&locked)
+            .args(["/remove:d", "*S-1-1-0"])
+            .output();
+        assert_eq!(found, [locked]);
+        assert!(stop.unwrap_err().contains("Fix Permissions (Admin)"));
+    }
+
+    #[test]
+    fn a_run_without_a_game_says_where_to_choose_it() {
+        let tmp = TestDir::new("no-game");
+        let kit = tmp.path();
+        assert_eq!(game_path_problem("", kit), None, "a kit without config.ps1");
+        fs::write(kit.join("config.ps1"), "# kit\r\n$GameExe = ''\r\nif ($env:BENCH_GAME_EXE) { $GameExe = $env:BENCH_GAME_EXE }\r\n").unwrap();
+        assert!(game_path_problem("", kit)
+            .unwrap()
+            .contains("Open Settings"));
+        assert!(game_path_problem(r"Q:\gone\game.exe", kit)
+            .unwrap()
+            .contains(r"Q:\gone\game.exe"));
+        let game = kit.join("game.exe");
+        fs::write(&game, "MZ").unwrap();
+        assert_eq!(game_path_problem(&game.to_string_lossy(), kit), None);
+        fs::write(
+            kit.join("config.ps1"),
+            format!("$GameExe = '{}'", game.display()),
+        )
+        .unwrap();
+        assert_eq!(game_path_problem("", kit), None, "the kit's own choice");
+        for bundled in ["kit3", "kit4"] {
+            let kit = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../assets")
+                .join(bundled);
+            assert!(game_path_problem("", &kit).is_some(), "{bundled}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn permission_repair_never_reaches_system_folders_or_drives() {
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap());
+        let profile = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+        let drive = system.ancestors().last().unwrap().to_path_buf();
+        for folder in [
+            drive.clone(),
+            system.clone(),
+            system.join("System32"),
+            profile.clone(),
+            profile.parent().unwrap().to_path_buf(),
+            PathBuf::from(std::env::var("ProgramFiles").unwrap()),
+            system.join(".."),
+        ] {
+            assert!(!may_repair_permissions(&folder), "{}", folder.display());
+            assert_eq!(
+                reset_kit_permissions_script(&[folder.clone()], Some("me")),
+                "",
+                "{}",
+                folder.display()
+            );
+            assert!(run_elevated_permission_reset(&[folder]).is_err());
+        }
+        let tmp = TestDir::new("may-repair");
+        assert!(may_repair_permissions(tmp.path()));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_new_folder_needs_no_right_to_write_files_beside_it() {
+        let tmp = TestDir::new("folders-only");
+        let parent = tmp.path().join("like-a-drive");
+        fs::create_dir_all(&parent).unwrap();
+        // WD is the right to add files. Adding folders stays allowed, as in C:\ for a normal account.
+        let deny = Command::new("icacls")
+            .arg(&parent)
+            .args(["/deny", "*S-1-1-0:(WD)"])
+            .output()
+            .unwrap();
+        assert!(deny.status.success());
+        let file = fs::write(parent.join("x"), "x");
+        let new_folder = check_folders_writable(&[(
+            "the build work folder",
+            parent.join("activity-bench-work").join("demo"),
+        )]);
+        let itself = check_folders_writable(&[("the build work folder", parent.clone())]);
+        let left = fs::read_dir(&parent).unwrap().count();
+        let _ = Command::new("icacls")
+            .arg(&parent)
+            .args(["/remove:d", "*S-1-1-0"])
+            .output();
+        assert!(file.is_err() && itself.is_err());
+        assert_eq!(new_folder, Ok(()));
+        assert_eq!(left, 0);
     }
 
     #[test]

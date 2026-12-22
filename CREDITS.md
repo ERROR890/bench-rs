@@ -14,6 +14,10 @@ It does not cover material written by other contributors, including ScikuVRC and
 
 Bundled third-party files keep their own licenses, for example Intel PresentMon (MIT, copyright Intel Corporation) and the actiVIty kit's save files.
 
+## Included separate programs
+
+**The VIrage Team** wrote [VIrage](https://github.com/VIrage-bench/VIrage) (GPL-3.0-or-later). The Windows release includes it unchanged, and Dora starts it for freecam flights.
+
 ## Luna Bench contributors
 
 **ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Dora Bench grew out of that app; its code here is our own.
