@@ -6983,6 +6983,17 @@ mod tests {
         }
     }
 
+    /// The Series S's own upscaler needs AMD's FSR files; ReVIve draws a black picture without them.
+    /// The bench reads fps and draws from the window title, where ReVIve has them only when asked.
+    #[test]
+    fn victory_env_has_what_revive_needs() {
+        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
+            let env = fs::read_to_string(repo_assets().join(kit).join("builds/_auto/victory-env.ps1")).unwrap();
+            assert!(env.contains("Set-BuildEnv FIDELITYFX_DIR (Join-Path $Runtimes 'fsr')"), "{kit}");
+            assert!(env.contains("$env:LARP_CAPTION_DIAG = '1'"), "{kit}");
+        }
+    }
+
     #[test]
     fn bundled_zips_match_their_kit_folders() {
         for (zip_name, prefix, kit) in [("activity-bench-kit.zip", "activity-bench-kit/", STANDARD_KIT_DIR), ("kit3.zip", "kit3/", ALTERNATE_KIT_DIR)] {

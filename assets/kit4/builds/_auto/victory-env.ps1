@@ -20,6 +20,12 @@ Set-BuildEnv DLSS ('1')
 Set-BuildEnv DLSS_MODE ('quality')
 Set-BuildEnv FRAMEGEN ('0')
 Set-BuildEnv STREAMLINE_DIR (Join-Path $Runtimes 'streamline-full')
+# AMD's FSR files. On Series S the game's own upscaler is FSR 4 in console-only GPU code, which ReVIve runs
+# through these; without them the picture stays black.
+Set-BuildEnv FIDELITYFX_DIR (Join-Path $Runtimes 'fsr')
 Set-BuildEnv PRELOAD_SCREEN ('0')
+# ReVIve's window title has no fps and draws unless asked, and the bench reads both from there: without them it
+# never presses a key or starts measuring.
+$env:LARP_CAPTION_DIAG = '1'
 $logs = Join-Path $Kit "gamelogs\$BuildName"
 New-Item -ItemType Directory -Force (Get-BuildEnv HOME), (Get-BuildEnv CACHE_DIR), $logs | Out-Null
