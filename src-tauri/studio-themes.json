@@ -30,77 +30,7 @@
       "--chart-current": "#83d6f4",
       "--chart-reference": "#a9a0ff"
     },
-    "backgroundImageData": "studio-art/dora-dark.png",
-    "banner": "dora-dark"
-  },
-  {
-    "id": "crimson",
-    "name": "Crimson Macabre",
-    "vars": {
-      "--bg-base": "#151311",
-      "--bg-sidebar": "#1B1815dc",
-      "--bg-panel": "#241F1Bbb",
-      "--border-subtle": "#584735",
-      "--text": "#F5E8D2",
-      "--muted": "#C9BBA7",
-      "--accent": "#D8B784",
-      "--accent-bright": "#A2493D",
-      "--cta-text": "#FFF2DF",
-      "--accent-2": "#D8B784",
-      "--red": "#FFB3A8",
-      "--glass-strong": "#1A1614",
-      "--dim": "#C9BBA7",
-      "--accent-soft": "#D8B78430",
-      "--button": "#312722",
-      "--field": "#1A1614",
-      "--alternate": "#211B18",
-      "--selection": "#482823",
-      "--cta-gradient": "#86372E",
-      "--cta-hover": "#A2493D",
-      "--cta-pressed": "#6F2A23",
-      "--disabled": "#A09282",
-      "--green": "#BCCBB0",
-      "--amber": "#EAC18A",
-      "--chart-current": "#E08675",
-      "--chart-reference": "#D8B784"
-    },
-    "backgroundImageData": "studio-art/crimson.png",
-    "banner": "crimson",
-    "headerLayout": "panorama",
-    "assets": {
-      "benchmarks": "studio-art/macabre-benchmarks.png",
-      "builds": "studio-art/macabre-builds.png",
-      "freecam": "studio-art/macabre-freecam.png",
-      "results": "studio-art/macabre-results.png",
-      "gates": "studio-art/macabre-gates.png",
-      "settings": "studio-art/macabre-settings.png",
-      "crest": "studio-art/macabre-crest.png",
-      "header": "studio-art/crimson-macabre.png",
-      "frame": "studio-art/macabre-frame.png"
-    },
-    "logo": "crest",
-    "splash": "crest",
-    "frame": "frame",
-    "pages": {
-      "benchmarks": {
-        "icon": "benchmarks"
-      },
-      "builds": {
-        "icon": "builds"
-      },
-      "freecam": {
-        "icon": "freecam"
-      },
-      "results": {
-        "icon": "results"
-      },
-      "gates": {
-        "icon": "gates"
-      },
-      "settings": {
-        "icon": "settings"
-      }
-    }
+    "backgroundImageData": "studio-art/dora-dark.png"
   },
   {
     "id": "nebula",

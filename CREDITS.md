@@ -2,7 +2,7 @@
 
 The combined application is distributed under the GNU General Public License, version 3 only (GPL-3.0-only), without warranty. See [LICENSE](LICENSE).
 
-Modified on 2026-12-21 by the Luna Bench contributors. This edition adapts ERROR890’s [Dora Bench rc10](https://github.com/ERROR890/bench-rs/tree/14bd340592f327de21fdd30440f7af0c636e65da) to iced, retains the original themes and result tools, and changes run preparation and packaging. Separate third-party terms are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+Modified on 2026-12-21 by the Luna Bench contributors. This edition adapts ERROR890’s [Dora Bench rc10](https://github.com/ERROR890/bench-rs/tree/14bd340592f327de21fdd30440f7af0c636e65da) to iced, retains the result tools, and changes run preparation and packaging. Separate third-party terms are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Original Luna repository notice (historical scope)
 
@@ -16,6 +16,6 @@ Bundled third-party files keep their own licenses, for example Intel PresentMon 
 
 ## Luna Bench contributors
 
-**ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Parts of `src-tauri/src/safeguard.rs` and `src-tauri/src/studio.rs` are translated from that Python app. The Crimson Macabre artwork and the original asset sheet also come from it. ScikuVRC's work stays under ScikuVRC's own copyright.
+**ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Parts of `src-tauri/src/safeguard.rs` and `src-tauri/src/studio.rs` are translated from that Python app. ScikuVRC's work stays under ScikuVRC's own copyright.
 
 This repository keeps the Luna Bench work as a few combined commits. The commit by commit history, with each author's changes, is in [ScikuVRC/luna-benchmark-studio](https://github.com/ScikuVRC/luna-benchmark-studio) and [Pepelespooder/luna-benchmark-studio](https://github.com/Pepelespooder/luna-benchmark-studio).

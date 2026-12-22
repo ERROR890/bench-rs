@@ -98,8 +98,6 @@ fn state_path() -> PathBuf {
     app_data_dir().join("projects.json")
 }
 
-const AMBER_RUINS_BYTES: &[u8] = include_bytes!("../../assets/amber-ruins.png");
-
 fn themes_dir() -> PathBuf {
     let base = std::env::current_exe()
         .ok()
@@ -188,7 +186,6 @@ fn default_extra_vars(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
 
 fn seed_theme_files(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    ensure_amber_ruins_background(dir);
     let has_json = fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -254,7 +251,6 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
                 "id": "gta-vi",
                 "name": "Amber Ruins",
                 "author": "Bench Studio",
-                "backgroundImage": "amber-ruins.png",
                 "vars": {
                     "--bg-base": "#160814",
                     "--bg-panel": "rgba(10, 14, 24, 0.58)",
@@ -342,17 +338,6 @@ fn load_themes() -> Vec<Value> {
                             vars.insert("--bg-panel".to_string(), json!("rgba(10, 14, 24, 0.58)"));
                         }
                     }
-                }
-            }
-            if id == "gta-vi" {
-                ensure_amber_ruins_background(&dir);
-                let has_bg = data
-                    .get("backgroundImage")
-                    .and_then(|v| v.as_str())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-                if !has_bg {
-                    data["backgroundImage"] = json!("amber-ruins.png");
                 }
             }
             let background_raw = data
@@ -9550,13 +9535,6 @@ fn csv_field(value: &Value) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
-fn ensure_amber_ruins_background(dir: &Path) {
-    let target = dir.join("amber-ruins.png");
-    if !target.is_file() {
-        let _ = fs::write(target, AMBER_RUINS_BYTES);
-    }
-}
-
 fn import_result_zip(path: String, state: &AppState) -> Result<Value, String> {
     let _idle = idle_project_guard(&state)?;
     register_result_zip(Path::new(path.trim()), false)?;
@@ -10466,7 +10444,7 @@ mod tests {
             assert!(themes.iter().any(|theme| theme["id"] == new));
         }
         let mut scenes = HashSet::new();
-        assert_eq!(themes.len(), 7);
+        assert_eq!(themes.len(), 6);
         for theme in &themes {
             let id = theme["id"].as_str().unwrap();
             assert_eq!(

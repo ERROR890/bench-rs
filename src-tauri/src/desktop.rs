@@ -5708,30 +5708,14 @@ fn theme_banner(theme: &Value) -> Option<(&'static str, Option<Rectangle<u32>>)>
         Value::String(banner) if banner == "peek" => {
             Some(("studio-art/Dora-Moonrise/peek.png", None))
         }
-        Value::String(banner) if matches!(banner.as_str(), "crimson" | "emerald") => {
-            let path = if banner == "crimson" {
-                "studio-art/crimson-header.png"
-            } else {
-                "studio-art/emerald-header.png"
-            };
-            // Both paintings put their focal points along the same 210px horizon.
-            Some((
-                path,
-                Some(Rectangle {
-                    x: 0,
-                    y: 257,
-                    width: 2172,
-                    height: 210,
-                }),
-            ))
-        }
-        Value::String(banner) if banner == "dora-dark" => Some((
-            "studio-art/sheet.png",
+        // The painting's focal points sit along this 210px horizon.
+        Value::String(banner) if banner == "emerald" => Some((
+            "studio-art/emerald-header.png",
             Some(Rectangle {
-                x: 85,
-                y: 236,
-                width: 633,
-                height: 344,
+                x: 0,
+                y: 257,
+                width: 2172,
+                height: 210,
             }),
         )),
         Value::Array(pair) if pair.len() == 2 => {
@@ -7476,7 +7460,7 @@ mod tests {
     fn illustrated_navigation_packs_include_freecam() {
         let packs = crate::studio_themes();
         let themed: Vec<_> = packs.iter().filter(|pack| pack["pages"]["builds"]["icon"].is_string()).collect();
-        assert!(themed.len() >= 2);
+        assert!(!themed.is_empty());
         for pack in themed {
             let key = pack["pages"]["freecam"]["icon"].as_str().unwrap();
             assert!(load_theme_svg(pack, Page::Freecam).is_some() && theme_asset_is_svg(pack,key)
@@ -7586,21 +7570,19 @@ mod tests {
 
     #[test]
     fn panoramic_headers_fit_beside_the_title_and_refresh_button() {
-        for banner in ["crimson", "emerald"] {
-            let handle = load_banner_handle(&json!({"banner":banner})).unwrap();
-            assert_eq!(handle_pixels(&handle), Some((2172, 210)));
-            let aspect = header_aspect(&handle);
-            for size in [
-                Size::new(1080., 700.),
-                Size::new(1920., 1080.),
-                Size::new(2560., 1440.),
-            ] {
-                let available = header_main_width(size) - HEADER_REFRESH_INSET;
-                let height = scenery_header_height(size, aspect);
-                let (w, h) = panorama_size(aspect, height, available);
-                assert!(w + 248.0 <= available + 0.1 && h <= height);
-                assert!(w >= 430.0 && h >= 85.0);
-            }
+        let handle = load_banner_handle(&json!({"banner":"emerald"})).unwrap();
+        assert_eq!(handle_pixels(&handle), Some((2172, 210)));
+        let aspect = header_aspect(&handle);
+        for size in [
+            Size::new(1080., 700.),
+            Size::new(1920., 1080.),
+            Size::new(2560., 1440.),
+        ] {
+            let available = header_main_width(size) - HEADER_REFRESH_INSET;
+            let height = scenery_header_height(size, aspect);
+            let (w, h) = panorama_size(aspect, height, available);
+            assert!(w + 248.0 <= available + 0.1 && h <= height);
+            assert!(w >= 430.0 && h >= 85.0);
         }
     }
 
@@ -7699,8 +7681,8 @@ mod tests {
             let pack = packs.iter().find(|pack| pack["id"] == id).unwrap();
             theme_app_icon(pack).unwrap()
         };
-        assert_eq!(icon("crimson").dimensions(), (256, 256));
-        assert_ne!(icon("crimson"), icon("nebula"));
+        assert_eq!(icon("dora-moonrise").dimensions(), (256, 256));
+        assert_ne!(icon("dora-moonrise"), icon("nebula"));
     }
 
     #[test]
@@ -7763,8 +7745,6 @@ mod tests {
         let (path, crop) = theme_banner(&nebula).unwrap();
         assert_eq!(path, "studio-art/banners.png");
         assert_eq!(crop.unwrap().height, 135);
-        let dark = json!({"banner": "dora-dark"});
-        assert_eq!(theme_banner(&dark).unwrap().0, "studio-art/sheet.png");
         let moonrise = json!({"banner": "peek"});
         assert_eq!(
             theme_banner(&moonrise).unwrap().0,
@@ -7903,29 +7883,16 @@ mod tests {
     }
 
     #[test]
-    fn crimson_splash_uses_the_crest() {
-        let theme = crate::studio_themes()
-            .into_iter()
-            .find(|t| t["id"] == "crimson")
-            .unwrap();
-        assert_eq!(theme["splash"], "crest");
-        assert_eq!(theme["splash"], theme["logo"]);
-        let splash = load_theme_handle(&theme, "splash").unwrap();
-        let (width, height) = handle_pixels(&splash).unwrap();
-        assert_eq!(width, height);
-    }
-
-    #[test]
-    fn crimson_cards_keep_the_pack_panel_alpha_and_frame() {
+    fn pack_cards_keep_the_panel_alpha_and_frame() {
         let panel = parse_color("#241F1Bbb").unwrap();
         assert!((panel.a - 0.733).abs() < 0.01);
-        let crimson = json!({
-            "id": "crimson",
+        let framed = json!({
+            "id": "framed",
             "frame": "frame",
             "pages": {"settings": {"icon": "settings"}}
         });
         assert_eq!(
-            theme_frame_name(&crimson, "settings").as_deref(),
+            theme_frame_name(&framed, "settings").as_deref(),
             Some("frame")
         );
         let moonrise = json!({"id": "dora-moonrise"});
@@ -7936,10 +7903,10 @@ mod tests {
     #[test]
     fn header_fade_skips_dora_unless_the_pack_asks() {
         assert!(!header_fade_enabled("dora-moonrise", None, None));
-        assert!(header_fade_enabled("crimson", None, None));
-        assert!(!header_fade_enabled("crimson", Some(false), None));
+        assert!(header_fade_enabled("nebula", None, None));
+        assert!(!header_fade_enabled("nebula", Some(false), None));
         assert!(header_fade_enabled("dora-moonrise", Some(true), None));
-        assert!(!header_fade_enabled("crimson", Some(true), Some(false)));
+        assert!(!header_fade_enabled("nebula", Some(true), Some(false)));
     }
 
     #[test]
