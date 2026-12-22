@@ -1,12 +1,15 @@
 //! The results ZIP of a freecam flight: `<freecam folder>\zips\<flight>.zip`.
 //!
 //! Every flight gets one, also a failed or cancelled one. It holds what Dora and VIrage wrote about
-//! the flight. The files of the game itself (its data folder, virage.dll, memory dumps) stay out.
-//! Account names and the like are taken out of the copies in the ZIP, because users share it.
+//! the flight, flat at the ZIP root like the Save-Game Kit's results ZIP, plus `build-info.json`
+//! and `pc-info.json` so upload bots can tell the build and the PC. The files of the game itself
+//! (its data folder, virage.dll, memory dumps) stay out. Account names and the like are taken out
+//! of the copies in the ZIP, because users share it.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use serde_json::{json, Value};
 use zip::write::SimpleFileOptions;
 
 const CLEANED: [&str; 6] = ["json", "jsonl", "log", "txt", "ini", "toml"];
@@ -15,15 +18,129 @@ const COPIED: [&str; 1] = ["csv"];
 /// The game's own data folder of a run.
 const GAME_DATA: &str = "data";
 
+/// Metadata placed at the root of every flight ZIP.
+#[derive(Clone, Debug)]
+pub(crate) struct Metadata {
+    build_info: Value,
+    pc_info: Value,
+}
+
 /// Where the ZIP of this flight folder goes.
 pub(crate) fn path_for(flight: &Path) -> Option<PathBuf> {
     Some(flight.parent()?.join("zips").join(format!("{}.zip", flight.file_name()?.to_string_lossy())))
 }
 
-/// Writes the ZIP, over an older one. Returns its path and the files that could not be read.
-pub(crate) fn write(flight: &Path) -> Result<(PathBuf, Vec<String>), String> {
+/// Writes the ZIP with `build-info.json` and `pc-info.json` for `project`, over an older one.
+/// Returns its path and the files that could not be read.
+pub(crate) fn write(flight: &Path, project: &Value) -> Result<(PathBuf, Vec<String>), String> {
+    let metadata = metadata_for(flight, project);
+    write_with(flight, &metadata)
+}
+
+fn metadata_for(flight: &Path, project: &Value) -> Metadata {
+    let summary = read_json(&flight.join("freecam.json")).unwrap_or(Value::Null);
+    let slug = text(&summary, "slug");
+    let build_name = text(&summary, "build");
+    let pc_info = serde_json::to_value(crate::pc_info::PcInfo::collect(project)).unwrap_or_else(|_| json!({}));
+    Metadata { build_info: build_info_for(project, slug, build_name), pc_info }
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}').trim()).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("").trim()
+}
+
+fn first_text<'a>(values: &[Option<&'a str>]) -> &'a str {
+    values.iter().flatten().copied().map(str::trim).find(|value| !value.is_empty()).unwrap_or("")
+}
+
+fn find_by_slug<'a>(project: &'a Value, key: &str, slug: &str) -> Option<&'a Value> {
+    if slug.is_empty() { return None; }
+    project.get(key).and_then(Value::as_array).and_then(|items| {
+        items.iter().find(|item| text(item, "slug").eq_ignore_ascii_case(slug))
+    })
+}
+
+/// The build's `build-info.json`: from the kit's `work\build-info\<slug>.json`, else made from the
+/// project's local build record or registry/queue entry so the metadata is always present.
+pub(crate) fn build_info_for(project: &Value, slug: &str, build_name: &str) -> Value {
+    let work = crate::work_dir(project);
+    if !slug.is_empty() && !work.as_os_str().is_empty() {
+        let path = work.join("build-info").join(format!("{}.json", slug));
+        if let Some(info) = read_json(&path) { return info; }
+    }
+    let local = find_by_slug(project, "local_builds", slug);
+    let queue = find_by_slug(project, "run_queue", slug);
+    let registry = project.get("build_registry").and_then(|records| records.get(slug));
+    let null = Value::Null;
+    let fallback_source = crate::build_source_for(project, queue.unwrap_or(&null), slug);
+    let fallback_source = fallback_source.trim();
+    let source = first_text(&[
+        local.map(|value| text(value, "source")),
+        queue.map(|value| text(value, "source")),
+        registry.map(|value| text(value, "source")),
+        (!fallback_source.is_empty()).then_some(fallback_source),
+    ]).to_string();
+    let name = first_text(&[
+        local.map(|value| text(value, "name")),
+        queue.map(|value| text(value, "name")),
+        registry.map(|value| text(value, "name")),
+        (!build_name.is_empty()).then_some(build_name),
+        (!slug.is_empty()).then_some(slug),
+    ]).to_string();
+    let name = if name.is_empty() { "unknown".to_string() } else { name };
+    let display = if build_name.is_empty() { name.clone() } else { build_name.to_string() };
+    let version = first_text(&[
+        local.map(|value| text(value, "version")),
+        queue.map(|value| text(value, "revision")),
+        registry.map(|value| text(value, "revision")),
+    ]).to_string();
+    let version = if version.is_empty() && local.is_some() { "local".to_string() } else { version };
+    let sha256 = first_text(&[
+        local.map(|value| text(value, "sha256")),
+        registry.map(|value| text(value, "sha256")),
+    ]).to_string();
+    let commit = first_text(&[
+        local.map(|value| text(value, "commit")),
+        queue.map(|value| text(value, "commit")),
+        registry.map(|value| text(value, "commit")),
+        (!sha256.is_empty()).then_some(sha256.as_str()),
+    ]).to_string();
+    let exe = first_text(&[
+        local.map(|value| text(value, "exe")),
+        queue.map(|value| text(value, "exe_path")),
+        registry.map(|value| text(value, "exe")),
+    ]).to_string();
+    let run_exe = first_text(&[
+        local.map(|value| text(value, "runExe")),
+        queue.map(|value| text(value, "runExe")),
+        registry.map(|value| text(value, "runExe")),
+        (!exe.is_empty()).then(|| Path::new(&exe).file_name().and_then(|name| name.to_str()).unwrap_or("")),
+    ]).to_string();
+    let mut info = serde_json::Map::new();
+    info.insert("name".to_string(), json!(name));
+    info.insert("display".to_string(), json!(display));
+    info.insert("source".to_string(), json!(source));
+    info.insert("version".to_string(), json!(version));
+    info.insert("commit".to_string(), json!(commit));
+    info.insert("exe".to_string(), json!(exe));
+    info.insert("runExe".to_string(), json!(run_exe));
+    info.insert("ready".to_string(), json!(true));
+    if let Some(local) = local {
+        info.insert("local".to_string(), json!(true));
+        let sha = text(local, "sha256");
+        if !sha.is_empty() { info.insert("sha256".to_string(), json!(sha)); }
+    }
+    Value::Object(info)
+}
+
+fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String>), String> {
     let target = path_for(flight).ok_or_else(|| format!("Not a flight folder: {}", flight.display()))?;
-    let folder = flight.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let failed = |err: io::Error| format!("Could not write {}: {}", target.display(), err);
     fs::create_dir_all(target.parent().unwrap_or(flight)).map_err(failed)?;
     // Under another name first, so a ZIP with the right name is always whole.
@@ -31,13 +148,23 @@ pub(crate) fn write(flight: &Path) -> Result<(PathBuf, Vec<String>), String> {
     let mut unread = Vec::new();
     let written = (|| -> io::Result<()> {
         let mut zip = zip::ZipWriter::new(File::create(&part)?);
+        for (name, value) in [("build-info.json", &metadata.build_info), ("pc-info.json", &metadata.pc_info)] {
+            let body = serde_json::to_string_pretty(value)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            let body = crate::issue_report::clean_copy(&body);
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(body.as_bytes())?;
+        }
         for file in files(flight, &mut unread) {
             let name = file.strip_prefix(flight).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+            if name.eq_ignore_ascii_case("build-info.json") || name.eq_ignore_ascii_case("pc-info.json") {
+                continue;
+            }
             let body = match fs::read(&file) {
                 Ok(body) => body,
                 Err(_) => { unread.push(name); continue; }
             };
-            zip.start_file(format!("{folder}/{name}"), SimpleFileOptions::default())?;
+            zip.start_file(name, SimpleFileOptions::default())?;
             if has_extension(&file, &CLEANED) {
                 zip.write_all(crate::issue_report::clean_copy(&String::from_utf8_lossy(&body)).as_bytes())?;
             } else {
@@ -82,6 +209,20 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    fn test_metadata() -> Metadata {
+        Metadata {
+            build_info: json!({
+                "name": "demo", "display": "Demo", "source": "https://example.invalid/demo",
+                "version": "v1", "commit": "0123456789abcdef", "ready": true,
+                "exe": "C:\\Users\\Jane Doe\\demo.exe"
+            }),
+            pc_info: json!({
+                "cpu": "Test CPU", "cores": 8, "threads": 16,
+                "gpus": [{"name": "Test GPU", "driver": "1.2.3"}]
+            }),
+        }
+    }
+
     #[test]
     fn a_failed_flight_gets_a_zip_with_all_its_results() {
         let dir = crate::build_repairs::ScratchFolder::new("flightzip").unwrap();
@@ -98,25 +239,65 @@ mod tests {
         put(run.join("virage.dll"), "program");
         put(run.join("flight-hang.dmp"), "memory");
 
-        let (zip, unread) = write(&flight).unwrap();
+        let (zip, unread) = write_with(&flight, &test_metadata()).unwrap();
         assert_eq!(zip, dir.0.join("zips").join("20261222T174759Z-demo-series-s.zip"));
         assert_eq!((Some(&zip), unread.len()), (path_for(&flight).as_ref(), 0));
         let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
         let names: Vec<String> = archive.file_names().map(str::to_string).collect();
-        let part = "20261222T174759Z-demo-series-s/warmup/20261222T174817Z-0b4a5fb0";
-        for name in ["20261222T174759Z-demo-series-s/freecam.json".to_string(), format!("{part}/run.json"),
-            format!("{part}/victory.log"), format!("{part}/presents.csv"), format!("{part}/metrics/virage.jsonl")] {
+        let part = "warmup/20261222T174817Z-0b4a5fb0";
+        for name in ["build-info.json".to_string(), "pc-info.json".to_string(), "freecam.json".to_string(),
+            format!("{part}/run.json"), format!("{part}/victory.log"), format!("{part}/presents.csv"),
+            format!("{part}/metrics/virage.jsonl")] {
             assert!(names.contains(&name), "{name} in {names:?}");
         }
-        assert_eq!(names.len(), 5, "{names:?}");
+        assert_eq!(names.len(), 7, "{names:?}");
         for name in ["run.json", "victory.log"] {
             let mut text = String::new();
             archive.by_name(&format!("{part}/{name}")).unwrap().read_to_string(&mut text).unwrap();
             assert!(!text.contains("Jane") && text.contains("<user>"), "{text}");
             if name == "run.json" { serde_json::from_str::<serde_json::Value>(&text).unwrap(); }
         }
+        let mut build_info = String::new();
+        archive.by_name("build-info.json").unwrap().read_to_string(&mut build_info).unwrap();
+        assert!(!build_info.contains("Jane") && build_info.contains("<user>"), "{build_info}");
+        let parsed: Value = serde_json::from_str(&build_info).unwrap();
+        assert_eq!(parsed["name"], json!("demo"));
+        let mut pc_info = String::new();
+        archive.by_name("pc-info.json").unwrap().read_to_string(&mut pc_info).unwrap();
+        let parsed: Value = serde_json::from_str(&pc_info).unwrap();
+        assert_eq!(parsed["cpu"], json!("Test CPU"));
         // A second time writes over the first one and leaves nothing behind.
-        write(&flight).unwrap();
+        write_with(&flight, &test_metadata()).unwrap();
         assert_eq!(fs::read_dir(dir.0.join("zips")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn build_info_comes_from_work_then_local_build_record() {
+        let dir = crate::build_repairs::ScratchFolder::new("flightmeta").unwrap();
+        fs::create_dir_all(dir.0.join("build-info")).unwrap();
+        let project = json!({
+            "build_dir": dir.0.to_string_lossy(),
+            "local_builds": [{
+                "exe": "C:\\builds\\mothercore-run\\mothercore.exe",
+                "name": "mothercore",
+                "sha256": "753bc6eceda821d259360e9b75a618af3f36b62e7f5d211ab47383bc61fb2d26",
+                "slug": "mothercore-753bc6",
+                "version": "local"
+            }]
+        });
+        fs::write(dir.0.join("build-info").join("dagorhir.json"),
+            r#"{"name":"dagorhir","display":"Dagorhir","version":"v0.4.1","commit":"0c936088","ready":true}"#).unwrap();
+        assert_eq!(build_info_for(&project, "dagorhir", "Dagorhir")["display"], json!("Dagorhir"));
+        assert_eq!(build_info_for(&project, "dagorhir", "Dagorhir")["version"], json!("v0.4.1"));
+
+        let local = build_info_for(&project, "mothercore-753bc6", "mothercore");
+        assert_eq!(local["name"], json!("mothercore"));
+        assert_eq!(local["display"], json!("mothercore"));
+        assert_eq!(local["version"], json!("local"));
+        assert_eq!(local["commit"], json!("753bc6eceda821d259360e9b75a618af3f36b62e7f5d211ab47383bc61fb2d26"));
+        assert_eq!(local["sha256"], json!("753bc6eceda821d259360e9b75a618af3f36b62e7f5d211ab47383bc61fb2d26"));
+        assert_eq!(local["runExe"], json!("mothercore.exe"));
+        assert_eq!(local["local"], json!(true));
+        assert_eq!(local["ready"], json!(true));
     }
 }

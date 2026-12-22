@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn a_flight_with_a_marked_zone_is_no_failure() {
-        let mut row = json!({"kind": "freecam", "status": "contaminated", "complete": false, "virage_version": "0.7.3+dora.2",
+        let mut row = json!({"kind": "freecam", "status": "contaminated", "complete": false, "virage_version": "0.1.0+dora.1",
             "measured": {"frames": 100, "reason": "All zones flew, but not all of them count. Zone 6: x."}});
         let out = of_flight(&row);
         assert_eq!((&out["code"], &out["label"]), (&json!("marked"), &json!("Completed, not comparable")));

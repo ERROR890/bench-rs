@@ -23,6 +23,7 @@
   let rankDetailsOpen = false;
   let rankSort = { key: "avgFps", dir: "desc" };
   let completedZip = "";
+  let completedFlight = false;
   let renderedView = null;
   let settingsDraft = {};
   let toastTimer = null;
@@ -33,6 +34,7 @@
   let freecamPath = null; // the VIrage folder as typed
   let freecamNotice = ""; // why the last flight did not start or finish
   let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false };
+  let updateState = { checked: false, available: false, version: "", notes: "", status: "Not checked yet.", busy: false, error: "" };
 
   let lastFailure = null; // the last failed run: reason, build, scene, kit, its log and the banner text
   let runScene = ""; // the pass that runs now
@@ -110,6 +112,7 @@
           await loadFreecam();
           const zips = (payload.zips || []).map((zip) => ` Results ZIP: ${cleanPath(zip)}`).join("");
           toast(`${payload.ok ? "Freecam flight complete." : payload.reason || "The freecam flight did not finish."}${zips}`);
+          if (payload.zips?.length) showRunCard(payload.zips[payload.zips.length - 1], payload);
           return;
         }
         if (payload.ok) {
@@ -401,6 +404,8 @@
       set_background_image: async (path) => await tauriInvoke("set_background_image", { path }),
       clear_background_image: async () => await tauriInvoke("clear_background_image"),
       open_themes_folder: async () => await tauriInvoke("open_themes_folder"),
+      check_for_app_update: async () => await tauriInvoke("check_for_app_update"),
+      install_app_update: async () => await tauriInvoke("install_app_update"),
     };
   }
 
@@ -1587,12 +1592,15 @@
     rerenderResults((root) => $$("[data-results-tab]", root).find((btn) => btn.dataset.resultsTab === next) || (focus ? root : null));
   }
 
-  function showRunCard(zip) {
+  /** `flown`: what a freecam flight reported at its end. A Save-Game run has none. */
+  function showRunCard(zip, flown = null) {
     const card = $("#runCard");
     if (!card) return;
     completedZip = String(zip);
+    completedFlight = Boolean(flown);
     const run = runByZip(completedZip);
-    $("#runCardRun").textContent = run ? runOptionLabel(run) : "";
+    $("#runCardTitle").textContent = !flown || flown.ok ? "Run completed" : "Flight not complete";
+    $("#runCardRun").textContent = flown ? `Freecam results ZIP${flown.zips.length > 1 ? ` (${flown.zips.length} made, this is the last one)` : ""}` : run ? runOptionLabel(run) : "";
     const file = $("#runCardFile");
     file.textContent = fileName(completedZip);
     file.title = cleanPath(completedZip);
@@ -1603,7 +1611,7 @@
     await refreshState();
     const run = runByZip(completedZip);
     selectedRunId = run ? run.id : null;
-    resultsTab = "savegame";
+    resultsTab = completedFlight ? "freecam" : "savegame";
     lastKitKeyForTab = activeKitKey();
     current = "results";
     renderAll();
@@ -2175,6 +2183,8 @@
     const parity = check.parity ? pill(`Console settings: ${check.parity.status}`, badgeClass(check.parity.status), check.parity.detail || "") : "";
     const heapMb = flight.nvidia_heap?.active_mb;
     const heap = heapMb ? pill(`Shader heap: ${heapMb} MB`, flight.nvidia_heap.state === "active" ? "pass" : "hold", flight.nvidia_heap.text) : "";
+    const closest = (Array.isArray(flight.closest_values) ? flight.closest_values : []).map((c) =>
+      pill(`Closest available: ${c.key} ${c.used}`, "hold", `The console uses ${c.want}. This build does not offer it, so the flight used the closest value it has.`)).join("");
     const findings = Array.isArray(check.findings) ? check.findings : [];
     const disturbed = passes.filter((p) => p.disturbances?.length).map((p) => `${zoneLabel(p)}: ${p.disturbances.join(", ")}.`);
     // The Reason box says it already when the outcome has a reason.
@@ -2201,7 +2211,7 @@
         </div>
         <div class="fps-bars">${passes.map((p) => fpsBar(zoneLabel(p), p.fps, scale, p.status)).join("") || `<div class="empty-state">No zone was recorded.</div>`}</div>
       </div>
-      ${gatePills || parity || heap ? `<div class="badge-row">${gatePills}${parity}${heap}</div>` : ""}
+      ${gatePills || parity || closest || heap ? `<div class="badge-row">${gatePills}${parity}${closest}${heap}</div>` : ""}
       ${disturbed.length ? `<details class="flight-findings"><summary>Disturbed zones: ${disturbed.length}</summary>
         ${disturbed.map((line) => `<div class="hint">${esc(line)}</div>`).join("")}</details>` : ""}
       ${findings.length ? `<details class="flight-findings"><summary>Log check: ${findings.length} ${findings.length === 1 ? "note" : "notes"}</summary>
@@ -2400,6 +2410,47 @@
     if (zips) zips.onclick = () => call("open_kit_zips_folder");
   }
 
+  function updateCardHtml() {
+    const noticeClass = updateState.error ? "" : "hidden";
+    return `<div class="glass-card" style="grid-column:1/-1;">
+      <h2 class="card-title">App Updates</h2>
+      <p class="card-sub">Dora Bench checks GitHub only when you click Check for updates. No background update request is made. The download is verified before it is installed.</p>
+      <div class="kv-list">
+        <div class="kv"><span class="k">Installed version</span><span class="v">v${esc(state.version || "-")}</span></div>
+        <div class="kv"><span class="k">Status</span><span class="v" id="updateStatus">${esc(updateState.status || "Not checked yet.")}</span></div>
+      </div>
+      <div class="card-sub ${updateState.notes ? "" : "hidden"}" id="updateNotes" style="white-space:pre-wrap;margin-top:8px;">${esc(updateState.notes || "")}</div>
+      <div class="inline-notice ${noticeClass}" id="updateNotice" role="alert">${esc(updateState.error || "")}</div>
+      <div class="toolbar-group" style="margin-top:10px;">
+        <button class="btn btn-sm" id="checkUpdates" ${updateState.busy ? "disabled" : ""}>Check for updates</button>
+        <button class="btn btn-sm btn-primary ${updateState.available ? "" : "hidden"}" id="installUpdate" ${updateState.busy || (state.live && state.live.running) ? "disabled" : ""}>Install update and restart</button>
+      </div>
+    </div>`;
+  }
+
+  function syncUpdateCard() {
+    const status = $("#updateStatus");
+    if (!status) return;
+    status.textContent = updateState.status || "Not checked yet.";
+    const notes = $("#updateNotes");
+    if (notes) {
+      notes.textContent = updateState.notes || "";
+      notes.classList.toggle("hidden", !updateState.notes);
+    }
+    const notice = $("#updateNotice");
+    if (notice) {
+      notice.textContent = updateState.error || "";
+      notice.classList.toggle("hidden", !updateState.error);
+    }
+    const check = $("#checkUpdates");
+    if (check) check.disabled = updateState.busy;
+    const install = $("#installUpdate");
+    if (install) {
+      install.classList.toggle("hidden", !updateState.available);
+      install.disabled = updateState.busy || Boolean(state.live && state.live.running);
+    }
+  }
+
   function renderSettings() {
     const s = state.settings || {};
     const fields = s.fields || [];
@@ -2473,6 +2524,7 @@
             <div class="value">${esc(s.testKit || "-")}</div>
           </div>
         </div>
+        ${updateCardHtml()}
         <div class="glass-card" style="grid-column:1/-1;">
           <h2 class="card-title">Kit &amp; Workspace</h2>
           <div class="kv-list">
@@ -2567,6 +2619,70 @@
     };
     const refresh = $("#settingsRefresh");
     if (refresh) refresh.onclick = () => refreshState();
+    const checkUpdates = $("#checkUpdates");
+    if (checkUpdates) checkUpdates.onclick = async () => {
+      if (updateState.busy) return;
+      const bridge = api();
+      if (!bridge || typeof bridge.check_for_app_update !== "function") {
+        toast("App updates are available in the desktop app.");
+        return;
+      }
+      updateState = { ...updateState, busy: true, status: "Checking for updates...", error: "" };
+      syncUpdateCard();
+      try {
+        const result = await bridge.check_for_app_update();
+        if (result && result.ok) {
+          if (result.available) {
+            updateState = {
+              checked: true, available: true, version: result.version || "",
+              notes: result.notes || "", status: `Version ${result.version} is available.`,
+              busy: false, error: "",
+            };
+            toast(`Dora Bench ${result.version} is available.`);
+          } else {
+            updateState = {
+              checked: true, available: false, version: "", notes: "",
+              status: "Dora Bench is up to date.", busy: false, error: "",
+            };
+            toast("Dora Bench is up to date.");
+          }
+        } else {
+          const message = (result && result.message) || "Update check returned no answer.";
+          updateState = { ...updateState, checked: true, available: false, status: "Could not check for updates.", busy: false, error: message };
+          toast(message);
+        }
+      } catch (err) {
+        const message = String(err && err.message ? err.message : err);
+        updateState = { ...updateState, checked: true, available: false, status: "Could not check for updates.", busy: false, error: message };
+        toast(message);
+      }
+      syncUpdateCard();
+    };
+    const installUpdate = $("#installUpdate");
+    if (installUpdate) installUpdate.onclick = async () => {
+      if (updateState.busy || !updateState.available) return;
+      const bridge = api();
+      if (!bridge || typeof bridge.install_app_update !== "function") return;
+      if (!window.confirm(`Install Dora Bench ${updateState.version}? Dora Bench will close and restart.`)) return;
+      updateState = { ...updateState, busy: true, status: `Downloading Dora Bench ${updateState.version}...`, error: "" };
+      syncUpdateCard();
+      try {
+        const result = await bridge.install_app_update();
+        if (result && result.ok) {
+          updateState = { ...updateState, busy: false, status: result.message || "Installing update. Dora Bench will restart." };
+          toast(updateState.status);
+        } else {
+          const message = (result && result.message) || "Could not install the update.";
+          updateState = { ...updateState, busy: false, status: "Update failed.", error: message };
+          toast(message);
+        }
+      } catch (err) {
+        const message = String(err && err.message ? err.message : err);
+        updateState = { ...updateState, busy: false, status: "Update failed.", error: message };
+        toast(message);
+      }
+      syncUpdateCard();
+    };
   }
 
   function renderView() {

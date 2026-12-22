@@ -23,11 +23,13 @@ mod kit_runner;
 mod memguard;
 mod nv_heap;
 mod outcome;
+mod pc_info;
 mod preflight;
 mod receipt;
 mod saved_paths;
 mod session_user;
 mod setup_script;
+mod updater;
 
 #[derive(Default)]
 struct AppState {
@@ -6844,6 +6846,7 @@ pub fn run() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .setup(|app| {
             let _ = seed_theme_files(&themes_dir());
@@ -6903,6 +6906,8 @@ pub fn run() {
             open_themes_folder,
             issue_report::prepare_issue_report,
             issue_report::open_issue_page,
+            updater::check_for_app_update,
+            updater::install_app_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bench Studio");

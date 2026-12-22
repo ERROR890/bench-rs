@@ -25,7 +25,8 @@ const STARTUP_TIMEOUT_SECS: u32 = 2400;
 const TITLE_ID: &str = "7952987A";
 const DEFAULT_FPS_CAP: u32 = 240;
 
-/// Dora's version of VIrage, which comes with Dora: https://github.com/ERROR890/VIrage
+/// Dora's modified fork of upstream VIrage 0.7.3 (GPL-3.0-or-later), not an official VIrage release:
+/// https://github.com/ERROR890/vIrager (tag `v0.1.0-dora.1`).
 pub const FORK_VERSION: &str = "0.1.0+dora.1";
 
 // VIrage release pins: the exe and dll digests must match as a pair.
@@ -228,28 +229,13 @@ fn known_pin_version(exe_sha: &str, dll_sha: &str) -> Result<Option<&'static str
     if let Some(version) = match_pins(exe_sha, dll_sha) {
         return Ok(Some(version));
     }
-    let exe = PINS
-        .iter()
-        .find(|(_, pin, _)| exe_sha == *pin)
-        .map(|(version, _, _)| *version);
-    let dll = PINS
-        .iter()
-        .find(|(_, _, pin)| dll_sha == *pin)
-        .map(|(version, _, _)| *version);
+    let exe = PINS.iter().find(|(_, pin, _)| exe_sha == *pin).map(|(version, _, _)| *version);
+    let dll = PINS.iter().find(|(_, _, pin)| dll_sha == *pin).map(|(version, _, _)| *version);
     match (exe, dll) {
         (None, None) => Ok(None),
-        (Some(exe), Some(dll)) => Err(format!(
-            "virage.exe is from VIrage {exe} but tools\\virage.dll is from {dll}; \
-             use the virage.exe and virage.dll from the same release"
-        )),
-        (Some(exe), None) => Err(format!(
-            "virage.exe is from VIrage {exe} but tools\\virage.dll is not from a known VIrage \
-             release; use the virage.exe and virage.dll from the same release"
-        )),
-        (None, Some(dll)) => Err(format!(
-            "tools\\virage.dll is from VIrage {dll} but virage.exe is not from a known VIrage \
-             release; use the virage.exe and virage.dll from the same release"
-        )),
+        (Some(exe), Some(dll)) => Err(format!("virage.exe is from VIrage {exe} but tools\\virage.dll is from {dll}; use the virage.exe and virage.dll from the same release")),
+        (Some(exe), None) => Err(format!("virage.exe is from VIrage {exe} but tools\\virage.dll is not from a known VIrage release; use the virage.exe and virage.dll from the same release")),
+        (None, Some(dll)) => Err(format!("tools\\virage.dll is from VIrage {dll} but virage.exe is not from a known VIrage release; use the virage.exe and virage.dll from the same release")),
     }
 }
 
@@ -472,6 +458,75 @@ fn parse_ini(text: &str) -> Vec<IniSection> {
         }
     }
     sections
+}
+
+/// Console values that some builds do not offer, by the names a build may use for them. Such a build
+/// flies with the closest value it has, and the results say so.
+const CLOSEST_KEYS: [(&str, &str); 3] = [
+    ("grass_lod", "grass_lod"),
+    ("texture_level_bias", "texture_level_bias"),
+    ("manual_mip_bias", "texture_level_bias"),
+];
+
+/// A console value the build refused, and the closest one it offers.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Closest {
+    /// The kit's name of the option.
+    pub key: String,
+    pub want: String,
+    pub used: String,
+}
+
+/// Reads from a build's log which console values it refused:
+/// "`0.8` is not a value of grass_lod (default, 0.25, 0.5, 0.75, 1), ignored".
+/// Between two equally close values the one nearer to 0 is used.
+pub fn closest_values(log: &str) -> Vec<Closest> {
+    let mut found: Vec<Closest> = Vec::new();
+    for line in crate::audit::strip_ansi(log).lines() {
+        let Some((before, after)) = line.split_once("` is not a value of ") else { continue };
+        let Some((_, want)) = before.rsplit_once('`') else { continue };
+        let Some((name, offered)) = after.split_once(" (") else { continue };
+        let Some((offered, _)) = offered.split_once(')') else { continue };
+        let Some((_, key)) = CLOSEST_KEYS.iter().find(|(build, _)| *build == name) else { continue };
+        let number = |text: &str| text.trim().parse::<f64>().ok().filter(|value| value.is_finite());
+        let Some(target) = number(want) else { continue };
+        let rank = |text: &str| number(text).map(|value| ((value - target).abs(), value.abs()));
+        let used = offered.split(',').map(str::trim).filter_map(|text| Some((rank(text)?, text)))
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        let Some((_, used)) = used else { continue };
+        if !found.iter().any(|value| value.key == *key) {
+            found.push(Closest { key: key.to_string(), want: want.to_string(), used: used.to_string() });
+        }
+    }
+    found
+}
+
+/// The console profile with the closest values in place of the refused ones.
+pub fn with_closest(profile_ini: &str, closest: &[Closest]) -> String {
+    profile_ini.lines().map(|line| {
+        let key = line.split('=').next().unwrap_or("").trim();
+        match closest.iter().find(|value| value.key.eq_ignore_ascii_case(key)) {
+            Some(value) if line.contains('=') => format!("{key} = {}\n", value.used),
+            _ => format!("{line}\n"),
+        }
+    }).collect()
+}
+
+/// The newest warm-up log of an earlier flight of this build, for a flight without a warm-up. A log older
+/// than the build's exe is from another version of the build.
+pub fn earlier_warmup_log(root: &Path, slug: &str, console: &Console, build_exe: &Path) -> Option<PathBuf> {
+    let built = fs::metadata(build_exe).and_then(|meta| meta.modified()).ok()?;
+    let wanted = format!("{slug}-{}", console.id());
+    let mut logs: Vec<(SystemTime, PathBuf)> = fs::read_dir(root).ok()?.flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().split_once('-').is_some_and(|(_, rest)| rest == wanted))
+        .filter_map(|entry| {
+            let log = find_run(&entry.path().join("warmup")).ok()?.join("victory.log");
+            let written = fs::metadata(&log).and_then(|meta| meta.modified()).ok()?;
+            (written > built).then_some((written, log))
+        })
+        .collect();
+    logs.sort();
+    logs.pop().map(|(_, log)| log)
 }
 
 /// Write the title settings.ini from a kit console profile and return the
@@ -1392,7 +1447,7 @@ mod tests {
                 "c40a7fb252724c2d6f76ab4ad748049b2f4e19a77c023385b204c0982f5ef571",
                 "f355287bdc07ca237b9f6050a290bf4ae443b2db6d7e2489d3302e7dd2ce00fa"
             ),
-            Some(FORK_VERSION)
+            Some("0.1.0+dora.1")
         );
         assert_eq!(
             match_pins(
@@ -1860,6 +1915,54 @@ texture_level_bias = -1.5
         assert_eq!(ini_value(&sections, "untested", "decoration_texture_shift"), Some("1"));
         assert_eq!(ini_value(&sections, "untested", "decoration_resolution_shift"), Some("1"));
         assert!(!text.contains("console 30"), "comments must be stripped");
+    }
+
+    const REFUSED_LOG: &str = "2026-12-22T18:00:39Z  WARN larp_hle::settings: settings: D:\\x\\settings.ini line 42: `4` is not a value of volumetrics_quality (default, low, medium, high, ultra), ignored
+\u{1b}[33m WARN\u{1b}[0m settings: x line 53: `0.8` is not a value of grass_lod (default, 0.25, 0.5, 0.75, 1, 1.5, 2, 4), ignored
+ WARN settings: x line 110: unknown key `texture_level_bias`, ignored
+ WARN settings: x line 131: `-1.5` is not a value of manual_mip_bias (default, -2, -1, -0.5, 0, 0.5, 1), ignored
+";
+
+    #[test]
+    fn a_refused_console_value_becomes_the_closest_one() {
+        let closest = closest_values(REFUSED_LOG);
+        let short: Vec<_> = closest.iter().map(|c| (c.key.as_str(), c.want.as_str(), c.used.as_str())).collect();
+        assert_eq!(short, [("grass_lod", "0.8", "0.75"), ("texture_level_bias", "-1.5", "-1")]);
+        assert!(closest_values("all options set").is_empty());
+
+        let guard = TempDir::new("closest");
+        let dir = write_title_settings(&with_closest(SERIES_S_INI, &closest), 0, guard.path()).unwrap();
+        let (sections, total, duplicates) = parse_output_ini(&fs::read_to_string(dir.join("settings.ini")).unwrap());
+        assert_eq!(ini_value(&sections, "untested", "grass_lod"), Some("0.75"));
+        assert_eq!(ini_value(&sections, "untested", "texture_level_bias"), Some("-1"));
+        assert_eq!(ini_value(&sections, "untested", "manual_mip_bias"), Some("-1"));
+        assert_eq!(duplicates, 0);
+
+        // Without a refused value the file stays the same.
+        let plain = TempDir::new("closestnone");
+        let dir = write_title_settings(&with_closest(SERIES_S_INI, &[]), 0, plain.path()).unwrap();
+        let (sections, same_total, _) = parse_output_ini(&fs::read_to_string(dir.join("settings.ini")).unwrap());
+        assert_eq!((same_total, ini_value(&sections, "untested", "grass_lod")), (total, Some("0.8")));
+    }
+
+    #[test]
+    fn a_flight_without_a_warm_up_reads_the_newest_earlier_one() {
+        let guard = TempDir::new("earlierlog");
+        let exe = guard.path().join("build.exe");
+        fs::write(&exe, "x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        for (flight, text) in [("20260101T000000Z-my-build-series-s", "old"), ("20260102T000000Z-my-build-series-s", "new"),
+            ("20260103T000000Z-other-my-build-series-s", "other build"), ("20260104T000000Z-my-build-series-x", "other console")] {
+            let run = guard.path().join(flight).join("warmup").join("run1");
+            fs::create_dir_all(&run).unwrap();
+            fs::write(run.join("run.json"), "{}").unwrap();
+            fs::write(run.join("victory.log"), text).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let log = earlier_warmup_log(guard.path(), "my-build", &Console::S, &exe).expect("a log");
+        assert_eq!(fs::read_to_string(log).unwrap(), "new");
+        fs::write(&exe, "newer build").unwrap();
+        assert_eq!(earlier_warmup_log(guard.path(), "my-build", &Console::S, &exe), None);
     }
 
     #[test]
