@@ -77,6 +77,7 @@ The upcoming pre-release target is `0.1.2-rc15`. Beta and release candidate buil
 - **Console windows:** background telemetry helpers, preload scripts, and launcher wrappers are launched hidden; keep live logs visible in the app's **Live Console**.
 - **Failed runs:** incomplete or cancelled runs are quarantined under `failed_runs/`; check the Gates & Logs view and `%TEMP%\DoraBench` logs for details.
 - **Privacy:** result ZIPs scrub Windows user-profile paths, account names, and machine names from packed logs and JSON before archiving.
+- **Report a problem:** **Report Issue** opens a pre-filled GitHub issue in your browser and copies the full log. User names, computer names, e-mail addresses and secrets are taken out. Dora sends nothing itself: read the text, then submit it on GitHub.
 - **Kit scripts:** `assets/kit3` is the bundled Alternate Kit source; keep `assets/activity-bench-kit.zip` in sync after editing kit scripts.
 
 ## License

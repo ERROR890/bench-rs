@@ -17,6 +17,7 @@ mod family;
 mod freecam;
 mod freecam_run;
 mod hw_meta;
+mod issue_report;
 mod kit_runner;
 mod memguard;
 mod preflight;
@@ -5660,6 +5661,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             "state": outgoing_state,
             "code": finished.exit_code,
             "label": prepared.kit_label,
+            "build": prepared.target_slug,
             "status": final_status,
         });
         if heap_retried {
@@ -6553,6 +6555,8 @@ pub fn run() {
             set_background_image,
             clear_background_image,
             open_themes_folder,
+            issue_report::prepare_issue_report,
+            issue_report::open_issue_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bench Studio");

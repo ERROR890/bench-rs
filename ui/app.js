@@ -31,11 +31,17 @@
   let freecamNotice = ""; // why the last flight did not start or finish
   let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false };
 
+  let lastFailure = null; // the last failed run: reason, build, scene, kit, its log and the banner text
+  let runScene = ""; // the pass that runs now
+  const reportLog = []; // more lines than the console shows, for "Report Issue"
+
   function pushLiveLog(text) {
     const now = new Date();
     const stamp = [now.getHours(), now.getMinutes(), now.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
     liveLogLines.push(`[${stamp}] ${String(text)}`);
     if (liveLogLines.length > 500) liveLogLines.splice(0, liveLogLines.length - 500);
+    reportLog.push(liveLogLines[liveLogLines.length - 1]);
+    if (reportLog.length > 5000) reportLog.splice(0, reportLog.length - 5000);
     const el = $("#liveConsole");
     if (el) {
       el.textContent = liveLogLines.join("\n");
@@ -71,12 +77,14 @@
           if (liveState) liveState.textContent = "ELEVATED_HANDOFF";
           toast(payload.message || "Elevated window opened; waiting for the elevated run.");
         }
+        if (payload.state === "FINISHED") noteRunEnd(payload);
         if (["FINISHED", "ELEVATED_HANDOFF", "BUILD_FINISHED"].includes(payload.state)) {
           setTimeout(() => refreshState(), 250);
         }
       });
       ev.listen("run:telemetry", (event) => {
         const payload = event.payload || {};
+        if (payload.scene) runScene = payload.scene;
         const fpsEl = $("#liveFps");
         if (fpsEl && payload.fps) fpsEl.textContent = `Live FPS: ${payload.fps}`;
         const vramEl = $("#liveVram");
@@ -113,6 +121,61 @@
         }
       });
     } catch (_) {}
+  }
+
+  // Keeps what a report needs of a failed run, because a queue goes on and its log scrolls away.
+  function noteRunEnd(payload) {
+    const scene = runScene;
+    runScene = "";
+    if (payload.status === "completed") lastFailure = null;
+    if (payload.status !== "error") return;
+    const reason = payload.detail || `Exit ${payload.code ?? "unknown"}`;
+    const freecamRun = payload.label === "Freecam";
+    lastFailure = {
+      reason,
+      scene,
+      build: payload.build || (freecamRun ? freecamForm.slug : ""),
+      kit: freecamRun ? "" : payload.label || "",
+      log: reportLog.slice(),
+      notice: `Run failed: ${reason}`,
+    };
+    // A STOP message is already in the banner and says more.
+    if (!freecamRun && !benchNotice) showBenchNotice(lastFailure.notice);
+  }
+
+  // Opens a pre-filled GitHub issue in the browser and puts the full log on the clipboard.
+  async function reportIssue(btn) {
+    if (btn.disabled) return;
+    if (!isTauri()) { toast("Dora Bench bridge is not ready"); return; }
+    btn.disabled = true;
+    try {
+      const { notice, ...report } = lastFailure || { kit: state?.project?.testKit || "", log: reportLog };
+      const issue = await tauriInvoke("prepare_issue_report", { report });
+      // Copy first: the page loses the focus, and with it the clipboard, when the browser opens.
+      const copied = Boolean(issue.log) && await copyText(issue.log);
+      await tauriInvoke("open_issue_page", { url: issue.url });
+      if (copied) toast(issue.shortened ? "Full log copied. Paste it into the GitHub issue, only its end fits there." : "GitHub opened. The log is also on your clipboard.");
+      else toast(issue.log ? "GitHub opened, but the log could not be copied." : "GitHub opened in your browser.");
+    } catch (err) {
+      toast(String(err && err.message ? err.message : err));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try { return document.execCommand("copy"); } catch (_) { return false; } finally { area.remove(); }
+    }
   }
 
   function displayKitName(value) {
@@ -421,9 +484,13 @@
     return `<button class="btn btn-sm btn-primary" data-fix-perms="1"${data}>Fix Permissions (Admin)</button>`;
   }
 
-  // The text of the yellow banner, with the repair button when the message is about access.
+  // The text of the yellow banner, with the repair button when the message is about access and the
+  // report button when a run failed.
   function noticeHtml(text) {
-    return `${esc(text)}${text && PERM_BLOCK_RE.test(text) ? ` ${permFixButtonHtml(text)}` : ""}`;
+    const denied = Boolean(text) && PERM_BLOCK_RE.test(text);
+    const report = denied || /\bSTOP:/.test(text) || (text && text === lastFailure?.notice)
+      ? ' <button class="btn btn-sm" data-report-issue="1">Report Issue</button>' : "";
+    return `${esc(text)}${denied ? ` ${permFixButtonHtml(text)}` : ""}${report}`;
   }
 
   // Runs the elevated permission reset for kit folders a non-elevated run cannot write
@@ -465,6 +532,8 @@
   document.addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-fix-perms]");
     if (btn) fixPermissions(btn);
+    const report = ev.target.closest("[data-report-issue]");
+    if (report) reportIssue(report);
   });
 
   function setStatus(text) {

@@ -155,14 +155,25 @@ mod win {
 
 #[cfg(windows)]
 pub fn free_ram_mb() -> Option<u64> {
+    ram_mb().map(|(_, free)| free)
+}
+
+/// Total and free RAM.
+#[cfg(windows)]
+pub fn ram_mb() -> Option<(u64, u64)> {
     unsafe {
         let mut status: win::MemoryStatusEx = std::mem::zeroed();
         status.dw_length = std::mem::size_of::<win::MemoryStatusEx>() as u32;
         if win::GlobalMemoryStatusEx(&mut status) == 0 {
             return None;
         }
-        Some(status.ull_avail_phys / (1024 * 1024))
+        Some((status.ull_total_phys / (1024 * 1024), status.ull_avail_phys / (1024 * 1024)))
     }
+}
+
+#[cfg(not(windows))]
+pub fn ram_mb() -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(not(windows))]
