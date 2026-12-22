@@ -4671,41 +4671,6 @@ fn standard_setup_missing_message(root: &Path, assets_root: Option<&Path>, write
 }
 
 fn repair_activity_kit_scripts(root: &Path) {
-    fn patch(path: &Path, replacements: &[(&str, &str)]) {
-        if !path.is_file() { return; }
-        let original = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(err) => {
-                log_permission_reset_warning(format!("Could not read {}: {}", path.display(), err));
-                return;
-            }
-        };
-        let mut updated = original.clone();
-        for (old, new) in replacements {
-            if updated.contains(old) {
-                updated = updated.replace(old, new);
-            }
-        }
-        if updated != original {
-            if let Err(err) = fs::write(path, updated) {
-                log_permission_reset_warning(format!("Could not update {}: {}", path.display(), err));
-            }
-        }
-    }
-    patch(
-        &root.join("scripts").join("pc_info.ps1"),
-        &[(
-            "$nv = & nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>$null",
-            "$nv = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { & nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>$null }",
-        )],
-    );
-    patch(
-        &root.join("scripts").join("bench.ps1"),
-        &[(
-            "$q = & nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null",
-            "$q = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { & nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null }",
-        )],
-    );
     // The results-folder fallback: point run_bench.ps1 and pack_run.ps1 at
     // BENCH_RESULTS_DIR so an os error 5 results folder does not stop the run.
     for (name, patch_fn) in [
@@ -4726,11 +4691,6 @@ fn repair_activity_kit_scripts(root: &Path) {
             Err(err) => log_permission_reset_warning(format!("Could not read {}: {}", path.display(), err)),
         }
     }
-    let uint_fix = [(
-        "SetConsoleMode(h, m & ~0x0040)",
-        "SetConsoleMode(h, m & ~0x40u)",
-    )];
-    patch(&root.join("scripts").join(".dora-run.ps1"), &uint_fix);
     let start_bench = root.join("Start-Bench.ps1");
     if start_bench.is_file() {
         let original = match fs::read_to_string(&start_bench) {
@@ -4740,7 +4700,7 @@ fn repair_activity_kit_scripts(root: &Path) {
                 return;
             }
         };
-        let mut text = original.replace("SetConsoleMode(h, m & ~0x0040)", "SetConsoleMode(h, m & ~0x40u)");
+        let mut text = original.clone();
         match patch_start_bench_text(&text) {
             Ok(updated) => {
                 text = patch_start_bench_nvidia_heap_text(&updated);
@@ -7858,16 +7818,14 @@ mod tests {
     }
 
     fn apply_runtime_start_bench_patches(source: &str) -> String {
-        let uint_fixed = source.replace("SetConsoleMode(h, m & ~0x0040)", "SetConsoleMode(h, m & ~0x40u)");
-        patch_start_bench_text(&uint_fixed).expect("patch Start-Bench.ps1")
+        patch_start_bench_text(source).expect("patch Start-Bench.ps1")
     }
 
     #[test]
     fn start_bench_permission_patch_is_complete_idempotent_and_repairs_run1() {
         let out = ps_check_dir();
         let source = unpatched_start_bench();
-        let base = source.replace("SetConsoleMode(h, m & ~0x0040)", "SetConsoleMode(h, m & ~0x40u)");
-        let patched = patch_start_bench_text(&base).expect("patch unpatched Start-Bench.ps1");
+        let patched = patch_start_bench_text(&source).expect("patch unpatched Start-Bench.ps1");
         assert!(text_has_permission_reset(&patched));
         assert_eq!(patched.matches("# dora-perm-reset v3 begin").count(), 3);
         assert_eq!(patched.matches("# dora-perm-reset v3 end").count(), 3);
@@ -7899,7 +7857,7 @@ mod tests {
         let no_restore = patched.replace("    $global:LASTEXITCODE = $saved\n", "");
         assert!(!text_has_permission_reset(&no_restore), "post block must restore exit code");
 
-        let mut run1 = base.replacen(
+        let mut run1 = source.replacen(
             "$dir = $PSScriptRoot\n",
             &format!("$dir = $PSScriptRoot\n{}\n\n", RUN1_RESET_KIT_PERMISSIONS_PS),
             1,
@@ -7919,7 +7877,7 @@ mod tests {
         assert!(!repaired.contains("$doraBenchCode"), "Run 1 patch must be stripped");
         fs::write(out.join("Start-Bench.run1-repaired.ps1"), &repaired).expect("write repaired Start-Bench");
 
-        let missing_anchor = base.replace("$dir = $PSScriptRoot\n", "$dir = $PSScriptRoot # moved\n");
+        let missing_anchor = source.replace("$dir = $PSScriptRoot\n", "$dir = $PSScriptRoot # moved\n");
         let before = missing_anchor.clone();
         assert!(patch_start_bench_text(&missing_anchor).is_err());
         assert_eq!(missing_anchor, before, "missing anchor must leave script unchanged");
