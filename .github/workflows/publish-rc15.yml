@@ -1,0 +1,77 @@
+# One-time job: publishes v0.1.2-rc15 with the files from GTAHub, then removes the rc14 release page. Tags stay.
+name: publish-rc15
+on:
+  push:
+    branches: [publish-rc15]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.1.2-rc15
+      OLD: v0.1.2-rc14
+      COMMIT: 69a4ce6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish, then remove rc14
+        run: |
+          set +e
+          cat > work.sh <<'WORK'
+          set -euo pipefail
+          cat > sums <<'S'
+          71f58f27affdb1cda49b8f85660c61868cbbbc8e84efca229dc0060436c6dce1  Dora-Bench-0.1.2-rc15-win-x64.zip
+          a801708a48617b6e3e5b32386febaca6907bc6d3f565b2f5973eee75de84cbb4  virage-v0.7.3-source.zip
+          S
+          for f in $(awk '{print $2}' sums); do
+            curl -fsSL --retry 5 --retry-all-errors -o "$f" "https://git.gtahub.st/error_890/bench-rs/releases/download/$TAG/$f"
+          done
+          sha256sum -c sums
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --prerelease --title "Dora Bench $TAG" --notes-file rc15-notes.md
+          fi
+          gh release upload "$TAG" $(awk '{print $2}' sums) --clobber
+          mkdir check
+          gh release download "$TAG" -D check
+          (cd check && sha256sum -c ../sums)
+          echo "PUBLISHED $TAG"
+          if gh release view "$OLD" >/dev/null 2>&1; then
+            gh release delete "$OLD" --yes
+            echo "REMOVED $OLD"
+          fi
+          echo "LEFT:"
+          gh release list --limit 50
+          WORK
+          bash work.sh > result.txt 2>&1
+          echo "EXIT $?" >> result.txt
+          full=$(git rev-parse "$COMMIT")
+          for i in $(seq 1 60); do
+            runs=$(gh run list --commit "$full" --json databaseId,name,event,headBranch,status,conclusion -q '.[] | "\(.databaseId) \(.name) \(.headBranch) \(.status) \(.conclusion)"')
+            [ -n "$runs" ] && ! echo "$runs" | grep -qv ' completed ' && break
+            sleep 30
+          done
+          {
+            echo "CI for $COMMIT:"
+            echo "$runs"
+            for id in $(echo "$runs" | awk '{print $1}'); do
+              gh run view "$id" --json jobs -q '.jobs[] | "  \(.name): \(.conclusion)"'
+              gh run view "$id" --log-failed 2>/dev/null | tail -n 40
+            done
+          } >> result.txt 2>&1
+          cat result.txt
+      - name: Report through git
+        if: always()
+        run: |
+          git config user.name "$(git log -1 --format=%an)"
+          git config user.email "$(git log -1 --format=%ae)"
+          git checkout -q --orphan publish-rc15-result
+          git rm -rq --cached .
+          git add -f result.txt
+          git commit -qm "Result of the rc15 publish job"
+          git push -q origin publish-rc15-result
