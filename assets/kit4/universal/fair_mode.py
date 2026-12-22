@@ -41,6 +41,22 @@ def load_switches(kit_root: Path):
     return [(x["name"], str(x["value"])) for x in data["switches"]], dict(data["resolution"])
 
 
+# The game's quality level 4 is called Custom. Some builds print the name, some the number.
+LEVEL_4_KEYS = ("volumetrics_quality", "water_quality")
+
+
+def load_harmless(kit_root: Path):
+    """Log lines that share a shortcut's wording but lower nothing."""
+    data = json.loads((fair_dir(kit_root) / "cuts.json").read_text(encoding="utf-8"))
+    return data.get("harmless", [])
+
+
+def load_checked(kit_root: Path):
+    """Lines of a build's own passed check: listed as information, not as a shortcut (cuts.json, _checked)."""
+    data = json.loads((fair_dir(kit_root) / "cuts.json").read_text(encoding="utf-8"))
+    return [(x["pattern"], x["what"]) for x in data.get("checked", [])]
+
+
 def load_cuts(kit_root: Path):
     data = json.loads((fair_dir(kit_root) / "cuts.json").read_text(encoding="utf-8"))
     return [(x["pattern"], x["what"]) for x in data["cuts"]]
@@ -223,7 +239,10 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
         if k:
             expect[k] = v
     cuts = load_cuts(kit_root)
+    harmless = load_harmless(kit_root)
+    checked = load_checked(kit_root)
     findings = []
+    information = []
     held = not own_settings
     for log in sorted(out.glob("*.game.log")):
         tag = log.name[:-len(".game.log")]
@@ -243,6 +262,9 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
                 k, _, v = kv.partition("=")
                 if k:
                     got[k] = v
+            for k in LEVEL_4_KEYS:
+                if got.get(k, "").lower() == "custom":
+                    got[k] = "4"
             wrong, missing = {}, []
             for k, want in expect.items():
                 if tag.endswith("-rtoff") and k in RT_KEYS:
@@ -259,6 +281,17 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
                 findings.append({"pass": tag, "kind": "not in read-back",
                                  "detail": "no such option in this build: the game keeps its own value",
                                  "keys": missing})
+        for pattern in harmless:
+            everything = re.sub(pattern, "", everything, flags=re.I)
+        for pattern, what in checked:
+            # Passed means every check passed: both numbers are the same, and not 0.
+            ok = [m for m in re.finditer(pattern, everything, re.I)
+                  if m.group(1) == m.group(2) and re.search("[1-9]", m.group(1))]
+            if not ok:
+                continue
+            information.append({"pass": tag, "what": what, "line": re.sub(r"\s+", " ", ok[0].group(0))[:200]})
+            for m in ok:
+                everything = everything.replace(m.group(0), "")
         for pattern, what in cuts:
             m = re.search(pattern, everything, re.I)
             if not m:
@@ -285,8 +318,9 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
     (out / "fair.json").write_text(json.dumps({
         "standard": "actiVIty fair test: console profile + shortcuts off", "console": console, "fps": 60,
         "consoleValuesHeld": held, "ranOnOwnSettings": own_settings, "restored": list(restores),
-        "findings": findings, "imageDetail": detail}, indent=2), encoding="ascii")
-    print(f"fair check: console values held {held}, restored {len(restores)}, findings {len(findings)}")
+        "findings": findings, "information": information, "imageDetail": detail}, indent=2), encoding="ascii")
+    print(f"fair check: console values held {held}, restored {len(restores)}, findings {len(findings)}, "
+          f"information {len(information)}")
 
 
 def mark_site(run_dir: Path, console: str, rt_kind: str):

@@ -88,6 +88,7 @@ files, so both kits always run the same test:
   console's other passes are skipped and `OUT-OF-MEMORY.json` says why;
 - `fair.json`: did the console values hold (the read-back Setup adds to each build), shortcuts found in the game
   logs (`fair\cuts.json`), what was restored, black pictures, picture detail (`<tag>.shots.json`, needs Pillow).
+  `information` lists what is not a shortcut but worth seeing, such as ReVIve's checked native 16-bit shader math.
 
 It is on in queue mode (`--queue`) and, with `"fair_test": true` and `suite.console` set, for direct-config runs,
 which is how a build started by a plain command (or on Linux) gets the same test. `"fair_test": false` gives the

@@ -27,5 +27,8 @@ Set-BuildEnv PRELOAD_SCREEN ('0')
 # ReVIve's window title has no fps and draws unless asked, and the bench reads both from there: without them it
 # never presses a key or starts measuring.
 $env:LARP_CAPTION_DIAG = '1'
+# The console adds a second texture LOD bias, where the game puts its upscaler's. ReVIve leaves it out unless
+# asked, so its textures are softer than the console's.
+$env:LARP_SECOND_BIAS = '1'
 $logs = Join-Path $Kit "gamelogs\$BuildName"
 New-Item -ItemType Directory -Force (Get-BuildEnv HOME), (Get-BuildEnv CACHE_DIR), $logs | Out-Null

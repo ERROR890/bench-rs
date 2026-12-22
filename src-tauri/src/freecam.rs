@@ -379,10 +379,14 @@ pub fn fsr_folder(work: &Path) -> Option<PathBuf> {
 }
 
 /// What the kits' victory-env.ps1 sets for a VIctory-family build and a flight needs too.
-/// On Series S the game's own upscaler is AMD FSR 4, which ReVIve runs through AMD's PC files.
+/// On Series S the game's own upscaler is AMD FSR 4, which ReVIve runs through AMD's PC files. ReVIve also
+/// leaves out the console's second texture LOD bias unless asked.
 pub fn victory_environment(prefixes: &[String], fsr: Option<&Path>) -> Vec<(String, OsString)> {
-    let Some(fsr) = fsr else { return Vec::new() };
-    prefixes.iter().map(|prefix| (format!("{prefix}FIDELITYFX_DIR"), fsr.as_os_str().to_owned())).collect()
+    let mut out = vec![("LARP_SECOND_BIAS".to_string(), OsString::from("1"))];
+    if let Some(fsr) = fsr {
+        out.extend(prefixes.iter().map(|prefix| (format!("{prefix}FIDELITYFX_DIR"), fsr.as_os_str().to_owned())));
+    }
+    out
 }
 
 fn push_var(out: &mut Vec<(String, Option<String>)>, name: String, value: Option<String>) {
@@ -1783,6 +1787,14 @@ mod tests {
             assert!(env.contains(&(name.to_string(), OsString::from("runtimes/fsr"))), "{name}");
         }
         assert!(!victory_environment(&prefixes, None).iter().any(|(name, _)| name.ends_with("FIDELITYFX_DIR")));
+    }
+
+    #[test]
+    fn victory_flights_ask_for_the_second_lod_bias() {
+        for fsr in [None, Some(Path::new("runtimes/fsr"))] {
+            let env = victory_environment(&["VICTORY_".to_string()], fsr);
+            assert_eq!(env.iter().filter(|(name, value)| name == "LARP_SECOND_BIAS" && value == "1").count(), 1);
+        }
     }
 
     #[test]

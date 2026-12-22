@@ -96,7 +96,14 @@ function Add-FairReadback([string]$Src) {
 # After a run: did the console profile hold, which shortcuts were active, what was restored. Writes fair.json
 # (the actiVIty team proposes the point deductions from it; nothing here changes a score by itself).
 # The shortcuts looked for in the game logs: fair\cuts.json (shared with universal\fair_mode.py).
-$FairCuts = @((Get-Content (Join-Path $FairDir 'cuts.json') -Raw | ConvertFrom-Json).cuts | ForEach-Object { ,@($_.pattern, $_.what) })
+$fairCutsJson = Get-Content (Join-Path $FairDir 'cuts.json') -Raw | ConvertFrom-Json
+$FairCuts = @($fairCutsJson.cuts | ForEach-Object { ,@($_.pattern, $_.what) })
+# Log lines that share a shortcut's wording but lower nothing: taken out first.
+$FairHarmless = @($fairCutsJson.harmless)
+# Lines of a build's own passed check: listed as information, not as a shortcut (cuts.json, _checked).
+$FairChecked = @($fairCutsJson.checked)
+# The game's quality level 4 is called Custom. Some builds print the name, some the number.
+$FairLevel4 = 'volumetrics_quality', 'water_quality'
 # A pass whose picture is black (or nearly): most shots darker than 8 of 255 on average. Such a pass counts as failed,
 # as a crash does (run_bench.ps1), so the switch that causes it is found and given its default back.
 function Test-FairBlack([string]$Dir) {
@@ -120,6 +127,7 @@ function Write-FairCheck([string]$Out, [string]$Console, $Restores, [bool]$OwnSe
     $expect = [ordered]@{}
     foreach ($l in Get-Content (Join-Path $FairDir "profiles\$Console.expect")) { $k, $v = $l -split '=', 2; if ($k) { $expect[$k] = $v } }
     $findings = [System.Collections.Generic.List[object]]::new(); $held = -not $OwnSettings
+    $information = [System.Collections.Generic.List[object]]::new()
     foreach ($log in Get-ChildItem $Out -Filter *.game.log -ErrorAction SilentlyContinue) {
         $tag = $log.Name -replace '\.game\.log$', ''
         if ($tag -match '-probe\d+$') { continue }
@@ -134,10 +142,20 @@ function Write-FairCheck([string]$Out, [string]$Console, $Restores, [bool]$OwnSe
         $rtKeys = 'bvh_quality', 'rt_directional_shadows', 'rt_local_shadows', 'rt_lod_light_shadows', 'rt_dynamic_shadows'
         foreach ($m in @($rbs | Select-Object -Last 1)) {
             $got = @{}; foreach ($kv in ($m.Groups[2].Value.Trim() -split ' ')) { $k, $v = $kv -split '=', 2; if ($k) { $got[$k] = $v } }
+            foreach ($k in $FairLevel4) { if ($got[$k] -eq 'custom') { $got[$k] = '4' } }
             $wrong = [ordered]@{}; $missing = @()
             foreach ($k in $expect.Keys) { if ($tag -like '*-rtoff' -and $k -in $rtKeys) { continue }; if (-not $got.ContainsKey($k)) { $missing += $k } elseif ($got[$k] -ne $expect[$k]) { $wrong[$k] = "want $($expect[$k]), got $($got[$k])" } }
             if ($wrong.Count) { $held = $false; $findings.Add([ordered]@{ pass = $tag; kind = 'console values not held'; apply = [int]$m.Groups[1].Value; wrong = $wrong }) }
             if ($missing.Count) { $findings.Add([ordered]@{ pass = $tag; kind = 'not in read-back'; detail = 'no such option in this build: the game keeps its own value'; keys = $missing }) }
+        }
+        foreach ($h in $FairHarmless) { $all = [regex]::Replace($all, $h, '', 'IgnoreCase') }
+        foreach ($c in $FairChecked) {
+            # Passed means every check passed: both numbers are the same, and not 0.
+            $ok = @([regex]::Matches($all, $c.pattern, 'IgnoreCase') | Where-Object { $_.Groups[1].Value -eq $_.Groups[2].Value -and $_.Groups[1].Value -match '[1-9]' })
+            if (-not $ok.Count) { continue }
+            $line = $ok[0].Value -replace '\s+', ' '
+            $information.Add([ordered]@{ pass = $tag; what = $c.what; line = $line.Substring(0, [math]::Min(200, $line.Length)) })
+            foreach ($m in $ok) { $all = $all.Replace($m.Value, '') }
         }
         foreach ($c in $FairCuts) {
             $m = [regex]::Match($all, $c[0], 'IgnoreCase')
@@ -160,7 +178,7 @@ function Write-FairCheck([string]$Out, [string]$Console, $Restores, [bool]$OwnSe
     foreach ($s in Get-ChildItem $Out -Filter *.shots.json -ErrorAction SilentlyContinue) { $detail[($s.Name -replace '\.shots\.json$', '')] = (Get-Content $s.FullName -Raw | ConvertFrom-Json).median_detail }
     [ordered]@{
         standard = 'actiVIty fair test: console profile + shortcuts off'; console = $Console; fps = 60
-        consoleValuesHeld = $held; ranOnOwnSettings = $OwnSettings; restored = @($Restores); findings = @($findings); imageDetail = $detail
+        consoleValuesHeld = $held; ranOnOwnSettings = $OwnSettings; restored = @($Restores); findings = @($findings); information = @($information); imageDetail = $detail
     } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $Out 'fair.json') -Encoding ascii
-    "fair check: console values held $held, restored $(@($Restores).Count), findings $($findings.Count)"
+    "fair check: console values held $held, restored $(@($Restores).Count), findings $($findings.Count), information $($information.Count)"
 }

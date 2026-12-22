@@ -303,6 +303,13 @@ fn value_ok(key: &str, expected: &str, actual: &str, fps_cap: u32) -> bool {
     if expected == actual {
         return true;
     }
+    // The game's quality level 4 is called Custom. Some builds print the name, some the number.
+    if matches!(key, "volumetrics_quality" | "water_quality")
+        && expected == "4"
+        && actual.eq_ignore_ascii_case("custom")
+    {
+        return true;
+    }
     let (e, a) = match (parse_num(expected), parse_num(actual)) {
         (Some(e), Some(a)) => (e, a),
         _ => return false,
@@ -392,7 +399,8 @@ pub fn classify_crash(log: &str, exit_code: Option<i64>) -> Option<Crash> {
 /// fails to build the whole set is None and every gate holds, so a broken
 /// pattern can never turn into a silent pass.
 struct Res {
-    harmless: [Regex; 3],
+    harmless: [Regex; 7],
+    checked_f16: Regex,
     readback: Regex,
     lod: Regex,
     readings: Regex,
@@ -466,7 +474,14 @@ impl Res {
                 re(r"(?i)\d+ records of textures the host writes left out of the queue")?,
                 re(r"(?i)\d+(?:\.\d+)?\s+MB more left out of refreshes that copied")?,
                 re(r"(?i)host device:.*native 16-bit.*asked=false")?,
+                // What the card can do, a depth fix and how a buffer is bound (cuts.json, harmless).
+                re(r"(?i)host device:\s+native\s+16-bit\s+shader\s+operations")?,
+                re(r"(?i)probe:\s+skipped\s+\(no\s+native\s+16-bit\s+shader\s+operations\)")?,
+                re(r"(?i)the\s+console's\s+16-bit\s+depth\s+bias")?,
+                re(r"(?i)16-bit\s+halves:\s+a\s+replacement's")?,
             ],
+            // ReVIve's passed start-up check of its native 16-bit math (cuts.json, checked).
+            checked_f16: re(r"(?i)native\s+f16\s+probe:\s+passed\s+([0-9,]+)/([0-9,]+)\s+checks\s+in\s+[0-9]+\s+ms\s+on\s+AMD\s[^>]*->\s*LARP_NATIVE_F16=\S+(?:\s+\(forced\))?:\s+ON\b")?,
             readback: re(r"(?im)^\s*readback\s*#\d+\s*:")?,
             lod: re(r"(?im)object detail distance put back to\s*([0-9]*\.?[0-9]+)")?,
             readings: re(r"(?im)dropped per frame:\s*([0-9]*\.?[0-9]+)\s+without a host pipeline")?,
@@ -1420,6 +1435,26 @@ fn mark_harmless(r: &Res, combined: &str, li: &LineIndex) -> Vec<bool> {
     flags
 }
 
+/// Native 16-bit math that came on after a passed start-up check is information, not a shortcut: it only
+/// replaces operations that are 16-bit on the console too. Passed means every check passed (both numbers
+/// are the same, and not 0). Returns the first such line; any other line that says it is on stays a cut.
+fn mark_checked_f16(r: &Res, combined: &str, li: &LineIndex, harmless: &mut [bool]) -> Option<String> {
+    let mut first = None;
+    scan_caps(&r.checked_f16, combined, li, None, |line, caps| {
+        let group = |i| caps.get(i).map_or("", |m| m.as_str());
+        if group(1) != group(2) || !group(1).contains(|c: char| ('1'..='9').contains(&c)) {
+            return;
+        }
+        // The log of a kit is wrapped, so the match can go over several lines.
+        let more = group(0).matches('\n').count();
+        for flag in harmless.iter_mut().skip(line).take(more + 1) {
+            *flag = true;
+        }
+        first.get_or_insert_with(|| snip(group(0)));
+    });
+    first
+}
+
 /// Every gate holds when the scanner itself is broken. This must never look
 /// like a pass.
 fn held_receipt() -> Audit {
@@ -1463,7 +1498,8 @@ pub fn audit(input: &Input) -> Audit {
     let cold_li = LineIndex::new(cold_text);
     let m_li = LineIndex::new(&measured);
 
-    let harmless = mark_harmless(r, &combined, &li);
+    let mut harmless = mark_harmless(r, &combined, &li);
+    let checked_f16 = mark_checked_f16(r, &combined, &li, &mut harmless);
 
     let mut readbacks = 0usize;
     let mut last_body_start = None;
@@ -1532,6 +1568,12 @@ pub fn audit(input: &Input) -> Audit {
         findings.push(Finding {
             what: format!("{missingv} options are not in the readback, so the game keeps its own values for them"),
             evidence: missing_keys.join(", "),
+        });
+    }
+    if let Some(evidence) = checked_f16 {
+        findings.push(Finding {
+            what: "for information, not a shortcut: native 16-bit shader math is on, and the build's start-up check of it passed".to_string(),
+            evidence,
         });
     }
 
@@ -1783,7 +1825,7 @@ run complete\n";
 {"pattern":"(fast.?float|half precision|f16 native)[^=\\n]*\\b(on|live|active)\\b","what":"shader precision lowered"},
 {"pattern":"dropped per frame: (0\\.[1-9]|[1-9][0-9.]*) without a host pipeline","what":"draws dropped while their pipeline is missing"},
 {"pattern":"stream loads refused [1-9][0-9]* for the title's budget","what":"texture streaming held back by a budget"},
-{"pattern":"16-bit|native 16|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
+{"pattern":"16-bit|native 16|NATIVE_F16=\\S+(?:\\s+\\(forced\\))?:\\s+ON\\b|FAST_MATH=(?:1|all|on|true|yes)\\s*[;\\r\\n]|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
 ]}"#;
 
     fn empty_expect() -> &'static BTreeMap<String, String> {
@@ -2535,6 +2577,95 @@ host device: native 16-bit asked=false\n"
         assert!(a.findings.is_empty(), "first finding was {:?}", a.findings.first());
         assert_eq!(a.parity.status, GateStatus::Pass);
         assert_eq!(a.parity.counts["cut_matches"], 0.0);
+    }
+
+    const QUIET_16_BIT: &str = "host device: native 16-bit shader operations native16=true\n\
+LARP_D16_BIAS: the console's 16-bit depth bias at the host's 24-bit scale (x256) on=true\n\
+16-bit halves: a replacement's half places are bound with these formats places=[(0, 12)]\n";
+
+    #[test]
+    fn lines_about_16_bit_support_are_no_shortcut() {
+        let cuts = kit_cuts();
+        for probe in [
+            "native f16 probe: skipped (not an AMD card) on NVIDIA 10de:2c02 (driver 1) -> LARP_NATIVE_F16=auto: OFF",
+            "native f16 probe: passed 4,096/4,096 checks in 9 ms on AMD 1002:73bf (driver 1) -> LARP_NATIVE_F16=auto: OFF (would be ON; auto is limited)",
+            "native f16 probe: failed 3/4,096 checks in 9 ms on AMD 1002:7551 (driver 1) -> LARP_NATIVE_F16=auto: OFF",
+        ] {
+            let m = format!("{MEASURED_OK}{QUIET_16_BIT}{probe}\n");
+            let a = audit(&cuts_input(COLD_OK, &m, &cuts));
+            assert!(a.findings.is_empty(), "first finding was {:?}", a.findings.first());
+        }
+    }
+
+    #[test]
+    fn checked_native_16_bit_is_listed_as_information() {
+        let cuts = kit_cuts();
+        for probe in [
+            "native f16 probe: passed 4,096/4,096 checks in 9 ms on AMD 1002:7551 (driver 1) -> LARP_NATIVE_F16=auto: ON",
+            "native f16 probe: passed 4,096/4,096 checks in 9 ms on AMD 1002:7551 (driver 1) -> LARP_NATIVE_F16=1 (forced): ON",
+            "native f16 probe: passed 4,096/4,096 checks in 9 ms on AMD \n1002:7551 (driver 1) -> LARP_NATIVE_F16=1 \n(forced): ON",
+        ] {
+            let m = format!(
+                "{MEASURED_OK}{QUIET_16_BIT}native f16 probe: starting on AMD 1002:7551 (driver 1) (LARP_NATIVE_F16=auto)\n{probe}\n"
+            );
+            let a = audit(&cuts_input(COLD_OK, &m, &cuts));
+            assert_eq!(a.findings.len(), 1, "{probe}");
+            assert!(a.findings[0].what.starts_with("for information, not a shortcut: native 16-bit"), "{probe}");
+            assert!(a.findings[0].evidence.contains("passed 4,096/4,096"), "{probe}");
+            assert_eq!(a.parity.status, GateStatus::Pass, "{probe}");
+            assert_eq!(a.parity.counts["cuts_fired"], 0.0, "{probe}");
+        }
+    }
+
+    /// 16-bit math that is on without every check passed, another build's line and fast math stay shortcuts,
+    /// also next to a passed check.
+    #[test]
+    fn unchecked_16_bit_and_fast_math_stay_shortcuts() {
+        let cuts = kit_cuts();
+        let passed = "native f16 probe: passed 4,096/4,096 checks in 9 ms on AMD 1002:7551 (driver 1) -> LARP_NATIVE_F16=auto: ON\n";
+        for (before, line) in [
+            ("", "native f16 probe: passed 4,095/4,096 checks in 9 ms on AMD 1002:7551 (driver 1) -> LARP_NATIVE_F16=auto: ON"),
+            ("", "native f16 probe: passed 0/0 checks in 9 ms on AMD 1002:7551 (driver 1) -> LARP_NATIVE_F16=auto: ON"),
+            ("", "native f16 probe: failed 3/4,096 checks in 9 ms on AMD 1002:7551 (driver 1) -> LARP_NATIVE_F16=1 (forced): ON"),
+            ("", "native f16 probe: skipped (told to) on AMD 1002:7551 (driver 1) -> LARP_NATIVE_F16=1 (forced): ON"),
+            ("", "host device: native 16-bit shader ops native16=true"),
+            (passed, "host device: native 16-bit shader ops native16=true"),
+            (passed, "settings in effect (5/16): LARP_FAST_MATH=1; LARP_FILM_GRAIN=on"),
+            (passed, "half precision for the lighting programs is on"),
+        ] {
+            let m = format!("{MEASURED_OK}{before}{line}\n");
+            let a = audit(&cuts_input(COLD_OK, &m, &cuts));
+            assert_eq!(a.parity.status, GateStatus::Fail, "{line}");
+            assert!(a.findings.iter().any(|f| f.what.starts_with("shortcut_or_override: shader")), "{line}");
+        }
+        let m = format!("{MEASURED_OK}settings in effect (5/16): LARP_FAST_MATH=0; LARP_FILM_GRAIN=on\n");
+        assert!(audit(&cuts_input(COLD_OK, &m, &cuts)).findings.is_empty());
+    }
+
+    /// The copies in this file say the same as the kits' own cuts.json.
+    #[test]
+    fn kit_cuts_files_have_the_same_16_bit_rules() {
+        for kit in ["kit3", "kit4"] {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets").join(kit).join("fair/cuts.json");
+            let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let rules = &res().unwrap();
+            assert_eq!(format!("(?i){}", file["checked"][0]["pattern"].as_str().unwrap()), rules.checked_f16.as_str(), "{kit}");
+            let own: Vec<&str> = rules.harmless[3..].iter().map(|r| r.as_str()).collect();
+            let kits: Vec<String> = file["harmless"].as_array().unwrap().iter().map(|h| format!("(?i){}", h.as_str().unwrap())).collect();
+            assert_eq!(own, kits, "{kit}");
+            assert_eq!(parse_cuts(&file).last().unwrap().pattern, kit_cuts().last().unwrap().pattern, "{kit}");
+        }
+    }
+
+    #[test]
+    fn custom_is_level_4_for_volumetrics_and_water_only() {
+        for key in ["volumetrics_quality", "water_quality"] {
+            assert!(value_ok(key, "4", "custom", 60));
+            assert!(value_ok(key, "4", "4", 60));
+            assert!(!value_ok(key, "4", "ultra", 60));
+            assert!(!value_ok(key, "high", "custom", 60));
+        }
+        assert!(!value_ok("lighting_quality", "4", "custom", 60));
     }
 
     #[test]

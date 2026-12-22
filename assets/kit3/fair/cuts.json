@@ -1,5 +1,19 @@
 {
   "_about": "Shortcuts looked for in a run's game logs (regular expressions, case ignored). Read by fair.ps1 and universal/fair_mode.py.",
+  "_harmless": "Log lines that share a shortcut's wording but say nothing was lowered: what the card can do, a fix that matches the console, and how a buffer is bound. They are taken out before the shortcuts are looked for. Whether 16-bit math really runs is in the native f16 probe line, which 'checked' and the last cut read.",
+  "harmless": [
+    "host device:\\s+native\\s+16-bit\\s+shader\\s+operations",
+    "probe:\\s+skipped\\s+\\(no\\s+native\\s+16-bit\\s+shader\\s+operations\\)",
+    "the\\s+console's\\s+16-bit\\s+depth\\s+bias",
+    "16-bit\\s+halves:\\s+a\\s+replacement's"
+  ],
+  "_checked": "Written for ReVIve's log line. Its native 16-bit math only replaces operations that are 16-bit on the console too, and it comes on only after a start-up check on the card. Such a line is listed under 'information' in fair.json instead of as a shortcut, but only when both numbers of the check are the same. Any other line that says it is on stays a shortcut.",
+  "checked": [
+    {
+      "pattern": "native\\s+f16\\s+probe:\\s+passed\\s+([0-9,]+)/([0-9,]+)\\s+checks\\s+in\\s+[0-9]+\\s+ms\\s+on\\s+AMD\\s[^>]*->\\s*LARP_NATIVE_F16=\\S+(?:\\s+\\(forced\\))?:\\s+ON\\b",
+      "what": "native 16-bit shader math is on, and the build's start-up check of it passed"
+    }
+  ],
   "cuts": [
     {
       "pattern": "kept mip levels: no more than",
@@ -42,7 +56,7 @@
       "what": "texture streaming held back by a budget"
     },
     {
-      "pattern": "16-bit|native 16|SHADER_OPT=[1-9]",
+      "pattern": "16-bit|native 16|NATIVE_F16=\\S+(?:\\s+\\(forced\\))?:\\s+ON\\b|FAST_MATH=(?:1|all|on|true|yes)\\s*[;\\r\\n]|SHADER_OPT=[1-9]",
       "what": "shader math lowered (16-bit / fast options)"
     }
   ]

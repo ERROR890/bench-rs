@@ -6990,12 +6990,14 @@ mod tests {
 
     /// The Series S's own upscaler needs AMD's FSR files; ReVIve draws a black picture without them.
     /// The bench reads fps and draws from the window title, where ReVIve has them only when asked.
+    /// ReVIve also leaves out the console's second texture LOD bias unless asked.
     #[test]
     fn victory_env_has_what_revive_needs() {
         for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
             let env = fs::read_to_string(repo_assets().join(kit).join("builds/_auto/victory-env.ps1")).unwrap();
             assert!(env.contains("Set-BuildEnv FIDELITYFX_DIR (Join-Path $Runtimes 'fsr')"), "{kit}");
             assert!(env.contains("$env:LARP_CAPTION_DIAG = '1'"), "{kit}");
+            assert!(env.contains("$env:LARP_SECOND_BIAS = '1'"), "{kit}");
         }
     }
 
