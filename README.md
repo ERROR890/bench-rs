@@ -87,4 +87,6 @@ Copyright (C) 2026 ERROR890
 
 Dora Bench is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3 only (`GPL-3.0-only`). It is distributed without any warranty. See [LICENSE](LICENSE) for the full text.
 
+**ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Parts of `src-tauri/src/safeguard.rs` and `src-tauri/src/lib.rs` are translated from that Python app. ScikuVRC's work stays under ScikuVRC's own copyright.
+
 Bundled third-party files keep their own licenses: the Alternate Kit files under `assets/kit3` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/kit3/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).
