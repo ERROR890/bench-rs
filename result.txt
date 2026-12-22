@@ -1,0 +1,22 @@
+Dora-Bench-0.1.2-rc14-win-x64.zip: OK
+https://github.com/ERROR890/bench-rs/releases/tag/v0.1.2-rc14
+Dora-Bench-0.1.2-rc14-win-x64.zip: OK
+PUBLISHED v0.1.2-rc14
+REMOVED v0.1.2-rc11
+REMOVED v0.1.2-rc10
+REMOVED v0.1.2-rc9
+REMOVED v0.1.2-rc8
+REMOVED v0.1.2-rc7
+REMOVED v0.1.2-rc6
+REMOVED v0.1.2-rc5
+REMOVED v0.1.2-rc4
+REMOVED v0.1.2-rc3
+REMOVED v0.1.2-rc2
+REMOVED v0.1.2-rc1
+LEFT:
+Dora Bench v0.1.2-rc14	Pre-release	v0.1.2-rc14	2026-12-22T08:25:48Z
+Dora Bench v0.1.2-beta	Pre-release	v0.1.2-beta	2026-12-21T11:44:05Z
+Dora Bench v0.1.0-beta	Pre-release	v0.1.0-beta	2026-12-20T18:39:56Z
+Dora Bench v0.1.1-beta	Pre-release	v0.1.1-beta	2026-12-21T08:06:47Z
+RC TAGS: 14
+EXIT 0
