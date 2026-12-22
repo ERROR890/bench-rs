@@ -56,7 +56,12 @@ function Pre {
     if ($Preload -and -not $script:oom) {
         Start-MemGuard; Remove-Item $oomFile -ErrorAction SilentlyContinue
         "$(Get-Date -Format HH:mm:ss) preload"
+        # An old prep.log would show last time's count. Never worth failing the preparation for.
+        Remove-Item -LiteralPath "$logDir\prep.log" -Force -ErrorAction SilentlyContinue
+        $ov = $null
+        try { $ov = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\compile_overlay.ps1`"", '-Prep', '-Proc', $Proc, '-LogDir', "`"$logDir`"", '-OwnerPid', $PID } catch { }
         $preRes = Invoke-HiddenProcess -FilePath 'powershell' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $Preload) -TimeoutMs 0
+        if ($ov) { Stop-Process -Id $ov.Id -Force -ErrorAction SilentlyContinue }
         if ($preRes) {
             @(($preRes.StdOut -split "`r?`n"); ($preRes.StdErr -split "`r?`n")) | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { Write-Output $_ }
         }
@@ -294,8 +299,12 @@ function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]
     $label = if ($Low) { $rtOff.Label } elseif ($script:own) { 'the build''s own settings' } else { "$Console console settings" }
     # A run that never starts writes no result: last time's files must not stand in for it.
     Remove-Item -LiteralPath "$out\$tag.json", "$out\$tag.game.log", "$out\$tag.game.err.log", "$logDir\play.log", "$logDir\play.log.err" -Force -ErrorAction SilentlyContinue
+    # "Compiling shaders" over the game while it makes pipelines. Never worth failing a pass for.
+    $ov = $null
+    try { $ov = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\compile_overlay.ps1`"", '-Proc', $Proc, '-LogDir', "`"$logDir`"", '-OwnerPid', $PID } catch { }
     & $b -Play $Play -Proc $Proc -DataEnv $DataEnv -DataDir $dd -Out $out -Tag $tag -Seconds $secs -ShotEvery $shotEvery `
         -WorldTimeout $WorldTimeout -Console $Console -ExtraEnv $envs -RayTracing $label | Out-Host
+    if ($ov) { Stop-Process -Id $ov.Id -Force -ErrorAction SilentlyContinue }
     Copy-Item "$logDir\play.log" "$out\$tag.game.log" -Force -ErrorAction SilentlyContinue
     Copy-Item "$logDir\play.log.err" "$out\$tag.game.err.log" -Force -ErrorAction SilentlyContinue
     $r = Get-Content "$out\$tag.json" -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json

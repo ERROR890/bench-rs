@@ -29,7 +29,7 @@ accesskit_unix = "0.24.2"
 [target.'cfg(windows)'.dependencies]
 accesskit_windows = "0.35.3"
 raw-window-handle = "0.6"
-windows = { version = "0.62", features = ["Win32_Foundation"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 winresource = "0.1"
