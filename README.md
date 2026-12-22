@@ -8,7 +8,7 @@ Repository: [ERROR890/bench-rs](https://github.com/ERROR890/bench-rs)
 
 Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tauri. It runs local game-build benchmarks without background telemetry; result exports and uploads are manual.
 
-- **Kits:** **Standard Kit** (free cam and full routes) and **Alternate Kit** (formerly the actiVIty kit).
+- **Kits:** **Freecam (Default)** flies the same 6-zone VIrage camera route for every build. **Save-Game Kit (kit4)** plays from save games with scripted input: two 180 s warm-ups, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each. Scripted input can get stuck on scenery or in a scene. The two keep separate results and never run at the same time.
 - **Frame capture:** Intel PresentMon integration for ETW-based frame timing.
 - **NVIDIA DRS heap profiles:** optional per-build profiles `Default`, `1024 MB`, and `2048 MB`, with a single auto-retry to `2048 MB` and a results-page badge when that retry is used.
 - **AMD support:** AMD GPU telemetry compatibility guards and `AMD\DxcCache` shader cache cleanup support.

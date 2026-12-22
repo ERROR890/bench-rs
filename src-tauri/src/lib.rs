@@ -20,6 +20,7 @@ mod hw_meta;
 mod issue_report;
 mod kit_runner;
 mod memguard;
+mod outcome;
 mod preflight;
 mod receipt;
 mod saved_paths;
@@ -45,6 +46,7 @@ struct RunContext {
     queue_running: Arc<Mutex<bool>>,
     abort_flag: Arc<Mutex<bool>>,
     started_at: Arc<Mutex<Option<Instant>>>,
+    build_active: Arc<Mutex<bool>>,
 }
 
 struct PreparedRun {
@@ -75,6 +77,8 @@ struct FinishedRun {
     cancel_marker: Option<String>,
     guard_reason: Option<String>,
     elevated_handoff: Option<String>,
+    /// Why the kit itself ended the run, in its own words.
+    kit_reason: Option<String>,
 }
 
 /// The user's local data folder. It stays the same when Dora runs elevated under another account.
@@ -330,7 +334,9 @@ fn sha256_file(path: &Path) -> String {
 
 fn normalize_kit(value: &str) -> String {
     let text = value.trim().to_lowercase().replace('_', "-").replace(' ', "-");
-    if text.starts_with("fairbench") || matches!(text.as_str(),
+    if text.is_empty() || text.starts_with("freecam") {
+        "freecam".to_string()
+    } else if text.starts_with("fairbench") || matches!(text.as_str(),
         "kit3" | "kit-3" | "kit3-kit" | "kit-3-kit" | "kit3kit" |
         "activity-kit" | "activity-kit-kit" | "activitykit" | "activitykit-kit" |
         "alternate-kit" | "alternate-kit-kit" | "alternatekit" | "alternatekit-kit" |
@@ -342,11 +348,40 @@ fn normalize_kit(value: &str) -> String {
 }
 
 fn kit_label(value: &str) -> String {
-    if normalize_kit(value) == "kit3" {
-        "Alternate Kit".to_string()
-    } else {
-        "Standard Kit".to_string()
+    match normalize_kit(value).as_str() {
+        "freecam" => "Freecam (Default)".to_string(),
+        "kit3" => "Alternate Kit".to_string(),
+        _ => "Save-Game Kit (kit4)".to_string(),
     }
+}
+
+/// Set once the builds of an older Dora were switched to freecam.
+const QUEUE_ON_FREECAM: &str = "queue_on_freecam";
+
+/// On launch every project that does not use the Alternate Kit moves to the freecam kit. Builds an older
+/// Dora queued move with it, once: a build queued for the Save-Game Kit after that stays there.
+fn select_freecam_on_launch(state: &mut Value) -> bool {
+    if state.get(LOAD_ERROR).is_some() { return false; }
+    let move_queue = state.get(QUEUE_ON_FREECAM).is_none();
+    let Some(projects) = state.get_mut("projects").and_then(|v| v.as_array_mut()) else { return false; };
+    let mut changed = move_queue;
+    for project in projects {
+        if !project.is_object() { continue; }
+        let stored = project.get("test_kit").and_then(|v| v.as_str()).map(str::to_string);
+        let raw = stored.as_deref().unwrap_or("");
+        if normalize_kit(raw) == "kit3" { continue; }
+        if stored.as_deref() != Some("freecam") {
+            project["test_kit"] = json!("freecam");
+            changed = true;
+        }
+        if move_queue {
+            for item in project.get_mut("run_queue").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+                item["test_kit"] = json!("freecam");
+            }
+        }
+    }
+    if move_queue { state[QUEUE_ON_FREECAM] = json!(true); }
+    changed
 }
 
 fn normalize_profile(value: &str) -> String {
@@ -579,7 +614,7 @@ fn read_state_from(path: &Path) -> Value {
     let mut state = json!({
         "active": 0,
         "projects": [{
-            "name": "Standard Kit",
+            "name": "Save-Game Kit (kit4)",
             "root": "",
             "mode": "activity",
             "build_dir": "",
@@ -591,12 +626,13 @@ fn read_state_from(path: &Path) -> Value {
             "only": "",
             "imports": [],
             "zip_output": "",
-            "test_kit": "standard",
+            "test_kit": "freecam",
             "run_queue": [],
             "local_builds": [],
             "build_registry": {}
         }],
-        "theme": "Nova Blue"
+        "theme": "Nova Blue",
+        QUEUE_ON_FREECAM: true
     });
     if let Some(message) = load_error { state[LOAD_ERROR] = json!(message); }
     state
@@ -1209,7 +1245,7 @@ fn ensure_standard_kit_root_in(root: &Path, assets: &Path, kits_base: &Path) -> 
     }
     fs::create_dir_all(root).map_err(|e| format!("Could not create {}: {}", root.display(), e))?;
     sync_standard_kit_from_assets(assets, root)?;
-    eprintln!("[kit-sync] Recreated the missing Standard Kit folder {} from the bundled kit 4", root.display());
+    eprintln!("[kit-sync] Recreated the missing Save-Game Kit (kit4) folder {} from the bundled kit 4", root.display());
     Ok(true)
 }
 
@@ -2119,6 +2155,8 @@ struct ResultZip {
     hw_meta: Value,
     metrics: Vec<Value>,
     has_png: bool,
+    /// OUT-OF-MEMORY.json: the kit's memory watchdog ended this console's run.
+    watchdog: Value,
 }
 
 impl ResultZip {
@@ -2271,6 +2309,7 @@ fn apply_result_json(data: &mut ResultZip, base: &str, val: Value, discovered: &
     match lower.as_str() {
         "results_screen.json" => data.screen = val,
         "gate_receipt.json" => data.gate = val,
+        "out-of-memory.json" => data.watchdog = val,
         "fair.json" => data.fair = val,
         "run.json" => data.run = val,
         "run_summary.json" => data.run_summary = val,
@@ -2705,13 +2744,13 @@ fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value
     let frame_time = p99.or_else(|| low1.filter(|fps| *fps > 0.0).map(|fps| round2(1000.0 / fps)));
     let zip_path = display_path(path);
     let retry = data.retry_metadata();
-    json!({
+    let mut row = json!({
         "id": run_id,
         "label": stem,
         "build": build,
         "version": version,
         "commit": commit,
-        "kit": if kit3 { "Alternate Kit" } else { "Standard Kit" },
+        "kit": if kit3 { "Alternate Kit" } else { "Save-Game Kit (kit4)" },
         "profile": profile,
         "date": result_run_date(data),
         "timestamp": file_modified_ms(path),
@@ -2735,7 +2774,10 @@ fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value
         "gateOverall": json_text(data.gate.get("overall")),
         "consoleValuesHeld": data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool()),
         "history": history,
-    })
+        "watchdog": data.watchdog,
+    });
+    row["outcome"] = outcome::of_kit_run(&row);
+    row
 }
 
 /// `results.runs` entry for an import that could not be read at all (missing, damaged or denied):
@@ -2756,7 +2798,7 @@ fn unavailable_run_entry(run_id: &str, path: &Path) -> Value {
     } else {
         "Results folder missing"
     };
-    json!({
+    let mut row = json!({
         "id": run_id,
         "label": stem,
         "build": build,
@@ -2786,7 +2828,9 @@ fn unavailable_run_entry(run_id: &str, path: &Path) -> Value {
         "gateOverall": "",
         "consoleValuesHeld": null,
         "history": null,
-    })
+    });
+    row["outcome"] = outcome::of_kit_run(&row);
+    row
 }
 
 fn results_data(project: &Value) -> Value {
@@ -2898,7 +2942,21 @@ fn results_data(project: &Value) -> Value {
     })
 }
 
+/// Failed runs of both save-game kits, newest first: the Alternate Kit keeps a folder for each, the Save-Game Kit's
+/// are the ones Dora recorded.
 fn failed_runs(project: &Value) -> Vec<Value> {
+    let mut rows: Vec<Value> = project.get("failed_kit_runs").and_then(|v| v.as_array()).into_iter().flatten().rev().map(|run| json!({
+        "name": format!("{} {}", json_text(run.get("build")), json_text(run.get("date"))),
+        "build": run["build"], "date": run["date"], "path": run["path"], "reason": run["reason"],
+        "status": "FAILED", "failureKind": "FAILED", "codes": "-", "heap_retry_used": false,
+        "applied_nvidia_heap_mb": null, "initial_exit_code": null,
+    })).collect();
+    rows.extend(alternate_kit_failed_runs(project));
+    for row in rows.iter_mut() { row["outcome"] = outcome::of_failed_run(row); }
+    rows
+}
+
+fn alternate_kit_failed_runs(project: &Value) -> Vec<Value> {
     let Some(kit_root) = find_kit3_root(project) else { return Vec::new(); };
     let folder = kit_root.join("failed_runs");
     let Ok(entries) = fs::read_dir(&folder) else { return Vec::new(); };
@@ -3099,14 +3157,20 @@ fn latest_run_summary_passes(project: &Value) -> Option<String> {
 }
 
 fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Value {
-    let test_kit = kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+    let kit_key = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+    let test_kit = kit_label(&kit_key);
+    let mut test_kit_options = vec!["Freecam (Default)", "Save-Game Kit (kit4)"];
+    if kit_key == "kit3" {
+        test_kit_options.push("Alternate Kit");
+    }
     json!({
         "project": {
             "name": project.get("name").and_then(|v| v.as_str()).unwrap_or("Bench Studio"),
             "root": project.get("root").and_then(|v| v.as_str()).unwrap_or(""),
             "mode": project.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
             "testKit": test_kit,
-            "testKitOptions": ["Standard Kit", "Alternate Kit"],
+            "testKitKey": kit_key,
+            "testKitOptions": test_kit_options,
             "buildDir": project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""),
             "game": project.get("game").and_then(|v| v.as_str()).unwrap_or(""),
         },
@@ -3574,7 +3638,7 @@ fn delete_build(slug: String) -> Result<Value, String> {
         return Ok(json!({"ok": false, "message": format!("There is no build named {slug} in this project.")}));
     }
     write_state(&st)?;
-    Ok(json!({"ok": true, "message": format!("Deleted build: {name}")}))
+    Ok(json!({"ok": true, "message": format!("Removed from Dora: {}. Its files stay on this PC.", name)}))
 }
 
 /// Removes the builds `is_it` picks from a kit's catalog. Comments and all other lines stay as they are.
@@ -4377,9 +4441,9 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &
 
 fn standard_setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: &[String]) -> String {
     if root.as_os_str().is_empty() {
-        return "Standard Kit folder not found. Unzip the whole Dora Bench release and keep the kit4 folder next to the Dora Bench exe".to_string();
+        return "Save-Game Kit (kit4) folder not found. Unzip the whole Dora Bench release and keep the kit4 folder next to the Dora Bench exe".to_string();
     }
-    let mut message = format!("Standard kit setup.ps1 was not found in {}", root.display());
+    let mut message = format!("Save-Game Kit (kit4) setup.ps1 was not found in {}", root.display());
     if !write_errors.is_empty() {
         message.push_str(&format!(". {}", write_errors.join(". ")));
     } else if assets_root.is_none() {
@@ -4736,6 +4800,55 @@ fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process::Co
     cmd
 }
 
+/// Picks the queue item for `slug` (exact id first, then slug with the active kit) or the next queued item.
+/// A build queued only for another kit runs with the active kit, which is what the page shows.
+fn choose_run_item(project: &Value, slug: Option<String>, queue_mode: bool) -> Result<Value, String> {
+    let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if let Some(requested) = normalize_run_slug(slug) {
+        if let Some(found) = queue.iter().find(|q| q.get("id").and_then(|v| v.as_str()) == Some(requested.as_str())) {
+            return Ok(found.clone());
+        }
+        let active_kit = item_kit(project, &json!({}));
+        let same_build = || queue.iter().filter(|q| q.get("slug").and_then(|v| v.as_str()) == Some(requested.as_str()));
+        if let Some(found) = same_build().find(|q| item_kit(project, q) == active_kit) {
+            return Ok(found.clone());
+        }
+        if let Some(found) = same_build().next() {
+            let mut item = found.clone();
+            item["id"] = json!("");
+            item["test_kit"] = json!(active_kit);
+            return Ok(item);
+        }
+        return Ok(json!({
+            "slug": requested,
+            "name": requested,
+            "revision": "latest",
+            "test_kit": project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"),
+            "exe_path": ""
+        }));
+    }
+    if queue_mode {
+        return queue.iter().find(|q| {
+            let paused = q.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+            let status = q.get("status").and_then(|v| v.as_str()).unwrap_or("queued");
+            !paused && (status == "queued" || status.is_empty())
+        }).cloned().ok_or_else(|| "__QUEUE_EMPTY__".to_string());
+    }
+    queue.iter().find(|q| !q.get("paused").and_then(|v| v.as_bool()).unwrap_or(false))
+        .or_else(|| queue.first()).cloned().ok_or_else(|| "No queued build selected.".to_string())
+}
+
+fn item_kit(project: &Value, item: &Value) -> String {
+    let raw = item.get("test_kit").and_then(|v| v.as_str())
+        .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or("standard");
+    normalize_kit(raw)
+}
+
+fn queue_has_build(queue: &[Value], project: &Value, slug: &str, kit: &str) -> bool {
+    let kit = normalize_kit(kit);
+    queue.iter().any(|q| q.get("slug").and_then(|v| v.as_str()) == Some(slug) && item_kit(project, q) == kit)
+}
+
 fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun, String> {
     prepare_run_for_opts(slug, queue_mode, None)
 }
@@ -4746,36 +4859,8 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
-    let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let requested = normalize_run_slug(slug);
-    let item: Value;
-    if let Some(requested) = &requested {
-        item = queue.iter().find(|q| {
-            q.get("slug").and_then(|v| v.as_str()) == Some(requested.as_str()) ||
-            q.get("id").and_then(|v| v.as_str()) == Some(requested.as_str())
-        }).cloned().unwrap_or_else(|| json!({
-            "slug": requested,
-            "name": requested,
-            "revision": "latest",
-            "test_kit": project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"),
-            "exe_path": ""
-        }));
-    } else if queue_mode {
-        let Some(found) = queue.iter().find(|q| {
-            let paused = q.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-            let status = q.get("status").and_then(|v| v.as_str()).unwrap_or("queued");
-            !paused && (status == "queued" || status.is_empty())
-        }).cloned() else {
-            return Err("__QUEUE_EMPTY__".to_string());
-        };
-        item = found;
-    } else {
-        let Some(found) = queue.iter().find(|q| !q.get("paused").and_then(|v| v.as_bool()).unwrap_or(false))
-            .or_else(|| queue.first()).cloned() else {
-            return Err("No queued build selected.".to_string());
-        };
-        item = found;
-    }
+    let item = choose_run_item(&project, requested.clone(), queue_mode)?;
     let item_id = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
     let target_slug = item.get("slug").and_then(|v| v.as_str()).map(|s| s.to_string())
         .or_else(|| requested.clone()).or_else(|| item_id.clone()).unwrap_or_default();
@@ -4826,7 +4911,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     if normalize_kit(kit_raw) != "kit3" {
         if let Some(assets) = &assets_root {
             if let Err(err) = ensure_standard_kit_root(&standard_root, assets) {
-                return prepare_fail(item_id.as_deref(), format!("Could not recreate the Standard Kit folder: {}", err));
+                return prepare_fail(item_id.as_deref(), format!("Could not recreate the Save-Game Kit (kit4) folder: {}", err));
             }
         }
     }
@@ -4919,7 +5004,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         }
         if let Some(assets) = &assets_root {
             if let Err(err) = sync_standard_kit_from_assets(assets, &root) {
-                return prepare_fail(item_id.as_deref(), format!("Could not sync the Standard Kit from bundled assets: {}", err));
+                return prepare_fail(item_id.as_deref(), format!("Could not sync the Save-Game Kit (kit4) from bundled assets: {}", err));
             }
             let src_zip = assets.join("activity-bench-kit.zip");
             if src_zip.is_file() {
@@ -5155,12 +5240,34 @@ fn standard_bench_event(line: &str, status: &Arc<Mutex<Value>>, telemetry: &mut 
     }
 }
 
+/// The reason in a console line where the kit ends a run: its memory watchdog or a STOP message.
+fn kit_stop_reason(line: &str) -> Option<String> {
+    let line = line.trim();
+    if let Some((_, detail)) = line.split_once("STOPPED BY THE MEMORY WATCHDOG:") {
+        let why = detail.split_once("reason:").map(|(_, why)| why).unwrap_or(detail);
+        let why = why.split('|').next().unwrap_or("").trim();
+        return Some(format!("Stopped by the memory watchdog: {}.", if why.is_empty() { "the PC was about to run out of memory" } else { why }));
+    }
+    line.starts_with("STOP: ").then(|| line.to_string())
+}
+
+/// Keeps a failed Save-Game Kit run for the Results page: the kit packs no ZIP for it.
+fn record_failed_kit_run(project: &mut Value, slug: &str, reason: &str, folder: &Path, date: &str) {
+    if !project.get("failed_kit_runs").is_some_and(|v| v.is_array()) { project["failed_kit_runs"] = json!([]); }
+    if let Some(list) = project["failed_kit_runs"].as_array_mut() {
+        list.push(json!({"build": slug, "reason": reason, "path": folder.to_string_lossy(), "date": date}));
+        let extra = list.len().saturating_sub(20);
+        list.drain(0..extra);
+    }
+}
+
 async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prepared: &PreparedRun) -> FinishedRun {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let zip_marker = Arc::new(Mutex::new(None::<String>));
     let cancel_marker = Arc::new(Mutex::new(None::<String>));
     let elevated_handoff = Arc::new(Mutex::new(None::<String>));
+    let kit_reason = Arc::new(Mutex::new(None::<String>));
     let status_arc = ctx.job_status.clone();
     let app_handle = ctx.app.clone();
     let mut tasks = Vec::new();
@@ -5170,6 +5277,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         let zip2 = zip_marker.clone();
         let cancel2 = cancel_marker.clone();
         let handoff2 = elevated_handoff.clone();
+        let reason2 = kit_reason.clone();
         tasks.push(tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
             let mut reader = BufReader::new(stdout).lines();
@@ -5178,6 +5286,10 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                 let lower_line = line.to_ascii_lowercase();
                 if lower_line.contains("elevated window opened") && lower_line.contains("this one ends") {
                     if let Ok(mut g) = handoff2.lock() { *g = Some(line.clone()); }
+                }
+                if let Some(reason) = kit_stop_reason(&line) {
+                    // The first one is the cause; later ones follow from it.
+                    if let Ok(mut g) = reason2.lock() { g.get_or_insert(reason); }
                 }
                 if let Some(value) = line.strip_prefix("FAIRBENCH_ZIP=") {
                     let path = value.trim().trim_matches('"').trim_matches('\'').to_string();
@@ -5289,7 +5401,8 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     let cancel = cancel_marker.lock().ok().and_then(|g| g.clone());
     let handoff = elevated_handoff.lock().ok().and_then(|g| g.clone());
     let _ = prepared;
-    FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel, guard_reason, elevated_handoff: handoff }
+    let kit_reason = kit_reason.lock().ok().and_then(|g| g.clone());
+    FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel, guard_reason, elevated_handoff: handoff, kit_reason }
 }
 
 /// True when the kit runs its own memory watchdog during a bench.
@@ -5563,7 +5676,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         ) {
             heap_retried = true;
             let initial_exit_code = finished.exit_code;
-            let slug = prepared.target_slug.clone();
+            let slug = prepared.item_id.clone().unwrap_or_else(|| prepared.target_slug.clone());
             let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!(
                 "Build run failed (exit {}); retrying once with a 2048 MB NVIDIA shader heap (initial -NvidiaHeapMb 0).",
                 initial_exit_code
@@ -5607,6 +5720,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                             finished.zip_marker = retry_finished.zip_marker;
                             finished.cancel_marker = retry_finished.cancel_marker;
                             finished.guard_reason = retry_finished.guard_reason;
+                            finished.kit_reason = retry_finished.kit_reason;
                             finished.elevated_handoff = retry_finished.elevated_handoff;
                             guard_reason = finished.guard_reason.clone();
                             elevated_handoff = finished.elevated_handoff.clone();
@@ -5637,18 +5751,28 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             "cancelled"
         } else if handoff_waiting {
             "waiting"
-        } else if finished.exit_code == 0 && (!had_zip || zip_ok) {
+        } else if finished.exit_code == 0 && (!had_zip || zip_ok) && finished.kit_reason.is_none() {
             "completed"
         } else {
             "error"
         };
+        let kit_reason = finished.kit_reason.clone();
+        if final_status == "error" && !prepared.use_kit3 && !had_zip {
+            let reason = guard_reason.clone().or_else(|| kit_reason.clone())
+                .unwrap_or_else(|| format!("The run failed with exit {}. The Live Console and the log folder show more.", finished.exit_code));
+            let mut st = read_state();
+            let idx = active_index(&st);
+            record_failed_kit_run(&mut st["projects"][idx], &prepared.target_slug, &reason,
+                &prepared.guard_stop_root.join("results"), &memguard::utc_now_rfc3339());
+            let _ = write_state(&st);
+        }
         if let Some(id) = prepared.item_id.as_deref() {
             let detail = if let Some(reason) = elevated_handoff.as_deref().filter(|_| handoff_waiting) {
                 format!("Elevated window opened; waiting for the elevated run. {}", reason)
             } else if let Some(reason) = guard_reason.as_deref() {
                 reason.to_string()
             } else if final_status == "error" {
-                format!("Exit {}", finished.exit_code)
+                kit_reason.clone().unwrap_or_else(|| format!("Exit {}", finished.exit_code))
             } else {
                 String::new()
             };
@@ -5667,7 +5791,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         if heap_retried {
             finished_event["heapRetry"] = json!(true);
         }
-        if let Some(reason) = guard_reason.as_deref() {
+        if let Some(reason) = guard_reason.as_deref().or(kit_reason.as_deref().filter(|_| final_status == "error")) {
             finished_event["detail"] = json!(reason);
         }
         if handoff_waiting {
@@ -5686,7 +5810,37 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         }
         // Prepare and spawn next unpaused queued item; skip items whose preparation fails.
         let mut next: Option<(tokio::process::Child, PreparedRun)> = None;
+        let mut tried: HashSet<String> = HashSet::new();
         loop {
+            // An Abort can come in while the next item is prepared.
+            if ctx.abort_flag.lock().map(|flag| *flag).unwrap_or(false) { break; }
+            let st = read_state();
+            let project = active_project(&st);
+            let next_item = match choose_run_item(project, None, true) {
+                Ok(item) => item,
+                Err(_) => break,
+            };
+            let candidate_id = next_item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+            // Each item gets one try, also when its status could not be saved.
+            if !tried.insert(candidate_id.clone().unwrap_or_default()) { break; }
+            if item_kit(project, &next_item) == "freecam" {
+                let state = ctx.app.state::<AppState>();
+                match freecam_run::start_selected_flight(ctx.app.clone(), &*state, next_item, true).await {
+                    Ok(started) if started.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                        // The flight continues the queue when it ends.
+                        return;
+                    }
+                    Ok(started) => {
+                        let message = started.get("message").and_then(|v| v.as_str()).unwrap_or("Freecam could not start.").to_string();
+                        let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", message)}));
+                    }
+                    Err(message) => {
+                        let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", message)}));
+                        set_queue_status(candidate_id.as_deref(), "error", &message);
+                    }
+                }
+                continue;
+            }
             match prepare_run_for(None, true) {
                 Ok(mut next_prepared) => {
                     if let Some(refresh) = stale_setup(&next_prepared, None, true) {
@@ -5697,10 +5851,10 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                     for note in next_prepared.pre_run_notes.iter() {
                         let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
                     }
-                    match next_prepared.command.spawn() {
+                    let spawned = spawn_run_under_lock(&ctx.build_active, &ctx.job_pid, &mut next_prepared.command);
+                    match spawned {
                         Ok(next_child) => { next = Some((next_child, next_prepared)); break; }
-                        Err(err) => {
-                            let message = format!("Failed to start run: {}", err);
+                        Err(message) => {
                             if let Some(id) = next_prepared.item_id.as_deref() {
                                 set_queue_status(Some(id), "error", &message);
                             }
@@ -5711,11 +5865,11 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                 Err(err) if err == "__QUEUE_EMPTY__" => break,
                 Err(err) => {
                     let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", err)}));
+                    set_queue_status(candidate_id.as_deref(), "error", &err);
                 }
             }
         }
         let Some((next_child, next_prepared)) = next else { break; };
-        if let Ok(mut guard) = ctx.job_pid.lock() { *guard = next_child.id(); }
         if let Ok(mut started) = ctx.started_at.lock() { *started = Some(Instant::now()); }
         let mut status_value = json!({
             "state": "RUNNING", "running": true,
@@ -5747,6 +5901,27 @@ fn clear_old_stop(kit_root: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Decides whether a new run may start. Callers hold the `build_active` lock while checking and starting.
+fn may_start(job_pid: Option<u32>, build_active: bool) -> Result<(), &'static str> {
+    if job_pid.is_some() {
+        Err("A run is already active.")
+    } else if build_active {
+        Err("A build or a freecam flight is running. Wait for it to finish, or press Abort.")
+    } else {
+        Ok(())
+    }
+}
+
+/// Spawns a kit run while holding `build_active` through the check, spawn and pid store.
+fn spawn_run_under_lock(build_active: &Arc<Mutex<bool>>, job_pid: &Arc<Mutex<Option<u32>>>, command: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
+    let active = build_active.lock().map_err(|_| "Dora's run state is broken. Restart Dora.".to_string())?;
+    let running = job_pid.lock().ok().and_then(|pid| *pid);
+    may_start(running, *active).map_err(|message| message.to_string())?;
+    let child = command.spawn().map_err(|err| format!("Failed to start run: {}", err))?;
+    if let Ok(mut guard) = job_pid.lock() { *guard = child.id(); }
+    Ok(child)
+}
+
 async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool) -> Result<Value, String> {
     spawn_run_inner(app, state, slug, queue_mode, true).await
 }
@@ -5758,6 +5933,28 @@ fn spawn_run_after_build(app: AppHandle, slug: Option<String>, queue_mode: bool)
     Box::pin(async move {
         let state = app.state::<AppState>();
         let _ = spawn_run_inner(app.clone(), &state, slug, queue_mode, false).await;
+    })
+}
+
+/// Starts the next queued item after a freecam flight. Boxed so the flight and run
+/// futures do not contain each other.
+fn spawn_run_queue_after_flight(app: AppHandle)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let state = app.state::<AppState>();
+        let mut tried: HashSet<String> = HashSet::new();
+        // An item that cannot start is marked and skipped, as after a kit run.
+        while !state.abort_flag.lock().map(|flag| *flag).unwrap_or(false) {
+            let next = {
+                let st = read_state();
+                choose_run_item(active_project(&st), None, true)
+            };
+            let Ok(item) = next else { break };
+            if !tried.insert(item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string()) { break; }
+            let started = spawn_run_inner(app.clone(), &state, None, true, true).await;
+            if started.is_ok_and(|answer| answer.get("ok").and_then(|v| v.as_bool()) == Some(true)) { return; }
+        }
+        if let Ok(mut q) = state.queue_running.lock() { *q = false; };
     })
 }
 
@@ -5783,17 +5980,59 @@ async fn start_setup_refresh(app: &AppHandle, state: &State<'_, AppState>, prepa
 /// `refresh_setup`: see `start_setup_refresh`. False for the run that follows such a Build, so a
 /// build never refreshes twice.
 async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool, refresh_setup: bool) -> Result<Value, String> {
-    {
-        if let Ok(pid) = state.job_pid.lock() {
-            if pid.is_some() {
-                return Ok(json!({"ok": false, "message": "A run is already active."}));
+    let early_pid = state.job_pid.lock().ok().and_then(|pid| *pid);
+    let early_active = state.build_active.lock().map(|active| *active).unwrap_or(false);
+    if let Err(message) = may_start(early_pid, early_active) {
+        return Ok(json!({"ok": false, "message": message}));
+    }
+    let st = read_state();
+    let selected = {
+        let project = active_project(&st);
+        choose_run_item(project, normalize_run_slug(slug.clone()), queue_mode).map(|item| (item_kit(project, &item), item))
+    };
+    let (kit, item) = match selected {
+        Ok(selected) => selected,
+        Err(message) => {
+            if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
+            let text = if message == "__QUEUE_EMPTY__" { "No unpaused queued items.".to_string() } else { message };
+            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Run blocked: {}", text)}));
+            return Ok(json!({"ok": false, "message": text}));
+        }
+    };
+    if kit == "freecam" {
+        if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
+        if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
+        match freecam_run::start_selected_flight(app.clone(), &*state, item, queue_mode).await {
+            Ok(started) if started.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                let name = started.get("name").and_then(|v| v.as_str()).unwrap_or("build").to_string();
+                let running = state.job_status.lock().ok().map(|status| status.clone())
+                    .filter(|status| status.get("running").and_then(|v| v.as_bool()).unwrap_or(false));
+                let live = running.unwrap_or_else(|| json!({
+                    "state": "FREECAM", "running": true, "elapsed": 0.0, "scene": "Starting",
+                    "retry": "", "frametime": "-", "draws": "-", "fps": "-", "vram": "-", "label": "Freecam Series X"
+                }));
+                let st = read_state();
+                return Ok(json!({
+                    "ok": true,
+                    "message": format!("Running {}", name),
+                    "state": full_state(active_project(&st), &st, live, "Running"),
+                }));
+            }
+            Ok(started) => {
+                if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
+                let message = started.get("message").and_then(|v| v.as_str()).unwrap_or("Freecam could not start.").to_string();
+                let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Run blocked: {}", message)}));
+                return Ok(started);
+            }
+            Err(message) => {
+                if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
+                let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Run blocked: {}", message)}));
+                return Ok(json!({"ok": false, "message": message}));
             }
         }
     }
-    if state.build_active.lock().map(|active| *active).unwrap_or(false) {
-        return Ok(json!({"ok": false, "message": "A build or a freecam flight is running. Wait for it to finish, or press Abort."}));
-    }
     if let Some(problem) = capture_problem(active_project(&read_state()), session_user::may_record_frames()) {
+        if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
         let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Run blocked: {}", problem)}));
         return Ok(json!({"ok": false, "message": problem}));
     }
@@ -5826,10 +6065,9 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     for note in prepared.pre_run_notes.iter() {
         let _ = app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
     }
-    let child = match prepared.command.spawn() {
+    let child = match spawn_run_under_lock(&state.build_active, &state.job_pid, &mut prepared.command) {
         Ok(child) => child,
-        Err(err) => {
-            let message = format!("Failed to start run: {}", err);
+        Err(message) => {
             if let Some(id) = prepared.item_id.as_deref() {
                 set_queue_status(Some(id), "error", &message);
             }
@@ -5838,8 +6076,6 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
             return Ok(json!({"ok": false, "message": message}));
         }
     };
-    let pid = child.id();
-    if let Ok(mut guard) = state.job_pid.lock() { *guard = pid; }
     if let Ok(mut started) = state.started_at.lock() { *started = Some(Instant::now()); }
     let mut status_value = json!({
         "state": "RUNNING", "running": true,
@@ -5858,6 +6094,7 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
         queue_running: state.queue_running.clone(),
         abort_flag: state.abort_flag.clone(),
         started_at: state.started_at.clone(),
+        build_active: state.build_active.clone(),
     };
     let name = prepared.name.clone();
     tokio::spawn(async move {
@@ -5927,7 +6164,8 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
     let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    if queue.iter().any(|q| q.get("slug").and_then(|v| v.as_str()) == Some(slug.as_str())) {
+    let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+    if queue_has_build(&queue, &project, &slug, &kit) {
         let msg = "Build already in queue".to_string();
         let active = active_project(&st);
         let state_data = full_state(active, &st, idle_live(active), &msg);
@@ -5945,7 +6183,6 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     }
     let exe_path = card.get("path").and_then(|v| v.as_str())
         .filter(|p| Path::new(p).is_file()).unwrap_or("").to_string();
-    let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
     let item = json!({
         "id": next_id(),
         "slug": slug,
@@ -6125,11 +6362,11 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     let setup_path = root.join("scripts").join("setup.ps1");
     if let Some(assets) = assets_root_opt.as_deref() {
         if let Err(err) = ensure_standard_kit_root(&root, assets) {
-            return Ok(json!({"ok": false, "message": format!("Could not recreate the Standard Kit folder: {}", err)}));
+            return Ok(json!({"ok": false, "message": format!("Could not recreate the Save-Game Kit (kit4) folder: {}", err)}));
         }
         if root.is_dir() {
             if let Err(err) = sync_standard_kit_from_assets(assets, &root) {
-                return Ok(json!({"ok": false, "message": format!("Could not sync the Standard Kit from bundled assets: {}", err)}));
+                return Ok(json!({"ok": false, "message": format!("Could not sync the Save-Game Kit (kit4) from bundled assets: {}", err)}));
             }
         }
     }
@@ -6521,6 +6758,10 @@ fn preview_driver(window: tauri::WebviewWindow, dir: PathBuf) {
 }
 
 pub fn run() {
+    let mut startup = read_state();
+    if select_freecam_on_launch(&mut startup) {
+        let _ = write_state(&startup);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
@@ -7459,7 +7700,7 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].starts_with("Could not write missing scripts\\setup.ps1"));
         let message = standard_setup_missing_message(&root, Some(&assets), &errors);
-        assert!(message.starts_with("Standard kit setup.ps1 was not found in "));
+        assert!(message.starts_with("Save-Game Kit (kit4) setup.ps1 was not found in "));
         assert!(message.contains(&errors[0]));
 
         let message = standard_setup_missing_message(&root, None, &[]);
@@ -7618,11 +7859,187 @@ mod tests {
             assert_eq!(normalize_kit(value), "kit3", "activity kit value: {}", value);
             assert_eq!(kit_label(value), "Alternate Kit", "kit label: {}", value);
         }
-        for value in ["Standard Kit", "standard", "standard-kit", "Standard", ""] {
+        for value in [
+            "Standard Kit", "Save-Game Kit (kit4)", "save-game-kit-(kit4)", "save-game-kit",
+            "kit4", "standard", "standard-kit", "Standard",
+        ] {
             assert_eq!(normalize_kit(value), "standard", "standard kit value: {}", value);
-            assert_eq!(kit_label(value), "Standard Kit", "standard kit label: {}", value);
+            assert_eq!(kit_label(value), "Save-Game Kit (kit4)", "standard kit label: {}", value);
+        }
+        for value in [
+            "Freecam (Default)", "freecam", "freecam-(default)", "Freecam", "freecam-v2",
+            "", "   ",
+        ] {
+            assert_eq!(normalize_kit(value), "freecam", "freecam kit value: {}", value);
+            assert_eq!(kit_label(value), "Freecam (Default)", "freecam kit label: {}", value);
         }
         assert_eq!(normalize_kit("activity"), "standard", "mode 'activity' must not collide with kit3");
+    }
+
+    #[test]
+    fn launch_selection_switches_non_kit3_projects_to_freecam() {
+        let mut state = json!({
+            "projects": [
+                {"test_kit": "standard"},
+                {"test_kit": "Freecam (Default)"},
+                {"test_kit": "kit3"},
+                {"test_kit": "Alternate Kit"},
+                {"name": "no kit yet"}
+            ],
+        });
+        state["projects"][0]["run_queue"] = json!([{"id": "a", "test_kit": "standard", "status": "queued"}, {"id": "b"}]);
+        assert!(select_freecam_on_launch(&mut state));
+        assert_eq!(state["projects"][0]["test_kit"], json!("freecam"));
+        assert_eq!(state["projects"][1]["test_kit"], json!("freecam"));
+        assert_eq!(state["projects"][2]["test_kit"], json!("kit3"));
+        assert_eq!(state["projects"][3]["test_kit"], json!("Alternate Kit"));
+        assert_eq!(state["projects"][4]["test_kit"], json!("freecam"));
+        assert_eq!(state["projects"][0]["run_queue"], json!([{"id": "a", "test_kit": "freecam", "status": "queued"}, {"id": "b", "test_kit": "freecam"}]));
+        assert!(!select_freecam_on_launch(&mut state), "second pass changes nothing");
+        state["projects"][0]["run_queue"][0]["test_kit"] = json!("standard");
+        assert!(!select_freecam_on_launch(&mut state));
+        assert_eq!(state["projects"][0]["run_queue"][0]["test_kit"], json!("standard"), "a later choice stays");
+
+        let mut broken = json!({
+            "load_error": "bad state",
+            "projects": [{"test_kit": "standard"}]
+        });
+        assert!(!select_freecam_on_launch(&mut broken));
+        assert_eq!(broken["projects"][0]["test_kit"], json!("standard"));
+    }
+
+    #[test]
+    fn run_item_selection_prefers_exact_id_then_slug() {
+        let project = json!({
+            "test_kit": "freecam",
+            "run_queue": [
+                {"id": "other", "slug": "same", "name": "Slug first", "paused": true, "status": "queued"},
+                {"id": "same", "slug": "other", "name": "Id wins", "status": "queued"},
+                {"id": "ready", "slug": "ready", "name": "Ready", "status": "queued"},
+                {"id": "errored", "slug": "errored", "name": "Errored", "status": "error"}
+            ]
+        });
+        let by_id = choose_run_item(&project, Some("same".into()), false).unwrap();
+        assert_eq!(by_id["id"], json!("same"));
+        assert_eq!(by_id["name"], json!("Id wins"));
+        let by_slug = choose_run_item(&project, Some("ready".into()), false).unwrap();
+        assert_eq!(by_slug["id"], json!("ready"));
+        let synthetic = choose_run_item(&project, Some("missing".into()), false).unwrap();
+        assert_eq!(synthetic["slug"], json!("missing"));
+        assert_eq!(synthetic["name"], json!("missing"));
+        assert_eq!(synthetic["test_kit"], json!("freecam"));
+
+        let queued = choose_run_item(&project, None, true).unwrap();
+        assert_eq!(queued["id"], json!("same"), "paused items are skipped and the first queued item wins");
+        let selected = choose_run_item(&project, None, false).unwrap();
+        assert_eq!(selected["id"], json!("same"), "Run Selected skips paused items too");
+
+        let blank = json!({"run_queue": [
+            {"id": "p", "paused": true, "status": "queued"},
+            {"id": "e", "status": "error"},
+            {"id": "b", "status": ""}
+        ]});
+        assert_eq!(choose_run_item(&blank, None, true).unwrap()["id"], json!("b"));
+        let empty = json!({"run_queue": []});
+        assert_eq!(choose_run_item(&empty, None, true), Err("__QUEUE_EMPTY__".to_string()));
+        assert_eq!(choose_run_item(&empty, None, false), Err("No queued build selected.".to_string()));
+    }
+
+    #[test]
+    fn a_build_queued_for_another_kit_runs_with_the_active_one() {
+        let project = json!({"test_kit": "freecam", "run_queue": [
+            {"id": "a", "slug": "game", "test_kit": "standard", "exe_path": "D:/g.exe"},
+            {"id": "b", "slug": "both", "test_kit": "standard"}, {"id": "c", "slug": "both", "test_kit": "freecam"}
+        ]});
+        let item = choose_run_item(&project, Some("game".into()), false).unwrap();
+        assert_eq!((item_kit(&project, &item).as_str(), &item["id"], &item["exe_path"]), ("freecam", &json!(""), &json!("D:/g.exe")));
+        assert_eq!(choose_run_item(&project, Some("both".into()), false).unwrap()["id"], json!("c"));
+        assert_eq!(item_kit(&project, &choose_run_item(&project, Some("a".into()), false).unwrap()), "standard", "a chosen row keeps its kit");
+    }
+
+    #[test]
+    fn failed_kit_runs_are_listed_with_their_reason() {
+        let line = "  prologue-warm STOPPED BY THE MEMORY WATCHDOG: 2026-12-22T19:21:44 | reason: under 1000 MB of memory free for 2 s | ";
+        let reason = kit_stop_reason(line).unwrap();
+        assert_eq!(reason, "Stopped by the memory watchdog: under 1000 MB of memory free for 2 s.");
+        assert_eq!(kit_stop_reason("STOP file: bench ends"), None);
+        assert_eq!(kit_stop_reason("18:48:52 memory watchdog running"), None);
+        let mut project = json!({});
+        record_failed_kit_run(&mut project, "old", &kit_stop_reason("STOP: no frame times for pass 'prologue'.").unwrap(), Path::new("D:/kit/results"), "2026-12-21T00:00:00Z");
+        for _ in 0..20 { record_failed_kit_run(&mut project, "qfv", &reason, Path::new("D:/kit/results"), "2026-12-22T12:22:00Z"); }
+        let rows = failed_runs(&project);
+        let listed: Vec<&Value> = rows.iter().filter(|row| row["build"] == json!("qfv")).collect();
+        assert_eq!(listed.len(), 20, "only the newest 20 stay");
+        assert_eq!(listed[0]["outcome"]["code"], json!("watchdog"));
+        assert_eq!(outcome::of_failed_run(&json!({"status": "FAILED", "reason": "STOP: no frame times for pass 'prologue'."}))["code"], json!("no_frames"));
+    }
+
+    #[test]
+    fn queue_has_build_matches_slug_and_normalized_kit() {
+        let project = json!({"test_kit": "freecam"});
+        let queue = vec![json!({"slug": "game", "test_kit": "standard"})];
+        assert!(queue_has_build(&queue, &project, "game", "standard"));
+        assert!(queue_has_build(&queue, &project, "game", "Standard Kit"));
+        assert!(queue_has_build(&queue, &project, "game", "Save-Game Kit (kit4)"));
+        assert!(!queue_has_build(&queue, &project, "game", "freecam"));
+        assert!(!queue_has_build(&queue, &project, "other", "standard"));
+
+        let inherited = vec![json!({"slug": "game"})];
+        assert!(queue_has_build(&inherited, &project, "game", "freecam"));
+        assert!(!queue_has_build(&inherited, &project, "game", "standard"));
+    }
+
+    #[test]
+    fn may_start_rejects_an_active_run_or_build() {
+        assert_eq!(may_start(Some(42), false), Err("A run is already active."));
+        assert_eq!(
+            may_start(None, true),
+            Err("A build or a freecam flight is running. Wait for it to finish, or press Abort.")
+        );
+        assert_eq!(may_start(Some(42), true), Err("A run is already active."));
+        assert_eq!(may_start(None, false), Ok(()));
+    }
+
+    #[test]
+    fn freecam_kit_keeps_kit_paths_and_state_options_in_place() {
+        let tmp = TestDir::new("freecam-kit-paths");
+        let root = tmp.path().join("kit4");
+        fs::create_dir_all(root.join("zips")).unwrap();
+        let root_text = root.to_string_lossy().to_string();
+        let freecam = json!({"root": root_text, "test_kit": "freecam"});
+        let standard = json!({"root": root_text, "test_kit": "standard"});
+        assert_eq!(project_root(&freecam), root);
+        assert_eq!(project_root(&standard), root);
+        assert_eq!(active_zips_dir(&freecam), Some(root.join("zips")));
+        assert_eq!(active_zips_dir(&freecam), active_zips_dir(&standard));
+
+        let state = json!({"projects": [freecam.clone()]});
+        let screen = full_state(&freecam, &state, json!({}), "Idle");
+        assert_eq!(screen["project"]["testKit"], json!("Freecam (Default)"));
+        assert_eq!(screen["project"]["testKitKey"], json!("freecam"));
+        assert_eq!(
+            screen["project"]["testKitOptions"],
+            json!(["Freecam (Default)", "Save-Game Kit (kit4)"])
+        );
+
+        let state = json!({"projects": [standard.clone()]});
+        let screen = full_state(&standard, &state, json!({}), "Idle");
+        assert_eq!(screen["project"]["testKit"], json!("Save-Game Kit (kit4)"));
+        assert_eq!(screen["project"]["testKitKey"], json!("standard"));
+        assert_eq!(
+            screen["project"]["testKitOptions"],
+            json!(["Freecam (Default)", "Save-Game Kit (kit4)"])
+        );
+
+        let alternate = json!({"root": root_text, "test_kit": "kit3", "kit3_root": root_text});
+        let state = json!({"projects": [alternate.clone()]});
+        let screen = full_state(&alternate, &state, json!({}), "Idle");
+        assert_eq!(screen["project"]["testKit"], json!("Alternate Kit"));
+        assert_eq!(screen["project"]["testKitKey"], json!("kit3"));
+        assert_eq!(
+            screen["project"]["testKitOptions"],
+            json!(["Freecam (Default)", "Save-Game Kit (kit4)", "Alternate Kit"])
+        );
     }
 
     #[test]

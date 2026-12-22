@@ -17,7 +17,10 @@
   let selectedBuildSlug = null;
   let selectedPass = "All Passes";
   let passFilterRunId = null;
-  let selectedRunId = null; // null follows the newest imported run that has data
+  let selectedRunId = null; // null keeps every run row closed
+  let resultsTab = null; // "freecam" or "savegame"; follows the active kit until a tab is clicked
+  let lastKitKeyForTab = null;
+  let rankDetailsOpen = false;
   let rankSort = { key: "avgFps", dir: "desc" };
   let completedZip = "";
   let renderedView = null;
@@ -29,7 +32,7 @@
   let freecam = null; // last freecam_state answer
   let freecamPath = null; // the VIrage folder as typed
   let freecamNotice = ""; // why the last flight did not start or finish
-  let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false };
+  let freecamForm = { slug: "", consoles: "series-x", cap: "240", skipWarmup: false };
 
   let lastFailure = null; // the last failed run: reason, build, scene, kit, its log and the banner text
   let runScene = ""; // the pass that runs now
@@ -178,12 +181,42 @@
     }
   }
 
+  const KIT_FREECAM_LABEL = "Freecam (Default)";
+  const KIT_SAVEGAME_LABEL = "Save-Game Kit (kit4)";
+  const KIT_ALTERNATE_LABEL = "Alternate Kit";
+  const KIT_DEFAULT_OPTIONS = [KIT_FREECAM_LABEL, KIT_SAVEGAME_LABEL];
+  const SCRIPTED_INPUT_NOTE = "Scripted input can get stuck on scenery or in a scene. Watch the first run of a build.";
+
+  // Old labels ("Standard Kit", "actiVIty FAIRkit") and the kit3 variants all map to the current three.
+  function kitKeyFor(label, key) {
+    const k = String(key || "").trim().toLowerCase();
+    if (k === "freecam" || k === "standard" || k === "kit3") return k;
+    const text = String(label || "");
+    if (/freecam/i.test(text)) return "freecam";
+    if (/fairkit|save-game|savegame|kit\s*4|kit4|standard/i.test(text)) return "standard";
+    if (/kit\s*3|kit3|activity\s*kit|activity-kit|alternate/i.test(text)) return "kit3";
+    return "standard";
+  }
+
+  function kitOptionsFor(project) {
+    const raw = project && Array.isArray(project.testKitOptions) ? project.testKitOptions : [];
+    const options = raw.filter((label) => typeof label === "string" && label.trim());
+    return options.length ? options : KIT_DEFAULT_OPTIONS.slice();
+  }
+
+  function activeKitKey() {
+    const project = (state && state.project) || {};
+    return kitKeyFor(project.testKit, project.testKitKey);
+  }
+
   function displayKitName(value) {
-    const text = String(value || "");
-    if (/activity.*fairkit/i.test(text)) return "Standard Kit";
-    if (/activity\s*kit|activity-kit/i.test(text)) return "Alternate Kit";
-    if (/kit\s*3|kit3/i.test(text)) return "Alternate Kit";
-    return text || "Standard Kit";
+    const text = String(value || "").trim();
+    if (!text) return KIT_SAVEGAME_LABEL;
+    if (/fairkit|save-game|savegame|kit\s*4|kit4/i.test(text)) return KIT_SAVEGAME_LABEL;
+    if (/freecam/i.test(text)) return KIT_FREECAM_LABEL;
+    if (/^standard\s*kit\b/i.test(text)) return KIT_SAVEGAME_LABEL;
+    if (/activity\s*kit|activity-kit|alternate.*kit|kit\s*3|kit3/i.test(text)) return KIT_ALTERNATE_LABEL;
+    return text;
   }
 
   let appliedThemeVars = [];
@@ -278,7 +311,7 @@
         } else if (action === "run_selected") {
           const item = (state?.queue || []).find((q) => ids.includes(q.id));
           if (!item) return { ok: false, message: "Select a queued item first." };
-          res = await tauriInvoke("run_selected_build", { slug: item.slug });
+          res = await tauriInvoke("run_selected_build", { slug: item.id || item.slug });
         } else if (action === "run_queue") {
           res = await tauriInvoke("run_queue");
         } else {
@@ -407,6 +440,32 @@
     return "";
   }
 
+  const OUTCOME_CLASS = { ok: "pass", warnings: "hold", watchdog: "watchdog", no_frames: "noframes", cancelled: "cancelled", failed: "fail", unknown: "unknown" };
+  const OUTCOME_LABEL = { ok: "Completed", warnings: "Completed, check failed", watchdog: "Watchdog Stop", no_frames: "No Frame Data / ETW Lost", cancelled: "Cancelled", failed: "Failed", unknown: "Unknown" };
+
+  function outcomeInfo(item) {
+    const out = item && typeof item.outcome === "object" && item.outcome ? item.outcome : null;
+    if (!out) return null;
+    const rawCode = String(out.code || "").trim().toLowerCase();
+    const code = Object.prototype.hasOwnProperty.call(OUTCOME_CLASS, rawCode) ? rawCode : "unknown";
+    const label = String(out.label || OUTCOME_LABEL[code] || OUTCOME_LABEL.unknown);
+    const reason = String(out.reason || "").trim();
+    return { code, label, reason, cls: OUTCOME_CLASS[code] };
+  }
+
+  function outcomePill(item, fallbackText, fallbackClass) {
+    const out = outcomeInfo(item);
+    if (out) return pill(out.label, out.cls, out.reason);
+    const label = fallbackText || (item && item.status) || "-";
+    return pill(label, fallbackClass || badgeClass(label));
+  }
+
+  function outcomeReasonHtml(item) {
+    const out = outcomeInfo(item);
+    if (!out || !out.reason) return "";
+    return `<div class="outcome-reason"><span class="k">Reason:</span> ${esc(out.reason)}</div>`;
+  }
+
   function pill(text, cls = "", title = "") {
     const extra = cls || badgeClass(text);
     const titleAttr = title ? ` title="${esc(title)}"` : "";
@@ -418,7 +477,8 @@
       <select id="${id}">${options.map((opt) => {
         const label = typeof opt === "string" ? opt : opt.label;
         const val = typeof opt === "string" ? opt : opt.value;
-        return `<option value="${esc(val)}" ${String(val) === String(value) ? "selected" : ""}>${esc(label)}</option>`;
+        const optTitle = typeof opt === "object" && opt && opt.title ? ` title="${esc(opt.title)}"` : "";
+        return `<option value="${esc(val)}"${optTitle} ${String(val) === String(value) ? "selected" : ""}>${esc(label)}</option>`;
       }).join("")}</select>
       <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>`;
@@ -558,8 +618,16 @@
     updateTopbar();
     if (!state) return;
     applyTheme(state.settings?.theme || (state.themes && state.themes[0] && state.themes[0].id) || "Nova Blue");
-    $("#sidebarKit").innerHTML = (state.project.testKitOptions || []).map((label) =>
-      `<option value="${esc(label)}" ${label === state.project.testKit ? "selected" : ""}>${esc(label)}</option>`).join("");
+    const project = state.project || {};
+    const kitOptions = kitOptionsFor(project);
+    const selectedKit = project.testKit || kitOptions[0];
+    $("#sidebarKit").innerHTML = kitOptions.map((label) =>
+      `<option value="${esc(label)}"${kitKeyFor(label) === "standard" ? ` title="${esc(SCRIPTED_INPUT_NOTE)}"` : ""} ${label === selectedKit ? "selected" : ""}>${esc(label)}</option>`).join("");
+    const sidebarNote = $("#sidebarKitNote");
+    if (sidebarNote) {
+      sidebarNote.textContent = SCRIPTED_INPUT_NOTE;
+      sidebarNote.classList.toggle("hidden", kitKeyFor(selectedKit) !== "standard");
+    }
     $("#sidebarRemoveKit").disabled = false;
     $("#sidebarStatus").textContent = state.status || "Ready";
     renderView();
@@ -620,11 +688,16 @@
       `<div class="hardware-card" title="${esc(value)}"><div class="hardware-label">${label}</div><div class="hardware-value">${esc(value)}</div></div>`).join("")}</div>`;
   }
 
+  const FREECAM_KIT_DESC = "VIrage flies the same 6-zone camera route for every build, at Series X settings. Results are kept separate from kit results.";
+  const SAVEGAME_KIT_DESC = "Plays from save games with scripted input: warm-ups 180 s, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each.";
+
   function kitDescription(label) {
     const text = String(label || "");
-    if (/activity\s*kit|activity-kit|kit\s*3|kit3|fairbench/i.test(text)) return "Alternate Kit parity testing with console-matched settings, integrity gates, measured passes, and results ZIP export.";
-    if (/standard|activity/i.test(text)) return "Standard activity benchmark with console-matched settings and ZIP export.";
-    return "Active benchmark kit for this project.";
+    if (!text) return "Active benchmark kit for this project.";
+    const key = kitKeyFor(text);
+    if (key === "freecam") return FREECAM_KIT_DESC;
+    if (key === "kit3") return "Alternate Kit parity testing with console-matched settings, integrity gates, measured passes, and results ZIP export.";
+    return SAVEGAME_KIT_DESC;
   }
 
   function selectedBenchBuild() {
@@ -640,8 +713,15 @@
 
   function renderRunSetupBar() {
     const project = (state && state.project) || {};
-    const options = project.testKitOptions || ["Standard Kit", "Alternate Kit"];
-    const selected = project.testKit || "Standard Kit";
+    const options = kitOptionsFor(project);
+    const selected = project.testKit || options[0];
+    const selectedKey = kitKeyFor(selected, project.testKitKey);
+    const kitSelectOptions = options.map((label) => ({
+      value: label,
+      label,
+      title: kitKeyFor(label) === "standard" ? SCRIPTED_INPUT_NOTE : "",
+    }));
+    const scriptedNote = selectedKey === "standard" ? `<div class="run-setup-note">${esc(SCRIPTED_INPUT_NOTE)}</div>` : "";
     const builds = Array.isArray(state && state.builds) ? state.builds : [];
     const selectedCard = selectedBenchBuild();
     const buildOptions = builds.map((card) => ({
@@ -657,7 +737,10 @@
       : (selectedCard ? `Build ${selectedCard.name || selectedCard.slug} with the active kit` : "Add a build first");
     return `<div class="glass-card run-setup-bar">
       <label class="field-label run-setup-label" for="runSetupKit">Kit</label>
-      <div class="run-setup-select">${selectHtml("runSetupKit", options, selected)}</div>
+      <div class="run-setup-kit-select">
+        <div class="run-setup-select">${selectHtml("runSetupKit", kitSelectOptions, selected)}</div>
+        ${scriptedNote}
+      </div>
       <div class="run-setup-desc">${esc(kitDescription(selected))}</div>
       <button class="btn btn-sm" id="openKitSettings">Open kit settings</button>
       <label class="field-label run-setup-label" for="runSetupBuild">Build</label>
@@ -673,6 +756,13 @@
     const screen = results.screen || {};
     const avgFps = screen?.results?.["Average FPS"] ?? last?.capture ?? null;
     const p99 = last?.p99 ?? null;
+    const freecamMode = activeKitKey() === "freecam";
+    const freecamHistory = Array.isArray(freecam?.history) ? freecam.history : [];
+    const newestFlight = freecamHistory[0] || null;
+    const flightReport = newestFlight ? (newestFlight.measured || newestFlight.warmup || null) : null;
+    const recentAvg = freecamMode ? (flightReport ? fpsText(flightReport.fps) : "-") : (avgFps ?? "-");
+    const recentSecondLabel = freecamMode ? "1% Low" : "P99";
+    const recentSecond = freecamMode ? (flightReport ? fpsText(flightReport.low_1pct_fps) : "-") : (p99 !== null && p99 !== undefined ? `${p99} ms` : "-");
     const gates = results.gates || {};
     const gateKeys = ["G1", "G2", "G3", "G4", "Item5"];
     const gateDots = gateKeys.map((g) => {
@@ -708,10 +798,10 @@
           <div class="glass-card recent-card">
             <div class="recent-head"><h2>Recent Run</h2><button class="link-btn" id="viewResultsLink">View Results</button></div>
             <div class="recent-metrics">
-              <div class="recent-stat"><div class="k">Avg FPS</div><div class="v">${esc(avgFps ?? "-")}</div></div>
-              <div class="recent-stat"><div class="k">P99</div><div class="v">${p99 !== null && p99 !== undefined ? esc(p99) + " ms" : "-"}</div></div>
+              <div class="recent-stat"><div class="k">Avg FPS</div><div class="v">${esc(recentAvg)}</div></div>
+              <div class="recent-stat"><div class="k">${esc(recentSecondLabel)}</div><div class="v">${esc(recentSecond)}</div></div>
             </div>
-            <div class="gate-dots">${gateDots}</div>
+            ${freecamMode ? "" : `<div class="gate-dots">${gateDots}</div>`}
           </div>
           ${renderQueueCard()}
         </aside>
@@ -724,7 +814,16 @@
     const abort = $("#abortRun");
     if (abort) abort.onclick = () => { pushLiveLog("Abort requested"); call("abort_run"); };
     const viewResults = $("#viewResultsLink");
-    if (viewResults) viewResults.onclick = () => { selectedRunId = null; current = "results"; updateNav(); updateTopbar(); renderView(); };
+    if (viewResults) viewResults.onclick = () => {
+      selectedRunId = null;
+      const kitKey = activeKitKey();
+      resultsTab = kitKey === "freecam" ? "freecam" : "savegame";
+      lastKitKeyForTab = kitKey;
+      current = "results";
+      updateNav();
+      updateTopbar();
+      renderView();
+    };
     const liveLogs = $("#openLiveLogsFolder");
     if (liveLogs) liveLogs.onclick = () => call("open_elevated_logs_folder");
     const runKit = $("#runSetupKit");
@@ -800,7 +899,7 @@
           <button class="icon-btn" data-build-open="${slug}" ${card.folder ? `title="Open Folder: ${esc(card.folder)}" aria-label="Open Folder"` : `disabled title="Build folder not created yet" aria-label="Build folder not created yet" aria-disabled="true"`}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
           </button>
-          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${slug}" title="Delete build entry">Delete</button>
+          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${slug}" title="Removes the build from Dora's list. Its files stay on this PC.">Remove from Dora</button>
         </div></td>
       </tr>`;
     }).join("");
@@ -967,7 +1066,14 @@
         const slug = btn.dataset.buildDelete;
         const card = (state.builds || []).find((b) => String(b.slug || "").toLowerCase() === String(slug || "").toLowerCase());
         const name = (card && card.name) || slug;
-        if (!window.confirm(`Delete build "${name}"?\n\nThis removes it from projects.json. Build files are not deleted.`)) return;
+        const folder = card && card.path && card.path !== "not built yet" && card.path !== "not installed" ? card.path : "";
+        const confirmLines = [
+          `Remove "${name}" from Dora?`,
+          "",
+          "Only the list entry goes away. The build's files stay on this PC",
+        ];
+        if (folder) confirmLines.push("", `Folder: ${folder}`);
+        if (!window.confirm(confirmLines.join("\n"))) return;
         const result = await call("delete_build", slug);
         if (result && result.ok) {
           if (selectedBuildSlug === slug) selectedBuildSlug = null;
@@ -981,6 +1087,11 @@
 
   function renderQueueCard() {
     const rows = state.queue || [];
+    const showPresentmon = Boolean(state?.presentmonProblem) && rows.some((row) => {
+      if (row.paused) return false;
+      const key = String(row.testKitKey || "").trim().toLowerCase() || kitKeyFor(row.testKit);
+      return key !== "freecam";
+    });
     const body = rows.length ? rows.map((row) => `
       <tr data-queue-id="${esc(row.id)}" class="${selectedQueue.has(row.id) ? "selected" : ""}">
         <td><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
@@ -1003,7 +1114,7 @@
       <h2 class="card-title">Run Queue</h2>
       <p class="card-sub">Select rows to reorder, pause, remove or run.</p>
       ${table}
-      ${state?.presentmonProblem ? `<p class="card-sub" role="alert">${esc(state.presentmonProblem)}</p>` : ""}
+      ${showPresentmon ? `<p class="card-sub" role="alert">${esc(state.presentmonProblem)}</p>` : ""}
       <div class="queue-toolbar">
         <div class="toolbar-group">
           <button class="btn btn-sm" data-queue-action="up">Up</button>
@@ -1013,7 +1124,7 @@
         </div>
         <div class="toolbar-group">
           <button class="btn btn-sm" data-queue-action="run_selected">Run Selected</button>
-          <button class="btn btn-sm btn-primary" data-queue-action="run_queue"${state?.presentmonProblem ? " disabled" : ""}>Run Queue</button>
+          <button class="btn btn-sm btn-primary" data-queue-action="run_queue"${showPresentmon ? " disabled" : ""}>Run Queue</button>
           <button class="btn btn-sm btn-danger" id="abortRun">Abort</button>
         </div>
       </div>
@@ -1349,6 +1460,12 @@
 
   const runStatusClass = (run) => (runHasData(run) ? badgeClass(run.status) : "hold");
 
+  function runStatusPill(run) {
+    const out = outcomeInfo(run);
+    if (out) return pill(out.label, out.cls, out.reason);
+    return pill(run.status || "-", runStatusClass(run));
+  }
+
   // Newest first by run time. Runs without a time go last, the most recently imported one first.
   function newestFirst(runs) {
     return runs.map((run, index) => ({ run, index, time: runTime(run) ?? -Infinity }))
@@ -1398,13 +1515,28 @@
 
   function rerenderResults(focusSelector) {
     renderView();
-    const el = focusSelector ? $(focusSelector, $("#viewRoot")) : null;
+    const root = $("#viewRoot");
+    if (!root) return;
+    const el = typeof focusSelector === "function" ? focusSelector(root) : (focusSelector ? $(focusSelector, root) : null);
     if (el) el.focus({ preventScroll: true });
   }
 
   function selectRun(id, focusSelector) {
     selectedRunId = id;
     rerenderResults(focusSelector);
+  }
+
+  function toggleRunRow(id) {
+    selectedRunId = selectedRunId === id ? null : id;
+    rerenderResults((root) => $$("[data-run-toggle]", root).find((btn) => btn.dataset.runToggle === id));
+  }
+
+  function selectResultsTab(tab, focus) {
+    const next = tab === "freecam" ? "freecam" : "savegame";
+    resultsTab = next;
+    lastKitKeyForTab = activeKitKey();
+    selectedRunId = null;
+    rerenderResults((root) => $$("[data-results-tab]", root).find((btn) => btn.dataset.resultsTab === next) || (focus ? root : null));
   }
 
   function showRunCard(zip) {
@@ -1423,6 +1555,8 @@
     await refreshState();
     const run = runByZip(completedZip);
     selectedRunId = run ? run.id : null;
+    resultsTab = "savegame";
+    lastKitKeyForTab = activeKitKey();
     current = "results";
     renderAll();
     const root = $("#viewRoot");
@@ -1461,19 +1595,12 @@
     return `${percent}<div class="rank-sub">${signedDecimal(avg - best)} FPS</div>`;
   }
 
-  function renderRunBar(runs, run) {
-    const options = newestFirst(runs).map((item) => ({ value: item.id, label: runOptionLabel(item) }));
+  function renderRunDetailActions(run) {
     const exportAttrs = run.hasPng ? `title="Export the results screen of this run"` : `disabled title="This run has no results_screen.png"`;
-    return `<div class="glass-card results-bar">
-        <div class="run-picker">
-          <label class="field-label" for="resultsRunSelect">Imported runs (${runs.length})</label>
-          ${selectHtml("resultsRunSelect", options, run.id)}
-        </div>
-        <div class="results-actions">
-          <button class="btn" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
-          <button class="btn" data-run-folder="${esc(run.id)}" ${run.zip_path ? `title="${esc(`Show in folder: ${run.zip_path}`)}"` : `title="Open active kit zips folder"`}>Open Results Folder</button>
-          <button class="btn btn-primary" id="exportResultsPng" ${exportAttrs}>Export PNG</button>
-        </div>
+    return `<div class="run-detail-actions">
+        <button class="btn btn-sm" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
+        <button class="btn btn-sm" data-run-folder="${esc(run.id)}" ${run.zip_path ? `title="${esc(`Show in folder: ${run.zip_path}`)}"` : `title="Open active kit zips folder"`}>Open Results Folder</button>
+        <button class="btn btn-sm btn-primary" data-run-export="${esc(run.id)}" ${exportAttrs}>Export PNG</button>
       </div>`;
   }
 
@@ -1530,7 +1657,7 @@
               <td class="num mono">${esc(oneDecimal(run.low01Fps))}</td>
               <td class="num mono">${esc(frameTime)}</td>
               <td class="num mono">${rankDelta(run, top)}</td>
-              <td>${pill(run.status || "-", runStatusClass(run))}<div class="rank-sub mono">${esc(runDateText(run) || "no date")}</div>${heapRetryRankNote(run)}</td>
+              <td>${runStatusPill(run)}<div class="rank-sub mono">${esc(runDateText(run) || "no date")}</div>${heapRetryRankNote(run)}</td>
               <td class="row-actions" data-run-actions>
                 <button class="btn btn-sm" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
                 <button class="icon-btn" data-run-folder="${esc(run.id)}" aria-label="Show ZIP in folder" ${zipButtonAttrs(run, "Show in folder")}>${FOLDER_ICON}</button>
@@ -1547,49 +1674,113 @@
       </div>`;
   }
 
-  function renderResults() {
-    const data = state.results || {};
-    const history = data.history || [];
-    const runs = resultRuns();
-    const run = selectedRun(runs);
-    if (!run) {
-      return `<div class="view">
-        <div class="glass-card">
-          <h2 class="card-title">Results</h2>
-          <p class="card-sub">No benchmark results screen yet.</p>
-          ${history.length ? `<div class="table-wrap"><table>
-            <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
-            <tbody>${history.slice().reverse().map((h) => `<tr>
-              <td>${esc(h.label)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
-              <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
-              <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("")}</tbody>
-          </table></div>` : `<div class="empty-state">No recorded results yet.</div>`}
+  function renderRunRow(run, index, isNewest, passNames, activePass) {
+    const open = run.id === selectedRunId;
+    const detailId = `runRowDetail-${index}`;
+    const name = run.build || run.label || "Run";
+    const ref = runRefText(run);
+    const date = runDateText(run);
+    const title = [name, ref, run.profile, run.kit, date].filter(Boolean).join(DOT);
+    return `<div class="run-row ${open ? "open" : ""}" role="listitem">
+      <button class="run-row-head" type="button" data-run-toggle="${esc(run.id)}" aria-expanded="${open}" aria-controls="${detailId}" title="${esc(title)}">
+        <span class="run-cell run-cell-build"><strong>${esc(name)}</strong>${ref ? `<span class="run-cell-sub mono">${esc(ref)}</span>` : ""}</span>
+        <span class="run-cell run-cell-date mono">${esc(date || "-")}</span>
+        <span class="run-cell run-cell-status">${runStatusPill(run)}</span>
+        <span class="run-cell run-cell-num mono"><span class="run-cell-k">Avg FPS</span>${esc(oneDecimal(run.avgFps))}</span>
+        <span class="run-cell run-cell-num mono"><span class="run-cell-k">1% Low</span>${esc(oneDecimal(run.low1Fps))}</span>
+        <span class="run-cell run-cell-chev" aria-hidden="true">&#9662;</span>
+      </button>
+      ${open ? `<div class="run-row-detail" id="${detailId}" role="region" aria-label="${esc(`Expanded details for ${name}`)}">
+        ${outcomeReasonHtml(run)}
+        ${renderRunDetail(run, isNewest, passNames, activePass)}
+        ${renderRunDetailActions(run)}
+      </div>` : ""}
+    </div>`;
+  }
+
+  function failedRunRowId(row, index) {
+    return `failed:${row && row.name ? row.name : index}`;
+  }
+
+  function renderFailedRow(row, index) {
+    const id = failedRunRowId(row, index);
+    const open = selectedRunId === id;
+    const detailId = `failedRowDetail-${index}`;
+    const name = row.build || row.name || "Failed run";
+    const version = row.version || row.commit || "";
+    const date = (row.date || row.started_utc) ? runDateText(row) : "";
+    const badge = outcomePill(row, row.status || "-", badgeClass(row.status));
+    const title = [name, version, row.failureKind, row.reason].filter(Boolean).join(DOT);
+    return `<div class="run-row run-row-failed ${open ? "open" : ""}" role="listitem">
+      <button class="run-row-head" type="button" data-run-toggle="${esc(id)}" aria-expanded="${open}" aria-controls="${detailId}" title="${esc(title)}">
+        <span class="run-cell run-cell-build"><strong>${esc(name)}</strong>${version ? `<span class="run-cell-sub mono">${esc(version)}</span>` : ""}</span>
+        <span class="run-cell run-cell-date mono">${esc(date || "-")}</span>
+        <span class="run-cell run-cell-status">${badge}</span>
+        <span class="run-cell run-cell-num mono"><span class="run-cell-k">Avg FPS</span>-</span>
+        <span class="run-cell run-cell-num mono"><span class="run-cell-k">1% Low</span>-</span>
+        <span class="run-cell run-cell-chev" aria-hidden="true">&#9662;</span>
+      </button>
+      ${open ? `<div class="run-row-detail" id="${detailId}" role="region" aria-label="${esc(`Expanded details for ${name}`)}">
+        ${outcomeReasonHtml(row)}
+        <div class="glass-card failed-run-card">
+          <div class="section-head" style="justify-content:space-between;">
+            <div><h2>${esc(row.name || name)}</h2><span class="hint">${esc(row.path || "")}</span></div>
+            <div class="run-head-side">${heapRetryNotice(row)}${badge}</div>
+          </div>
+          <div class="kv-list">
+            <div class="kv"><span class="k">Failure</span><span class="v">${esc(row.failureKind || "-")}</span></div>
+            <div class="kv"><span class="k">Status</span><span class="v">${esc(row.status || "-")}</span></div>
+            <div class="kv"><span class="k">TDR / Crash Codes</span><span class="v">${esc(row.codes || "-")}</span></div>
+            <div class="kv"><span class="k">Reason</span><span class="v">${esc(row.reason || "-")}</span></div>
+          </div>
+          <div class="run-detail-actions"><button class="btn btn-sm" data-failed-open="${esc(row.name)}">Open Log Folder</button></div>
         </div>
-      </div>`;
-    }
+      </div>` : ""}
+    </div>`;
+  }
+
+  function renderSavegameResults(runs, failed, data) {
+    const orderedRuns = newestFirst(runs);
+    const orderedFailed = failed.slice().sort((a, b) => String(b.name || "").localeCompare(String(a.name || "")));
     const passNames = passIdsForRuns(runs);
-    if (passFilterRunId !== run.id) {
-      passFilterRunId = run.id;
-      if (!runPassIds(run).includes(selectedPass)) selectedPass = ALL_PASSES;
+    const openRun = runs.find((run) => run.id === selectedRunId) || null;
+    if (openRun) {
+      if (passFilterRunId !== openRun.id) {
+        passFilterRunId = openRun.id;
+        if (!runPassIds(openRun).includes(selectedPass)) selectedPass = ALL_PASSES;
+      }
     }
     if (selectedPass !== ALL_PASSES && !passNames.includes(selectedPass)) selectedPass = ALL_PASSES;
     const activePass = selectedPass;
-    const visibleHistory = history.filter((h) => activePass === ALL_PASSES || String(h.pass ?? "").trim() === activePass);
-    const newest = newestFirst(runs)[0];
-    const staleNotice = newest.zip_path && !runHasData(newest) && run.id !== newest.id && run.id !== selectedRunId
-      ? `Newest imported run (${newest.label}) has no benchmark results screen; showing ${run.label}.`
+    const newest = orderedRuns[0] || null;
+    const defaultRunForList = defaultRun(runs);
+    const staleNotice = newest && newest.zip_path && !runHasData(newest) && (!openRun || openRun.id !== newest.id)
+      ? (openRun
+        ? `Newest imported run (${newest.label}) has no benchmark results screen; showing ${openRun.label}.`
+        : `Newest imported run (${newest.label}) has no benchmark results screen.`)
       : "";
     const broken = runs.filter((item) => !runHasData(item));
     const brokenNotice = broken.length
       ? `Warning: ${broken.map((item) => `${item.label || "run"} (${item.status || "no readable results"})`).join(", ")} could not be read, so it contributes no results.`
       : "";
-    return `<div class="view">
-      ${renderRunBar(runs, run)}
-      ${staleNotice ? `<div class="glass-card inline-notice" role="status">${esc(staleNotice)}</div>` : ""}
-      ${brokenNotice ? `<div class="glass-card inline-notice" role="alert">${esc(brokenNotice)}</div>` : ""}
-      ${renderRunDetail(run, run.id === defaultRun(runs).id, passNames, activePass)}
-      ${renderRanking(runs, run)}
-      ${history.length ? `<div class="glass-card">
+    const runRows = orderedRuns.map((run, index) =>
+      renderRunRow(run, index, Boolean(defaultRunForList && run.id === defaultRunForList.id), passNames, activePass)).join("");
+    const failedRows = orderedFailed.map((row, index) => renderFailedRow(row, orderedRuns.length + index)).join("");
+    const hasRows = orderedRuns.length + orderedFailed.length > 0;
+    const listHtml = hasRows
+      ? `<div class="glass-card results-list-card" role="list">${runRows}${failedRows}</div>`
+      : `<div class="glass-card empty-state">No save-game runs yet. Pick a build on the Benchmarks page and run it with Save-Game Kit (kit4).</div>`;
+    const history = data.history || [];
+    const visibleHistory = history.filter((h) => activePass === ALL_PASSES || String(h.pass ?? "").trim() === activePass);
+    const passFilter = passNames.length ? `<div class="results-pass-filter">
+        <span class="field-label">Pass filter</span>
+        <div class="results-tabs">${[ALL_PASSES, ...passNames].map((name) =>
+          `<button class="tab-btn ${activePass === name ? "active" : ""}" data-result-tab="${esc(name)}">${esc(name)}</button>`).join("")}</div>
+      </div>` : "";
+    const ranking = runs.length
+      ? renderRanking(runs, openRun || defaultRunForList)
+      : `<div class="empty-state">No save-game runs to rank yet.</div>`;
+    const legacyHistory = history.length ? `<div class="glass-card">
         <h2 class="card-title">Historical Comparison</h2>
         <div class="table-wrap"><table>
           <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Gate</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
@@ -1599,7 +1790,88 @@
             <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
             <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("") : `<tr><td colspan="9" class="empty-state">No pass rows for this selection.</td></tr>`}</tbody>
         </table></div>
+      </div>` : "";
+    const details = `<details class="results-details glass-card" id="resultsDetails"${rankDetailsOpen ? " open" : ""}>
+        <summary>Ranking and pass filter</summary>
+        ${passFilter}
+        ${ranking}
+        ${legacyHistory}
+      </details>`;
+    return `${staleNotice ? `<div class="glass-card inline-notice" role="status">${esc(staleNotice)}</div>` : ""}
+      ${brokenNotice ? `<div class="glass-card inline-notice" role="alert">${esc(brokenNotice)}</div>` : ""}
+      ${listHtml}
+      ${details}`;
+  }
+
+  function flightRowId(flight) {
+    return flight.dir || `${flight.slug || flight.build || "flight"}|${flight.started_utc || ""}|${flight.console || ""}|${flight.fps_cap || ""}`;
+  }
+
+  function flightDateShort(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value || "");
+    const two = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
+  }
+
+  function renderFlightRow(flight, index) {
+    const id = flightRowId(flight);
+    const open = selectedRunId === id;
+    const detailId = `flightRowDetail-${index}`;
+    const report = flight.measured || flight.warmup || {};
+    const name = flight.build || flight.slug || "Flight";
+    const version = [flight.version, flight.ref].filter(Boolean).join(" ") || (flight.slug && flight.slug !== name ? flight.slug : "");
+    const dateShort = flightDateShort(flight.started_utc);
+    const fullDate = flightDate(flight.started_utc);
+    const badge = flightStatusPill(flight);
+    const title = [name, version, flight.console_label || flight.console, `cap ${flight.fps_cap}`, fullDate].filter(Boolean).join(DOT);
+    return `<div class="run-row ${open ? "open" : ""}" role="listitem">
+      <button class="run-row-head" type="button" data-run-toggle="${esc(id)}" aria-expanded="${open}" aria-controls="${detailId}" title="${esc(title)}">
+        <span class="run-cell run-cell-build"><strong>${esc(name)}</strong>${version ? `<span class="run-cell-sub mono">${esc(version)}</span>` : ""}</span>
+        <span class="run-cell run-cell-date mono" title="${esc(fullDate)}">${esc(dateShort || "-")}</span>
+        <span class="run-cell run-cell-status">${badge}</span>
+        <span class="run-cell run-cell-num mono"><span class="run-cell-k">Avg FPS</span>${esc(fpsText(report.fps))}</span>
+        <span class="run-cell run-cell-num mono"><span class="run-cell-k">1% Low</span>${esc(fpsText(report.low_1pct_fps))}</span>
+        <span class="run-cell run-cell-chev" aria-hidden="true">&#9662;</span>
+      </button>
+      ${open ? `<div class="run-row-detail" id="${detailId}" role="region" aria-label="${esc(`Expanded details for ${name}`)}">
+        ${renderFlight(flight)}
       </div>` : ""}
+    </div>`;
+  }
+
+  function renderFreecamResults(history) {
+    if (!history.length) {
+      return `<div class="glass-card empty-state">No freecam flights yet. Pick a build and run it with Freecam.</div>`;
+    }
+    return `<div class="glass-card results-list-card" role="list">${history.map((flight, index) => renderFlightRow(flight, index)).join("")}</div>`;
+  }
+
+  function renderResults() {
+    const data = state.results || {};
+    const runs = resultRuns();
+    const failed = Array.isArray(state.failedRuns) ? state.failedRuns : [];
+    const history = Array.isArray(freecam?.history) ? freecam.history : [];
+    const kitKey = activeKitKey();
+    if (resultsTab === null || kitKey !== lastKitKeyForTab) {
+      resultsTab = kitKey === "freecam" ? "freecam" : "savegame";
+      lastKitKeyForTab = kitKey;
+    }
+    const freeActive = resultsTab === "freecam";
+    const freeCount = history.length;
+    const saveCount = runs.length + failed.length;
+    const tabButton = (key, label, count, active, id) =>
+      `<button class="tab-btn ${active ? "active" : ""}" type="button" role="tab" id="${id}" aria-selected="${active}" aria-controls="resultsPanel" tabindex="${active ? "0" : "-1"}" data-results-tab="${key}">${esc(label)} <span class="tab-count">${count}</span></button>`;
+    const tabs = `<div class="results-tabs results-mode-tabs" role="tablist" aria-label="Results kit">
+        ${tabButton("freecam", KIT_FREECAM_LABEL, freeCount, freeActive, "resultsTabFreecam")}
+        ${tabButton("savegame", KIT_SAVEGAME_LABEL, saveCount, !freeActive, "resultsTabSavegame")}
+      </div>`;
+    const panel = freeActive ? renderFreecamResults(history) : renderSavegameResults(runs, failed, data);
+    return `<div class="view results-view">
+      ${tabs}
+      <div class="results-panel" id="resultsPanel" role="tabpanel" aria-labelledby="${freeActive ? "resultsTabFreecam" : "resultsTabSavegame"}">
+        ${panel}
+      </div>
     </div>`;
   }
 
@@ -1610,7 +1882,7 @@
         ? "No results screen or pass summary could be read from this run's results file."
         : `${NO_ZIP} at ${run.importPath || "the imported path"}. It was moved or deleted, so this run has no metrics to show.`;
       return `<div class="glass-card">
-        <div class="section-head"><h2>${esc(run.label || "Run")}</h2><div class="run-head-side">${heapRetryNotice(run)}${pill(run.status || "-", runStatusClass(run))}</div></div>
+        <div class="section-head"><h2>${esc(run.label || "Run")}</h2><div class="run-head-side">${heapRetryNotice(run)}${runStatusPill(run)}</div></div>
         <div class="empty-state">${esc(reason)}</div>
       </div>`;
     }
@@ -1644,7 +1916,7 @@
           <span class="hint">${esc(hint)}</span></div>
           <div class="run-head-side">
             ${heapRetryNotice(run)}
-            <div class="run-head-controls">${pill(run.status || "-", runStatusClass(run))}<button class="link-btn" id="jumpToRanking">Jump to ranking</button></div>
+            <div class="run-head-controls">${runStatusPill(run)}<button class="link-btn" id="jumpToRanking">Jump to ranking</button></div>
           </div>
         </div>
         <div class="results-tabs">${tabs}</div>
@@ -1684,20 +1956,46 @@
 
   function wireResults() {
     const root = $("#viewRoot");
+    $$("[role=tab][data-results-tab]", root).forEach((tab, index, tabs) => {
+      tab.onclick = () => selectResultsTab(tab.dataset.resultsTab);
+      tab.onkeydown = (event) => {
+        let next = null;
+        if (event.key === "ArrowRight" || event.key === "ArrowDown") next = tabs[(index + 1) % tabs.length];
+        else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = tabs[(index - 1 + tabs.length) % tabs.length];
+        else if (event.key === "Home") next = tabs[0];
+        else if (event.key === "End") next = tabs[tabs.length - 1];
+        if (!next) return;
+        event.preventDefault();
+        selectResultsTab(next.dataset.resultsTab, true);
+      };
+    });
+    $$("[data-run-toggle]", root).forEach((btn) => {
+      btn.onclick = () => toggleRunRow(btn.dataset.runToggle);
+    });
+    const details = $("#resultsDetails", root);
+    if (details) details.ontoggle = () => { rankDetailsOpen = details.open; };
     $$("[data-result-tab]", root).forEach((btn) => {
-      btn.onclick = () => { selectedPass = btn.dataset.resultTab; renderView(); };
+      btn.onclick = () => {
+        selectedPass = btn.dataset.resultTab;
+        rerenderResults((rootEl) => $$("[data-result-tab]", rootEl).find((item) => item.dataset.resultTab === selectedPass));
+      };
     });
     const runs = resultRuns();
-    const exp = $("#exportResultsPng");
-    if (exp) exp.onclick = () => {
-      const run = selectedRun(runs);
-      if (isTauri()) call("export_results_png", run ? run.zip_path : "");
-      else call("export_results_png");
-    };
-    const picker = $("#resultsRunSelect");
-    if (picker) picker.onchange = () => selectRun(picker.value, "#resultsRunSelect");
+    $$("[data-run-export]", root).forEach((btn) => {
+      btn.onclick = (event) => {
+        event.stopPropagation();
+        const run = runs.find((item) => item.id === btn.dataset.runExport);
+        if (isTauri()) call("export_results_png", run ? run.zip_path : "");
+        else call("export_results_png");
+      };
+    });
     const jump = $("#jumpToRanking");
-    if (jump) jump.onclick = () => $("#rankingCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (jump) jump.onclick = () => {
+      const det = $("#resultsDetails");
+      if (det) det.open = true;
+      rankDetailsOpen = true;
+      $("#rankingCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
     $$("[data-rank-sort]", root).forEach((btn) => {
       btn.onclick = () => {
         const key = btn.dataset.rankSort;
@@ -1721,6 +2019,12 @@
         openResultZip(run ? run.zip_path : "", selectInFolder);
       };
     });
+    $$("[data-failed-open]", root).forEach((btn) => {
+      btn.onclick = (event) => {
+        event.stopPropagation();
+        call("open_failed_folder", btn.dataset.failedOpen);
+      };
+    });
   }
 
   // ------------------------------------------------------------------ freecam
@@ -1738,6 +2042,22 @@
   function flightDate(value) {
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? String(value || "") : date.toLocaleString();
+  }
+
+  function flightStatusText(flight) {
+    const report = flight.measured || flight.warmup || {};
+    return flight.complete ? "COMPLETE" : flight.cancelled ? "CANCELLED" : report.contaminated ? "NOT COMPARABLE" : "INCOMPLETE";
+  }
+
+  function flightStatusClass(flight) {
+    const report = flight.measured || flight.warmup || {};
+    return flight.complete ? "pass" : report.contaminated ? "hold" : "fail";
+  }
+
+  function flightStatusPill(flight) {
+    const out = outcomeInfo(flight);
+    if (out) return pill(out.label, out.cls, out.reason);
+    return pill(flightStatusText(flight), flightStatusClass(flight));
   }
 
   function fpsBar(label, fps, scale, note = "") {
@@ -1759,7 +2079,7 @@
     } catch (err) {
       freecam = { tool: { ok: false, path: "", message: String(err) }, history: [] };
     }
-    if (current === "freecam") renderView();
+    if (current === "freecam" || current === "results" || current === "benchmarks") renderView();
   }
 
   function renderFreecamCompare(history) {
@@ -1786,7 +2106,7 @@
     const measured = Boolean(flight.measured);
     const passes = Array.isArray(report.passes) ? report.passes : [];
     const scale = Math.max(60, ...passes.map((p) => p.fps).filter(Number.isFinite));
-    const status = flight.complete ? "COMPLETE" : flight.cancelled ? "CANCELLED" : report.contaminated ? "NOT COMPARABLE" : "INCOMPLETE";
+    const statusPill = flightStatusPill(flight);
     const check = flight.check || {};
     const gates = check.gates || {};
     const gatePills = ["G1", "G2", "G3", "G4", "Item5"].filter((k) => gates[k]).map((k) =>
@@ -1798,10 +2118,11 @@
       <div class="section-head" style="justify-content:space-between;">
         <div><h2>${esc(flight.build || flight.slug)}</h2>
         <span class="hint">${esc(`${flight.console_label || flight.console}, cap ${flight.fps_cap}, ${flightDate(flight.started_utc)}`)}</span></div>
-        <div class="run-head-controls">${pill(status, flight.complete ? "pass" : report.contaminated ? "hold" : "fail")}
+        <div class="run-head-controls">${statusPill}
         <button class="btn btn-sm" data-flight-dir="${esc(flight.dir)}">Open Folder</button></div>
       </div>
       ${why ? `<div class="flight-why">${esc(why)}</div>` : ""}
+      ${outcomeReasonHtml(flight)}
       ${measured || !flight.warmup ? "" : `<div class="hint">These numbers are from the warm-up flight. The measured flight did not run.</div>`}
       <div class="flight-body">
         <div class="stat-grid flight-stats">
@@ -2154,14 +2475,20 @@
     const scrollTop = keepScroll ? root.scrollTop : 0;
     const rankLeft = keepScroll ? ($(".rank-wrap", root)?.scrollLeft || 0) : 0;
     let html = "";
-    if (current === "benchmarks") { html = renderBenchmarks(); root.innerHTML = html; wireBenchmarks(); }
+    if (current === "benchmarks") {
+      html = renderBenchmarks(); root.innerHTML = html; wireBenchmarks();
+      if (renderedView !== "benchmarks") { renderedView = "benchmarks"; loadFreecam(); }
+    }
     else if (current === "builds") { html = renderBuilds(); root.innerHTML = html; wireBuilds(); }
     else if (current === "freecam") {
       root.innerHTML = renderFreecam();
       wireFreecam();
       if (renderedView !== "freecam") { renderedView = "freecam"; loadFreecam(); }
     }
-    else if (current === "results") { html = renderResults(); root.innerHTML = html; wireResults(); }
+    else if (current === "results") {
+      html = renderResults(); root.innerHTML = html; wireResults();
+      if (renderedView !== "results") { renderedView = "results"; loadFreecam(); }
+    }
     else if (current === "gates") { html = renderGates(); root.innerHTML = html; wireGates(); }
     else { html = renderSettings(); root.innerHTML = html; wireSettings(); }
     root.scrollTop = scrollTop;
@@ -2223,7 +2550,7 @@
     if (sidebarKit) sidebarKit.onchange = () => call("set_test_kit", sidebarKit.value);
     const addKit = $("#sidebarAddKit"); if (addKit) addKit.onclick = () => call("add_kit");
     const remKit = $("#sidebarRemoveKit"); if (remKit) remKit.onclick = () => call("remove_kit");
-    const refresh = $("#refreshBtn"); if (refresh) refresh.onclick = () => { refreshState(); if (current === "freecam") loadFreecam(); };
+    const refresh = $("#refreshBtn"); if (refresh) refresh.onclick = () => { refreshState(); if (["freecam", "results", "benchmarks"].includes(current)) loadFreecam(); };
     const modalClose = $("#modalClose"); if (modalClose) modalClose.onclick = closeModal;
     const cancel = $("#cancelModal"); if (cancel) cancel.onclick = closeModal;
     const backdrop = $("#modalBackdrop"); if (backdrop) backdrop.onclick = (e) => { if (e.target === backdrop) closeModal(); };

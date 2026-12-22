@@ -56,9 +56,12 @@ struct Flight {
     app: AppHandle,
     job_pid: Arc<Mutex<Option<u32>>>,
     job_status: Arc<Mutex<Value>>,
+    queue_running: Arc<Mutex<bool>>,
     abort_flag: Arc<Mutex<bool>>,
     started_at: Arc<Mutex<Option<Instant>>>,
     build_active: Arc<Mutex<bool>>,
+    queue_mode: bool,
+    queue_item_id: Option<String>,
     tool: freecam::Tool,
     slug: String,
     name: String,
@@ -107,9 +110,28 @@ impl Flight {
         if let Ok(mut status) = self.job_status.lock() { *status = json!({}); }
         if let Ok(mut started) = self.started_at.lock() { *started = None; }
         if let Ok(mut active) = self.build_active.lock() { *active = false; }
-        let status = if self.aborted() { "cancelled" } else if all_ok { "completed" } else { "error" };
-        let _ = self.app.emit("run:status", json!({"state": "FINISHED", "code": if all_ok { 0 } else { 1 }, "label": "Freecam", "status": status, "detail": reason}));
+        let aborted = self.aborted();
+        let status = if aborted { "cancelled" } else if all_ok { "completed" } else { "error" };
+        let detail = if status == "completed" {
+            String::new()
+        } else if !reason.is_empty() {
+            reason.clone()
+        } else if status == "cancelled" {
+            "Cancelled.".to_string()
+        } else {
+            "Freecam did not complete.".to_string()
+        };
+        set_queue_status(self.queue_item_id.as_deref(), status, &detail);
+        let _ = self.app.emit("run:status", json!({"state": "FINISHED", "code": if all_ok { 0 } else { 1 }, "label": "Freecam", "build": self.slug.clone(), "status": status, "detail": reason}));
         let _ = self.app.emit("run:completed", json!({"ok": all_ok, "freecam": true, "reason": reason}));
+        if self.queue_mode {
+            let still_queue = self.queue_running.lock().ok().map(|q| *q).unwrap_or(false);
+            if !aborted && still_queue {
+                spawn_run_queue_after_flight(self.app.clone()).await;
+            } else if let Ok(mut q) = self.queue_running.lock() {
+                *q = false;
+            }
+        }
     }
 
     async fn run_console(&self, console: Console) -> Result<(), String> {
@@ -344,8 +366,10 @@ pub(crate) async fn freecam_state() -> Value {
         let st = read_state();
         let project = active_project(&st);
         let root = flights_root(project);
+        let mut history = if root.as_os_str().is_empty() { Vec::new() } else { freecam::history(&root) };
+        for flight in history.iter_mut() { flight["outcome"] = outcome::of_flight(flight); }
         json!({"tool": tool_state(project), "root": root.to_string_lossy(),
-            "game": text(project, "game"), "history": if root.as_os_str().is_empty() { Vec::new() } else { freecam::history(&root) }})
+            "game": text(project, "game"), "history": history})
     }).await.unwrap_or(Value::Null)
 }
 
@@ -375,29 +399,63 @@ pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, sl
             Err(message) => return refuse(message),
         },
     };
+    let (pid, active) = (state.job_pid.lock().ok().and_then(|pid| *pid), state.build_active.lock().map(|active| *active).unwrap_or(false));
+    if let Err(message) = may_start(pid, active) { return refuse(message.to_string()); }
+    if let Ok(mut flag) = state.abort_flag.lock() { *flag = false; }
+    launch_flight(app, AppStateParts::from(&*state), slug, consoles, fps_cap, skip_warmup, None, false).await
+}
+
+/// Starts a queued freecam flight with the default Series X profile, 240 fps cap and warm-up.
+pub(crate) async fn start_selected_flight(app: AppHandle, state: &AppState, item: Value, queue_mode: bool) -> Result<Value, String> {
+    let slug = text(&item, "slug").to_string();
+    launch_flight(app, AppStateParts::from(state), slug, vec![Console::X], 240, false, Some(item), queue_mode).await
+}
+
+async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, consoles: Vec<Console>, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool) -> Result<Value, String> {
+    let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
+    if parts.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
+    let queue_item_id = selected.as_ref().and_then(|item| item.get("id")).and_then(|v| v.as_str())
+        .filter(|id| !id.is_empty()).map(|id| id.to_string());
     let flight = {
-        let (app, state) = (app.clone(), AppStateParts::from(&*state));
-        match tokio::task::spawn_blocking(move || prepare(app, state, slug, fps_cap, skip_warmup)).await.map_err(|err| err.to_string())? {
+        let app_for_prepare = app.clone();
+        let parts_for_prepare = parts.clone();
+        let item_id_for_prepare = queue_item_id.clone();
+        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare)).await.map_err(|err| err.to_string())? {
             Ok(flight) => flight,
-            Err(message) => return refuse(message),
+            Err(message) => {
+                if let Some(id) = queue_item_id.as_deref() { set_queue_status(Some(id), "error", &message); }
+                return refuse(message);
+            }
         }
     };
+    // Abort while the checks above ran.
+    if parts.abort_flag.lock().map(|flag| *flag).unwrap_or(false) {
+        set_queue_status(queue_item_id.as_deref(), "cancelled", "Cancelled.");
+        return refuse("Cancelled.".into());
+    }
     {
-        let mut active = state.build_active.lock().map_err(|_| "Dora's run state is broken. Restart Dora.".to_string())?;
-        let running = state.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false);
-        if *active || running { return refuse("A build, a run or a freecam flight is active. Wait for it to finish, or press Abort.".into()); }
+        let mut active = parts.build_active.lock().map_err(|_| "Dora's run state is broken. Restart Dora.".to_string())?;
+        let running = parts.job_pid.lock().ok().and_then(|pid| *pid);
+        if let Err(message) = may_start(running, *active) {
+            drop(active);
+            if let Some(id) = queue_item_id.as_deref() { set_queue_status(Some(id), "error", message); }
+            return refuse(message.to_string());
+        }
         *active = true;
     }
-    if let Ok(mut flag) = state.abort_flag.lock() { *flag = false; }
-    let message = format!("Freecam started for {}", flight.name);
+    if let Some(id) = queue_item_id.as_deref() { set_queue_status(Some(id), "running", ""); }
+    let name = flight.name.clone();
+    let message = format!("Freecam started for {}", name);
     tokio::spawn(flight.run(consoles));
-    Ok(json!({"ok": true, "message": message}))
+    Ok(json!({"ok": true, "message": message, "name": name}))
 }
 
 /// The shared parts of `AppState`, so the checks can run off the async thread.
+#[derive(Clone)]
 struct AppStateParts {
     job_pid: Arc<Mutex<Option<u32>>>,
     job_status: Arc<Mutex<Value>>,
+    queue_running: Arc<Mutex<bool>>,
     abort_flag: Arc<Mutex<bool>>,
     started_at: Arc<Mutex<Option<Instant>>>,
     build_active: Arc<Mutex<bool>>,
@@ -405,18 +463,24 @@ struct AppStateParts {
 
 impl From<&AppState> for AppStateParts {
     fn from(state: &AppState) -> Self {
-        Self { job_pid: state.job_pid.clone(), job_status: state.job_status.clone(), abort_flag: state.abort_flag.clone(),
-            started_at: state.started_at.clone(), build_active: state.build_active.clone() }
+        Self { job_pid: state.job_pid.clone(), job_status: state.job_status.clone(), queue_running: state.queue_running.clone(),
+            abort_flag: state.abort_flag.clone(), started_at: state.started_at.clone(), build_active: state.build_active.clone() }
     }
 }
 
-fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool) -> Result<Flight, String> {
+fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>) -> Result<Flight, String> {
     let st = read_state();
     let project = active_project(&st);
-    let slug = slug.trim().to_string();
-    if slug.is_empty() { return Err("Choose a build first.".into()); }
-    let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let item = queue.iter().find(|q| text(q, "slug") == slug).cloned().unwrap_or_else(|| json!({"slug": slug}));
+    let mut slug = slug.trim().to_string();
+    if slug.is_empty() && selected.is_none() { return Err("Choose a build first.".into()); }
+    let item = match selected {
+        Some(item) => {
+            if slug.is_empty() { slug = text(&item, "slug").trim().to_string(); }
+            if slug.is_empty() { return Err("Choose a build first.".into()); }
+            item
+        }
+        None => choose_run_item(project, Some(slug.clone()), false)?,
+    };
     let name = project_builds(project).iter().find(|card| text(card, "slug") == slug)
         .map(|card| text(card, "name").to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| slug.clone());
     let source = build_source_for(project, &item, &slug);
@@ -435,17 +499,18 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     let problems = pre_run_findings(&build_exe, &game_exe, family);
     if let Some(stop) = problems.iter().find(|p| matches!(p.level, preflight::Level::Block)) { return Err(stop.message.clone()); }
     for problem in &problems { log(&app, "stderr", format!("Note: {}", problem.message)); }
-    let fair_dir = kit_fair_dir(project).ok_or("The Standard Kit's console profiles were not found.")?;
+    let fair_dir = kit_fair_dir(project).ok_or("The Save-Game Kit (kit4) console profiles were not found.")?;
     let switches = fs::read_to_string(fair_dir.join("switches.json")).ok()
         .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-        .ok_or("The Standard Kit's switches.json could not be read.")?;
+        .ok_or("The Save-Game Kit (kit4) switches.json could not be read.")?;
     let prefixes = settings_prefixes(&work, &slug, &build_exe, family);
     if prefixes.is_empty() {
         log(&app, "stderr", "Note: Dora could not find the settings names of this build, so the console settings may not reach it.".into());
     }
     let shader_replace = if family == "cnf" { build_exe.parent().and_then(|dir| preflight::resolve_shader_replace(dir, None)) } else { None };
-    Ok(Flight { app, job_pid: state.job_pid, job_status: state.job_status, abort_flag: state.abort_flag, started_at: state.started_at,
-        build_active: state.build_active, tool, slug, name, build_exe, game_exe, prefixes, shader_replace, root, fair_dir, switches,
+    Ok(Flight { app, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
+        abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active,
+        queue_mode, queue_item_id, tool, slug, name, build_exe, game_exe, prefixes, shader_replace, root, fair_dir, switches,
         fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup })
 }
 

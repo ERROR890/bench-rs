@@ -172,7 +172,11 @@ fn build_with_console(build: &str, log: &[String]) -> String {
 }
 
 fn body(report: &Report, reason: &str, system: &System, shown: &[String], total: usize) -> String {
-    let kit = if crate::normalize_kit(&report.kit) == "kit3" { "kit3 (Alternate Kit)" } else { "kit4 (Standard Kit)" };
+    let kit = match crate::normalize_kit(&report.kit).as_str() {
+        "freecam" => "Freecam",
+        "kit3" => "kit3 (Alternate Kit)",
+        _ => "kit4 (Save-Game Kit)",
+    };
     let mut text = String::from("**What happened?**\n\n<!-- What did you do, and what did you expect? -->\n\n### Details\n\n");
     let error = if reason.trim().is_empty() { String::new() } else { format!("`{}`", clip(reason, 160).replace('`', "'")) };
     for (name, value) in [
@@ -298,7 +302,7 @@ mod tests {
     }
 
     fn failed(reason: &str, log: &[&str]) -> Report {
-        Report { reason: reason.into(), build: "funk-larp-06098d".into(), scene: "prologue-warm".into(), kit: "Standard Kit".into(),
+        Report { reason: reason.into(), build: "funk-larp-06098d".into(), scene: "prologue-warm".into(), kit: "Save-Game Kit (kit4)".into(),
             log: log.iter().map(|line| line.to_string()).collect() }
     }
 
@@ -316,7 +320,7 @@ mod tests {
         assert_eq!(fields["title"], "[Bug] prologue-warm failed: PresentMon ETW events lost");
         assert_eq!(fields["labels"], "bug,presentmon");
         for part in [
-            concat!("- Dora Bench: v", env!("CARGO_PKG_VERSION"), "\n"), "- Kit: kit4 (Standard Kit)\n", "- Build: funk-larp-06098d-ss\n",
+            concat!("- Dora Bench: v", env!("CARGO_PKG_VERSION"), "\n"), "- Kit: kit4 (Save-Game Kit)\n", "- Build: funk-larp-06098d-ss\n",
             "- Scene: prologue-warm\n", "- Error: `STOP: no frame times", "- Windows: Windows 11 (10.0.26200.1)\n", "- RAM: 31.8 GB", "- Rights: Standard\n",
             "a & b = 100% #1 + \u{e9} ?x=y\n",
         ] {
