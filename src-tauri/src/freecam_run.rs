@@ -75,6 +75,8 @@ struct Flight {
     switches: Value,
     fps_cap: u32,
     skip_warmup: bool,
+    /// The NVIDIA shader heap the flight runs with (`nv_heap::ensure`), None without an NVIDIA GPU.
+    nvidia_heap: Option<Value>,
 }
 
 /// What one flight left behind.
@@ -276,6 +278,7 @@ impl Flight {
         let report = measured.and_then(|flown| flown.report.as_ref());
         let mut summary = freecam::summary(&meta, warm_report, report);
         summary["slug"] = json!(self.slug);
+        summary["nvidia_heap"] = json!(self.nvidia_heap);
         summary["cancelled"] = json!(self.aborted());
         summary["note"] = json!(measured.or(warmup).and_then(|flown| flown.exit_note));
         if let Some(flown) = measured.or(warmup) {
@@ -516,7 +519,10 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
         log(&app, "stderr", "Note: Dora could not find the settings names of this build, so the console settings may not reach it.".into());
     }
     let shader_replace = if family == "cnf" { build_exe.parent().and_then(|dir| preflight::resolve_shader_replace(dir, None)) } else { None };
-    Ok(Flight { app, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
+    // Last, so a flight that is refused changes nothing in the driver.
+    let nvidia_heap = ensure_nvidia_heap(resolve_build_config(project, &item, &slug).nvidia_heap_mb, &build_exe);
+    if let Some(heap) = &nvidia_heap { log(&app, if heap["state"] == "active" { "stdout" } else { "stderr" }, nv_heap::log_line(heap)); }
+    Ok(Flight { app, nvidia_heap, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
         abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active,
         queue_mode, queue_item_id, tool, slug, name, build_exe, game_exe, prefixes, shader_replace, root, fair_dir, switches,
         fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup })

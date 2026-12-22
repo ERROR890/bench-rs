@@ -20,6 +20,9 @@ pub fn behind_elevation() -> Option<&'static SessionUser> {
     FOUND.get_or_init(|| pick(win::is_elevated(), super::own_account().as_deref(), win::signed_in_account(), win::local_app_data_of)).as_ref()
 }
 
+/// Whether Dora runs with administrator rights.
+pub fn is_admin() -> bool { win::is_elevated() }
+
 /// Whether PresentMon may record frame times: that takes an administrator or a member of Performance Log Users.
 pub fn may_record_frames() -> bool {
     win::is_elevated() || win::in_group("S-1-5-32-559")

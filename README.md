@@ -10,7 +10,7 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 
 - **Kits:** **Freecam (Default)** flies the same 6-zone VIrage camera route for every build. **Save-Game Kit (kit4)** plays from save games with scripted input: two 180 s warm-ups, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each. Scripted input can get stuck on scenery or in a scene. The two keep separate results and never run at the same time.
 - **Frame capture:** Intel PresentMon integration for ETW-based frame timing.
-- **NVIDIA DRS heap profiles:** optional per-build profiles `Default`, `1024 MB`, and `2048 MB`, with a single auto-retry to `2048 MB` and a results-page badge when that retry is used.
+- **NVIDIA DRS heap profiles:** per-build profiles `Auto (2048 MB)`, `1024 MB`, and `2048 MB`. Dora writes the size to the driver profile of the build when a run starts, which needs administrator rights, and it stays there until changed. The Builds page, the Live Console and the result files show the size that is really active. The Save-Game Kit has a single auto-retry to `2048 MB` and a results-page badge when that retry is used.
 - **AMD support:** AMD GPU telemetry compatibility guards and `AMD\DxcCache` shader cache cleanup support.
 - **Setup safety:** pre-flight write-permission checks, a OneDrive path warning, and safe atomic git-clone recovery.
 - **Release train:** `beta -> rc1 -> rc2 -> stable`, for example `v0.1.0-beta -> v0.1.0-rc1 -> v0.1.0-rc2 -> v0.1.0`.

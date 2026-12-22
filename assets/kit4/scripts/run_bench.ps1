@@ -156,6 +156,12 @@ function Enable-NvidiaHeapOverride {
         Write-Warning "NVIDIA heap override skipped: unsupported -NvidiaHeapMb $HeapMb (allowed: 0, 1024, 2048)."
         return
     }
+    # Dora read this back from the driver profile of this build before the run. Nothing to import or restore then.
+    if ($env:BENCH_NVIDIA_HEAP_ACTIVE_MB) { "$(Get-Date -Format HH:mm:ss) NVIDIA shader heap active in the driver: $($env:BENCH_NVIDIA_HEAP_ACTIVE_MB) MB (asked: $HeapMb MB)" }
+    if ($env:BENCH_NVIDIA_HEAP_ACTIVE_MB -eq "$HeapMb") {
+        $script:nvidiaHeapAppliedMb = $HeapMb
+        return
+    }
     $npi = Find-NvidiaProfileInspector
     $hasNvidia = Test-NvidiaGpuPresent
     if (-not $hasNvidia -or -not $npi) {
@@ -437,6 +443,7 @@ function Write-WarnOnlyAudit {
             runStatus = 'COMPLETED'
             heap_retry_used = [bool]$script:heapRetryUsed
             applied_nvidia_heap_mb = [int]$script:nvidiaHeapAppliedMb
+            active_nvidia_heap_mb = [int]$env:BENCH_NVIDIA_HEAP_ACTIVE_MB
             initial_exit_code = $script:initialExitCode
             gates = $gates
             parity = [ordered]@{ consoleValuesHeld = $parityHeld; findings = $findings; warnings = @($parityIssues) }
@@ -452,6 +459,7 @@ function Write-WarnOnlyAudit {
             consoleValuesHeld = $parityHeld
             heap_retry_used = [bool]$script:heapRetryUsed
             applied_nvidia_heap_mb = [int]$script:nvidiaHeapAppliedMb
+            active_nvidia_heap_mb = [int]$env:BENCH_NVIDIA_HEAP_ACTIVE_MB
             initial_exit_code = $script:initialExitCode
             warnings = @($warnLines)
             passes = $passRows

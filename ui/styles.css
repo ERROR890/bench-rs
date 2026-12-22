@@ -1222,6 +1222,7 @@ html, body { background-color: #070a0f !important; }
   gap: 8px;
 }
 .build-config-field .field-label { margin: 0; white-space: nowrap; }
+.build-config-heap { display: flex; flex-wrap: wrap; gap: 6px; }
 .build-config-select { flex: 0 0 132px; }
 .build-config-select select:disabled { opacity: 0.55; cursor: not-allowed; }
 .builds-list-controls .btn { padding: 5px 9px; font-size: 12px; }

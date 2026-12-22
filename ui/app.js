@@ -323,6 +323,8 @@
         return res;
       },
       add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
+      // Wrapped: call() takes an answer with a "state" of its own for the state of the whole app.
+      nvidia_heap_state: async (slug) => ({ heap: await tauriInvoke("nvidia_heap_state", { slug }) }),
       save_build_settings: async (slug, payload) => await tauriInvoke("save_build_settings", { slug, payload }),
       enqueue_build: async (slug) => await tauriInvoke("enqueue_build", { slug }),
       build_build: async (slug) => {
@@ -923,6 +925,30 @@
     return builds.find((card) => card && card.slug === selectedBuildSlug) || null;
   }
 
+  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. Dora sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
+
+  // What the driver holds now, not what the menu asks for.
+  function heapPills(heap) {
+    if (!heap || !heap.state) return "";
+    const from = heap.profile ? ` Driver profile: ${heap.profile}.` : "";
+    const known = heap.active_mb !== null && heap.active_mb !== undefined;
+    const active = known ? pill(`Active: ${heap.active_mb} MB`, heap.state === "active" ? "pass" : "hold", `${heap.text}.${from}`) : "";
+    if (heap.state === "active") return active;
+    if (heap.state === "needs_admin") return active + pill(`${heap.wanted_mb} MB: Needs Admin / UAC to apply`, "hold",
+      "Close Dora, right-click it and choose Run as administrator, then run this build once. The setting stays in the driver, so later runs do not need it.");
+    if (heap.state === "pending") return active + pill(`${heap.wanted_mb} MB: set when a run starts`, "hold", heap.text);
+    if (heap.state === "failed") return active + pill(`${heap.wanted_mb} MB: not applied`, "hold", heap.text);
+    return pill("Heap unknown", "hold", heap.text);
+  }
+
+  async function showHeapState() {
+    const slug = selectedBuildSlug;
+    if (!slug || !$("#buildNvidiaHeapState")) return;
+    const answer = await call("nvidia_heap_state", slug);
+    const box = $("#buildNvidiaHeapState"); // the page may have been drawn again, or another build picked
+    if (box && slug === selectedBuildSlug) box.innerHTML = heapPills(answer?.heap);
+  }
+
   function renderBuildConfigPanel() {
     const card = selectedBuildCardForConfig();
     const heapValue = nvidiaHeapSelectValue(card ? card.nvidia_heap_mb : null);
@@ -933,10 +959,11 @@
         <span class="build-config-target" title="${esc(targetMeta)}">${esc(target)}</span>
       </div>
       <div class="build-config-field">
-        <label class="field-label" for="buildNvidiaHeap" title="NVIDIA driver heap offer used when this build runs; Auto runs 2048 MB on NVIDIA GPUs">NVIDIA Heap Profile</label>
+        <label class="field-label" for="buildNvidiaHeap" title="${HEAP_HELP}">NVIDIA Heap Profile</label>
+        <div class="build-config-heap" id="buildNvidiaHeapState" role="status"></div>
         <div class="select-wrap build-config-select">
-          <select id="buildNvidiaHeap" ${card ? "" : "disabled"} aria-label="NVIDIA Heap Profile" title="NVIDIA driver heap offer for the selected build">
-            <option value="" ${heapValue === "" ? "selected" : ""} title="Runs at 2048 MB automatically on NVIDIA GPUs">Auto (2048 MB)</option>
+          <select id="buildNvidiaHeap" ${card ? "" : "disabled"} aria-label="NVIDIA Heap Profile" title="${HEAP_HELP}">
+            <option value="" ${heapValue === "" ? "selected" : ""} title="2048 MB on NVIDIA GPUs">Auto (2048 MB)</option>
             <option value="1024" ${heapValue === "1024" ? "selected" : ""}>1024 MB</option>
             <option value="2048" ${heapValue === "2048" ? "selected" : ""}>2048 MB</option>
           </select>
@@ -950,6 +977,7 @@
     if (!panel) return;
     panel.innerHTML = renderBuildConfigPanel();
     const select = $("#buildNvidiaHeap", panel);
+    showHeapState();
     if (select) {
       select.dataset.previous = select.value;
       select.onfocus = () => { select.dataset.previous = select.value; };
@@ -2025,6 +2053,7 @@
         call("open_failed_folder", btn.dataset.failedOpen);
       };
     });
+    wireFlightFolders(root);
   }
 
   // ------------------------------------------------------------------ freecam
@@ -2101,6 +2130,12 @@
       <p class="card-sub">Newest complete flight of each build, fastest first.</p>${blocks}</div>` : "";
   }
 
+  /** "abismo-key-road" of zone 1 becomes "1. Abismo Key Road". */
+  function zoneLabel(pass) {
+    const name = String(pass.name || "").replace(/[-_]+/g, " ").trim().replace(/(^| )[a-z]/g, (c) => c.toUpperCase());
+    return name ? `${pass.index}. ${name}` : `Zone ${pass.index}`;
+  }
+
   function renderFlight(flight) {
     const report = flight.measured || flight.warmup || {};
     const measured = Boolean(flight.measured);
@@ -2112,8 +2147,11 @@
     const gatePills = ["G1", "G2", "G3", "G4", "Item5"].filter((k) => gates[k]).map((k) =>
       pill(`${k}: ${displayGateStatus(k, gates[k].status)}`, badgeClass(displayGateStatus(k, gates[k].status)), gates[k].detail || "")).join("");
     const parity = check.parity ? pill(`Console settings: ${check.parity.status}`, badgeClass(check.parity.status), check.parity.detail || "") : "";
+    const heapMb = flight.nvidia_heap?.active_mb;
+    const heap = heapMb ? pill(`Shader heap: ${heapMb} MB`, flight.nvidia_heap.state === "active" ? "pass" : "hold", flight.nvidia_heap.text) : "";
     const findings = Array.isArray(check.findings) ? check.findings : [];
-    const why = flight.crash ? `${flight.crash.title}. ${flight.crash.advice}` : (!flight.complete && !flight.cancelled && (report.reason || flight.note)) || "";
+    // The Reason box says it already when the outcome has a reason.
+    const why = outcomeInfo(flight)?.reason ? "" : flight.crash ? `${flight.crash.title}. ${flight.crash.advice}` : (!flight.complete && !flight.cancelled && (report.reason || flight.note)) || "";
     return `<div class="glass-card flight-card">
       <div class="section-head" style="justify-content:space-between;">
         <div><h2>${esc(flight.build || flight.slug)}</h2>
@@ -2131,9 +2169,9 @@
           <div class="stat"><div class="k">P95</div><div class="v">${msText(report.p95_ms)}</div></div>
           <div class="stat"><div class="k">P99</div><div class="v">${msText(report.p99_ms)}</div></div>
         </div>
-        <div class="fps-bars">${passes.map((p) => fpsBar(p.name || `Zone ${p.index}`, p.fps, scale, p.status)).join("") || `<div class="empty-state">No zone was recorded.</div>`}</div>
+        <div class="fps-bars">${passes.map((p) => fpsBar(zoneLabel(p), p.fps, scale, p.status)).join("") || `<div class="empty-state">No zone was recorded.</div>`}</div>
       </div>
-      ${gatePills || parity ? `<div class="badge-row">${gatePills}${parity}</div>` : ""}
+      ${gatePills || parity || heap ? `<div class="badge-row">${gatePills}${parity}${heap}</div>` : ""}
       ${findings.length ? `<details class="flight-findings"><summary>Log check: ${findings.length} ${findings.length === 1 ? "note" : "notes"}</summary>
         ${findings.map((f) => `<div class="kv"><span class="k">${esc(f.what)}</span><span class="v">${esc(f.evidence)}</span></div>`).join("")}</details>` : ""}
     </div>`;
@@ -2224,8 +2262,15 @@
     });
     on("#freecamAbort", "onclick", () => { pushLiveLog("Abort requested"); call("abort_run"); });
     on("#freecamConsoleLink", "onclick", () => { current = "benchmarks"; updateNav(); updateTopbar(); renderView(); });
-    $$("[data-flight-dir]", $("#viewRoot")).forEach((btn) => {
-      btn.onclick = () => call("open_folder", btn.dataset.flightDir);
+    wireFlightFolders($("#viewRoot"));
+  }
+
+  function wireFlightFolders(root) {
+    $$("[data-flight-dir]", root).forEach((btn) => {
+      btn.onclick = (event) => {
+        event.stopPropagation();
+        call("open_folder", btn.dataset.flightDir);
+      };
     });
   }
 

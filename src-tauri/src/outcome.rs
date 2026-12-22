@@ -304,7 +304,9 @@ pub(crate) fn of_flight(row: &Value) -> Value {
         .get("crash")
         .and_then(Value::as_object)
         .is_some_and(|crash| !crash.is_empty());
-    let failure_code = nested_text(row, "measured", "failure_code").unwrap_or_default();
+    // A flight that ended in its warm-up has no measured report.
+    let part = if row.get("measured").is_some_and(Value::is_object) { "measured" } else { "warmup" };
+    let failure_code = nested_text(row, part, "failure_code").unwrap_or_default();
     let lowered = status.to_lowercase();
     if !complete
         && (crashed
@@ -313,9 +315,11 @@ pub(crate) fn of_flight(row: &Value) -> Value {
                 .iter()
                 .any(|phrase| lowered.contains(*phrase)))
     {
-        let reason = text_field(row, "note")
-            .or_else(|| nested_text(row, "measured", "reason"))
-            .or_else(|| nested_text(row, "crash", "title"))
+        let crash = nested_text(row, "crash", "title")
+            .map(|title| format!("{title}. {}", nested_text(row, "crash", "advice").unwrap_or_default()).trim().to_string());
+        let mut reason = crash
+            .or_else(|| text_field(row, "note"))
+            .or_else(|| nested_text(row, part, "reason"))
             .unwrap_or_else(|| {
                 if status.is_empty() {
                     String::new()
@@ -323,7 +327,22 @@ pub(crate) fn of_flight(row: &Value) -> Value {
                     format!("Flight did not complete (status {status}).")
                 }
             });
-        return outcome("failed", &reason);
+        // First the facts: where it stopped, the exit code the game gave and the shader heap it ran with.
+        let report = row.get(part);
+        let gpu_error = nested_text(row, "crash", "code").is_some_and(|code| code.starts_with("gpu_device_"));
+        if let Some(heap) = nested_text(row, "nvidia_heap", "text").filter(|_| gpu_error) {
+            reason = format!("NVIDIA shader heap: {heap}. {reason}");
+        }
+        if let Some(code) = report.and_then(|r| r.get("game_exit_code")).and_then(Value::as_i64).filter(|code| *code != 0) {
+            reason = format!("Game exit code: {}. {reason}", crate::audit::exit_code_text(code));
+        }
+        let stopped_at = report.and_then(|r| r.get("passes")).and_then(Value::as_array)
+            .and_then(|passes| passes.iter().find(|pass| pass["status"] == "failed"));
+        if let Some(pass) = stopped_at {
+            let zone = pass["name"].as_str().filter(|name| !name.is_empty()).map(|name| format!(": {name}")).unwrap_or_default();
+            reason = format!("Pass {}{zone} failed. {reason}", pass["index"]);
+        }
+        return outcome("failed", reason.trim());
     }
     let check = row.get("check");
     let overall = check.and_then(|value| value.get("overall")).and_then(Value::as_str);
@@ -552,7 +571,32 @@ mod tests {
         let out = of_flight(&row);
         assert_eq!(out["code"], "failed");
         assert_eq!(out["label"], "Failed");
-        assert_eq!(out["reason"], "Game exited during flight.");
+        assert_eq!(out["reason"], "Game exited. Close overlays.");
+    }
+
+    #[test]
+    fn flight_failed_in_the_warmup_shows_the_exit_code() {
+        let hung = crate::audit::device_hung();
+        let mut row = json!({
+            "kind": "freecam", "status": null, "complete": false, "cancelled": false, "measured": null,
+            "note": "The game process ended during the flight. Its exit code is in run.json.",
+            "crash": {"code": hung.code, "title": hung.title, "advice": hung.advice},
+            "warmup": {"failure_code": "game_exited", "game_exit_code": 2289696773u32, "reason": "Victory exited",
+                "passes": [{"index": 4, "name": "port-gellhorn-road", "status": "complete"},
+                    {"index": 5, "name": "jason-house", "status": "failed"}, {"index": 6, "name": "fast-drive", "status": "not_run"}]}
+        });
+        let out = of_flight(&row);
+        assert_eq!(out["code"], "failed");
+        assert_eq!(out["reason"], "Pass 5: jason-house failed. Game exit code: 2289696773 (0x887A0005 = DXGI_ERROR_DEVICE_REMOVED). \
+            GPU stopped responding (0x887A0006 / DXGI_ERROR_DEVICE_HUNG). Check run.json exit code, lower console \
+            preset/cap, close background GPU apps, or reset any GPU overclock/undervolt.");
+        row["nvidia_heap"] = json!({"text": "Active: 1024 MB", "active_mb": 1024});
+        assert!(of_flight(&row)["reason"].as_str().unwrap().contains("DEVICE_REMOVED). NVIDIA shader heap: Active: 1024 MB. GPU stopped"));
+        row["crash"] = Value::Null;
+        row["warmup"] = json!({"failure_code": "frames_stalled", "game_exit_code": null});
+        row["note"] = json!("No frames.");
+        let out = of_flight(&row);
+        assert_eq!((out["code"].as_str(), out["reason"].as_str()), (Some("failed"), Some("No frames.")));
     }
 
     #[test]

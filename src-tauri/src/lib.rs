@@ -20,6 +20,7 @@ mod hw_meta;
 mod issue_report;
 mod kit_runner;
 mod memguard;
+mod nv_heap;
 mod outcome;
 mod preflight;
 mod receipt;
@@ -540,6 +541,30 @@ fn effective_nvidia_heap_mb(configured: Option<u32>, nvidia_gpu: bool) -> Option
         return Some(NVIDIA_HEAP_DEFAULT_MB);
     }
     None
+}
+
+/// Puts the heap a build is set to into the driver before a run, when it is not active yet and Dora may.
+/// Returns what is active then, or None without an NVIDIA GPU.
+fn ensure_nvidia_heap(configured: Option<u32>, exe: &Path) -> Option<Value> {
+    if !nvidia_gpu_detected() { return None; }
+    effective_nvidia_heap_mb(configured, true).map(|mb| nv_heap::ensure(exe, mb))
+}
+
+/// What the page shows beside the heap setting of one build. Changes nothing.
+#[tauri::command]
+async fn nvidia_heap_state(slug: String) -> Value {
+    tokio::task::spawn_blocking(move || {
+        let st = read_state();
+        let project = active_project(&st);
+        let slug = slug.trim();
+        let item = choose_run_item(project, Some(slug.to_string()), false).unwrap_or_else(|_| json!({"slug": slug}));
+        let exe = resolve_executable_path(project, &item, slug);
+        let wanted = effective_nvidia_heap_mb(resolve_build_config(project, &item, slug).nvidia_heap_mb, nvidia_gpu_detected());
+        match wanted {
+            Some(mb) if nvidia_gpu_detected() && Path::new(&exe).is_file() => nv_heap::status(Path::new(&exe), mb),
+            _ => Value::Null,
+        }
+    }).await.unwrap_or(Value::Null)
 }
 
 /// True when the machine has an NVIDIA GPU. Checked once per process: the standard
@@ -3674,20 +3699,33 @@ fn pause_resume_queue(ids: Vec<String>) -> Result<Value, String> {
 
 #[tauri::command]
 fn open_folder(path: String) -> Value {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return json!({"ok": false, "message": "No folder path set."});
-    }
-    let p = PathBuf::from(trimmed);
-    let target = if p.is_file() { p.parent().map(|x| x.to_path_buf()).unwrap_or(p.clone()) } else { p };
-    if !target.exists() {
-        return json!({"ok": false, "message": format!("Folder not found: {}", target.display())});
-    }
-    let result = Command::new("explorer").arg(target.to_string_lossy().as_ref()).spawn();
-    match result {
-        Ok(_) => json!({"ok": true, "message": "Opened folder"}),
-        Err(err) => json!({"ok": false, "message": err.to_string()}),
-    }
+    let opened = folder_to_open(&path).and_then(|(folder, note)| {
+        start_explorer(&folder)?;
+        Ok(json!({"ok": true, "path": folder, "message": note.unwrap_or_else(|| "Opened folder".to_string())}))
+    });
+    opened.unwrap_or_else(|message| {
+        eprintln!("[open-folder] {}", message);
+        json!({"ok": false, "message": message})
+    })
+}
+
+/// The folder to show for `path`, with Windows separators: Explorer does not understand a path with
+/// `/` in it. A file gives its folder. A folder that is gone gives the one that held it, with a note
+/// for the user.
+fn folder_to_open(path: &str) -> Result<(String, Option<String>), String> {
+    let text = display_path(Path::new(path.trim()));
+    if text.is_empty() { return Err("No folder path set.".to_string()); }
+    let wanted = Path::new(&text);
+    if !wanted.is_absolute() || text.contains('"') { return Err(format!("Not a folder path: {}", text)); }
+    if wanted.is_dir() { return Ok((text, None)); }
+    let missing = || format!("Folder not found: {}", text);
+    let parent = wanted.parent().filter(|parent| parent.is_dir()).ok_or_else(missing)?;
+    let note = (!wanted.is_file()).then(|| format!("{}. Opened the folder above it instead.", missing()));
+    Ok((display_path(parent), note))
+}
+
+fn start_explorer(folder: &str) -> Result<(), String> {
+    explorer_command(folder, false).spawn().map(|_| ()).map_err(|err| format!("Could not start Explorer for {}: {}", folder, err))
 }
 
 /// Accepts only an existing `.zip` file, so the webview cannot start other programs through Explorer.
@@ -3759,7 +3797,7 @@ fn open_elevated_logs_folder() -> Value {
     if let Err(err) = fs::create_dir_all(&dir) {
         return json!({"ok": false, "message": format!("Could not create logs folder: {}", err)});
     }
-    match Command::new("explorer").arg(dir.to_string_lossy().as_ref()).spawn() {
+    match start_explorer(&display_path(&dir)) {
         Ok(_) => json!({"ok": true}),
         Err(err) => json!({"ok": false, "message": format!("Could not open logs folder: {}", err)}),
     }
@@ -3775,7 +3813,7 @@ fn open_kit_zips_folder() -> Value {
     if let Err(err) = fs::create_dir_all(&dir) {
         return json!({"ok": false, "message": format!("Could not create zips folder: {}", err)});
     }
-    match Command::new("explorer").arg(dir.to_string_lossy().as_ref()).spawn() {
+    match start_explorer(&display_path(&dir)) {
         Ok(_) => json!({"ok": true}),
         Err(err) => json!({"ok": false, "message": format!("Could not open zips folder: {}", err)}),
     }
@@ -5063,6 +5101,11 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         return prepare_fail(item_id.as_deref(), problem);
     }
     pre_run_notes.insert(0, format!("Build family: {}", family));
+    if let Some(heap) = ensure_nvidia_heap(configured_heap_mb, Path::new(&exe_path)) {
+        // The kit takes this as proof that the heap is active, and then needs no Profile Inspector.
+        if let Some(mb) = heap["active_mb"].as_u64() { command.env("BENCH_NVIDIA_HEAP_ACTIVE_MB", mb.to_string()); }
+        pre_run_notes.insert(1, nv_heap::log_line(&heap));
+    }
     // Notes only: a finding never changes or stops a kit run.
     pre_run_notes.extend(freecam_run::pre_run_findings(Path::new(&exe_path), Path::new(&game_exe), family)
         .into_iter().map(|finding| format!("Pre-check: {}", finding.message)));
@@ -6661,7 +6704,7 @@ fn export_results_png(path: Option<String>) -> Value {
         return json!({"ok": false, "message": format!("Could not write PNG: {}", err)});
     }
     if let Some(parent) = out_path.parent() {
-        let _ = Command::new("explorer").arg(parent.to_string_lossy().as_ref()).spawn();
+        let _ = start_explorer(&display_path(parent));
     }
     json!({
         "ok": true,
@@ -6723,7 +6766,7 @@ fn open_themes_folder() -> Value {
     let dir = themes_dir();
     let _ = seed_theme_files(&dir);
     let _ = fs::create_dir_all(&dir);
-    match Command::new("explorer").arg(dir.to_string_lossy().as_ref()).spawn() {
+    match start_explorer(&display_path(&dir)) {
         Ok(_) => json!({"ok": true, "message": "Opened themes folder"}),
         Err(err) => json!({"ok": false, "message": err.to_string()}),
     }
@@ -6788,6 +6831,7 @@ pub fn run() {
             load_project_state,
             save_project_settings,
             save_build_settings,
+            nvidia_heap_state,
             reuse_saved_paths,
             get_telemetry_enabled,
             set_telemetry_enabled,
@@ -7025,6 +7069,27 @@ mod tests {
         assert!(!ensure_standard_kit_root_in(&linked, &repo_assets(), &kits_base).unwrap());
         assert!(!linked.exists());
         assert!(!ensure_standard_kit_root_in(Path::new(""), &repo_assets(), &kits_base).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folder_to_open_uses_windows_paths_and_falls_back_one_level() {
+        let tmp = TestDir::new("open-folder");
+        let flight = tmp.path().join("free cam").join("flight-1");
+        fs::create_dir_all(&flight).unwrap();
+        fs::write(flight.join("freecam.json"), "{}").unwrap();
+        let shown = display_path(&flight);
+        // The build destination is often saved with "/", so flight folders mix both.
+        let mixed = format!("{}\\flight-1", display_path(flight.parent().unwrap()).replace('\\', "/"));
+        assert_eq!(folder_to_open(&mixed).unwrap(), (shown.clone(), None));
+        assert_eq!(folder_to_open(&format!("{}/freecam.json", mixed)).unwrap(), (shown.clone(), None), "a file gives its folder");
+        let (folder, note) = folder_to_open(&format!("{}/gone", mixed)).unwrap();
+        assert_eq!(folder, shown);
+        assert!(note.unwrap().contains("Folder not found"));
+        assert!(folder_to_open(&format!("{}/gone/deeper", mixed)).unwrap_err().contains("Folder not found"));
+        for bad in ["", "  ", "flight-1", "C:\\a\" /select,\"C:\\b"] {
+            assert!(folder_to_open(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

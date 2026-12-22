@@ -678,7 +678,8 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
             }
             let index =
                 get_u32(entry, &["index", "pass", "pass_index"]).unwrap_or(passes.len() as u32 + 1);
-            let name = get_str(entry, &["name", "part", "pass_name"]).unwrap_or_default();
+            // VIrage names every pass "day-night"; the zone is its part of the track.
+            let name = get_str(entry, &["part", "name", "pass_name"]).unwrap_or_default();
             let status = get_str(entry, &["status"]).map(|s| norm_status(&s)).unwrap_or_default();
             let summary = entry.get("summary").filter(|s| s.is_object());
             let pass_fps = metric_f64(entry, summary, &FPS_KEYS);
@@ -1049,6 +1050,41 @@ fn passes_mean(passes: &[Pass]) -> Option<f64> {
     Some(sum / passes.len() as f64)
 }
 
+/// Brings a flight that an older Dora saved up to date: zone names instead of the pass name all zones
+/// share, and the current text for a GPU error and for a flight without one counted frame.
+fn refresh_flight(dir: &Path, flight: &mut Value) {
+    let crash = flight["crash"]["code"].as_str().unwrap_or("").to_string();
+    if crash == "gpu_device_hung" {
+        flight["crash"]["title"] = json!(crate::audit::device_hung().title);
+    }
+    if crash.starts_with("gpu_device_") {
+        flight["crash"]["advice"] = json!(crate::audit::GPU_ADVICE);
+    }
+    for part in ["warmup", "measured"] {
+        let report = &flight[part];
+        let stalled = report["failure_code"] == "frames_stalled";
+        let shared_name = report["passes"].as_array()
+            .is_some_and(|passes| passes.len() > 1 && passes.iter().all(|pass| pass["name"] == passes[0]["name"]));
+        if !stalled && !shared_name {
+            continue;
+        }
+        let run_dir = find_run(&dir.join(part)).ok();
+        if stalled && run_dir.as_deref().is_some_and(never_counted) {
+            flight["note"] = json!(NEVER_COUNTED);
+            flight[part]["reason"] = json!(NEVER_COUNTED);
+        }
+        if !shared_name {
+            continue;
+        }
+        let run: Value = run_dir.and_then(|run| fs::read_to_string(run.join("run.json")).ok())
+            .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null);
+        for (i, pass) in flight[part]["passes"].as_array_mut().into_iter().flatten().enumerate() {
+            // Without a name the page shows the zone's number.
+            pass["name"] = json!(run["passes"][i]["part"].as_str().unwrap_or(""));
+        }
+    }
+}
+
 /// All past flights under `root`, newest first. Unreadable freecam.json files
 /// are skipped, and every returned object gets the flight folder under "dir".
 pub fn history(root: &Path) -> Vec<Value> {
@@ -1065,6 +1101,8 @@ pub fn history(root: &Path) -> Vec<Value> {
         let file = dir.join("freecam.json");
         let Ok(text) = fs::read_to_string(&file) else { continue };
         let Ok(mut value) = serde_json::from_str::<Value>(&text) else { continue };
+        if !value.is_object() { continue; }
+        refresh_flight(&dir, &mut value);
         let Some(object) = value.as_object_mut() else { continue };
         let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let mtime = fs::metadata(&file)
@@ -1980,6 +2018,35 @@ texture_level_bias = -1.5
         assert_eq!(report.passes[0].low1, Some(48.0), "low alias in the summary");
         assert_eq!(report.passes[0].frames, 100, "samples alias");
         assert_eq!(report.passes[1].low1, None);
+    }
+
+    #[test]
+    fn zones_get_their_own_names_also_in_older_flights() {
+        let guard = TempDir::new("zonenames");
+        let zones = ["abismo-key-road", "vice-city-downtown-1", "atlantic-coast", "port-gellhorn-road", "jason-house", "fast-drive"];
+        let passes: Vec<Value> = zones.iter().enumerate()
+            .map(|(i, zone)| json!({"index": i + 1, "name": "day-night", "part": zone, "status": "not_run"})).collect();
+        let run = json!({"status": "failed", "passes": passes, "failure": {"code": "game_exited", "game_exit_code": 2289696773u32}});
+        let flight = guard.path().join("20261222T150127Z-rafx-series-x");
+        let report = read_written(&TempDir(flight.join("warmup")), "run", &run);
+        let names: Vec<&str> = report.passes.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, zones);
+
+        fs::create_dir_all(flight.join("warmup/run")).unwrap();
+        fs::write(flight.join("warmup/run/run.json"), run.to_string()).unwrap();
+        let mut saved = report_json(&report);
+        for pass in saved["passes"].as_array_mut().unwrap() { pass["name"] = json!("day-night"); }
+        fs::write(flight.join("freecam.json"), json!({"warmup": saved, "measured": null,
+            "crash": {"code": "gpu_device_hung", "title": "old", "advice": "Remove any GPU overclock."}}).to_string()).unwrap();
+        let shown = |entries: Vec<Value>| -> Vec<String> {
+            entries[0]["warmup"]["passes"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect()
+        };
+        let entries = history(guard.path());
+        assert_eq!(entries[0]["crash"]["title"], "GPU stopped responding (0x887A0006 / DXGI_ERROR_DEVICE_HUNG)");
+        assert!(entries[0]["measured"].is_null());
+        assert_eq!(shown(entries), zones);
+        fs::remove_file(flight.join("warmup/run/run.json")).unwrap();
+        assert_eq!(shown(history(guard.path())), [""; 6], "no false name when run.json is gone");
     }
 
     #[test]

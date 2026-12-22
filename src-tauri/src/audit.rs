@@ -319,11 +319,36 @@ fn value_ok(key: &str, expected: &str, actual: &str, fps_cap: u32) -> bool {
     }
 }
 
+/// What to try after a GPU error. It names no single cause, because there are many.
+pub const GPU_ADVICE: &str = "Check run.json exit code, lower console preset/cap, close background GPU apps, or reset any GPU overclock/undervolt.";
+
+/// The text for 0x887A0006.
+pub fn device_hung() -> Crash {
+    Crash {
+        code: "gpu_device_hung".into(),
+        title: "GPU stopped responding (0x887A0006 / DXGI_ERROR_DEVICE_HUNG)".into(),
+        advice: GPU_ADVICE.into(),
+    }
+}
+
+/// A game's exit code as decimal, hex and, when it is a known one, its Windows name.
+pub fn exit_code_text(code: i64) -> String {
+    let value = code as u32;
+    let name = match value {
+        0x887A_0005 => " = DXGI_ERROR_DEVICE_REMOVED",
+        0x887A_0006 => " = DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => " = DXGI_ERROR_DEVICE_RESET",
+        0x887A_0020 => " = DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0xC000_0005 => " = STATUS_ACCESS_VIOLATION",
+        _ => "",
+    };
+    format!("{code} (0x{value:08X}{name})")
+}
+
 /// Name the crash culprit from the (ANSI stripped) log and the exit code. Only
 /// the errors that mean a lost GPU count: a build may print others, such as
 /// DXGI_ERROR_NOT_FOUND, during a normal start.
 pub fn classify_crash(log: &str, exit_code: Option<i64>) -> Option<Crash> {
-    const DRIVER: &str = "Update the GPU driver and fly again. Remove any GPU overclock.";
     let crash = |code: &str, title: String, advice: &str| {
         Some(Crash { code: code.into(), title, advice: advice.into() })
     };
@@ -332,16 +357,18 @@ pub fn classify_crash(log: &str, exit_code: Option<i64>) -> Option<Crash> {
         .collect::<Vec<_>>().join("\n");
     let exit = exit_code.map_or(0, |c| (c as u64 & 0xFFFF_FFFF) as u32);
     if let Some(m) = res().and_then(|re| re.gpu_error.find(&up)) {
-        return crash("gpu_device_lost", format!("The GPU reported a device error ({})", m.as_str()), DRIVER);
+        if m.as_str() == "DXGI_ERROR_DEVICE_HUNG" { return Some(device_hung()); }
+        return crash("gpu_device_lost", format!("The GPU reported a device error ({})", m.as_str()), GPU_ADVICE);
     }
     let gpu = [
-        (0x887A_0006u32, "gpu_device_hung", "The GPU stopped responding"),
+        (0x887A_0006u32, "gpu_device_hung", ""),
         (0x887A_0005, "gpu_device_removed", "The GPU driver removed the device"),
         (0x887A_0007, "gpu_device_reset", "The GPU device was reset"),
     ];
     let in_log = gpu.iter().find(|(value, ..)| up.contains(&format!("0X{value:08X}")));
     if let Some((value, code, title)) = in_log.or_else(|| gpu.iter().find(|(value, ..)| *value == exit)) {
-        return crash(code, format!("{title} (0x{value:08X})"), DRIVER);
+        if *code == "gpu_device_hung" { return Some(device_hung()); }
+        return crash(code, format!("{title} (0x{value:08X})"), GPU_ADVICE);
     }
     if exit == 0xC000_0005 {
         return crash("access_violation", "The game crashed with a memory access violation (0xC0000005)".into(),
@@ -1963,7 +1990,11 @@ run complete\n";
 
     #[test]
     fn classify_crash_matches_hex_exit_codes() {
-        assert_eq!(classify_crash("", Some(-2005270522)).unwrap().code, "gpu_device_hung");
+        let hung = classify_crash("", Some(-2005270522)).unwrap();
+        assert_eq!(hung.code, "gpu_device_hung");
+        assert_eq!(classify_crash("present failed: DXGI_ERROR_DEVICE_HUNG", None).unwrap().code, "gpu_device_hung");
+        assert_eq!(format!("{}. {}", hung.title, hung.advice), "GPU stopped responding (0x887A0006 / DXGI_ERROR_DEVICE_HUNG). \
+            Check run.json exit code, lower console preset/cap, close background GPU apps, or reset any GPU overclock/undervolt.");
         assert_eq!(classify_crash("", Some(-2005270523)).unwrap().code, "gpu_device_removed");
         assert_eq!(classify_crash("", Some(-2005270521)).unwrap().code, "gpu_device_reset");
         let c = classify_crash("", Some(-1073741819)).unwrap();
