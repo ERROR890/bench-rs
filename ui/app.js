@@ -57,7 +57,7 @@
         // The Alternate Kit's own pre-flight prints its STOP block to the console before
         // it exits, so the queue row never becomes a failed run. Surface the same yellow
         // banner with the Fix Permissions (Admin) button for those blocks too.
-        if (/STOP:/i.test(line) && PERM_BLOCK_RE.test(line)) {
+        if (/STOP:/i.test(line) && (PERM_BLOCK_RE.test(line) || /no frame times/i.test(line))) {
           benchNotice = line;
           renderAll();
         }
@@ -934,6 +934,7 @@
       <h2 class="card-title">Run Queue</h2>
       <p class="card-sub">Select rows to reorder, pause, remove or run.</p>
       ${table}
+      ${state?.presentmonProblem ? `<p class="card-sub" role="alert">${esc(state.presentmonProblem)}</p>` : ""}
       <div class="queue-toolbar">
         <div class="toolbar-group">
           <button class="btn btn-sm" data-queue-action="up">Up</button>
@@ -943,7 +944,7 @@
         </div>
         <div class="toolbar-group">
           <button class="btn btn-sm" data-queue-action="run_selected">Run Selected</button>
-          <button class="btn btn-sm btn-primary" data-queue-action="run_queue">Run Queue</button>
+          <button class="btn btn-sm btn-primary" data-queue-action="run_queue"${state?.presentmonProblem ? " disabled" : ""}>Run Queue</button>
           <button class="btn btn-sm btn-danger" id="abortRun">Abort</button>
         </div>
       </div>

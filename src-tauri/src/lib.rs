@@ -3118,7 +3118,53 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
         "settings": settings_data(state, project),
         "live": live,
         "status": status,
+        "presentmonProblem": presentmon_problem(project),
     })
+}
+
+/// SHA-256 of the Intel PresentMon 2.6.1 that both kits bundle and check for.
+const PRESENTMON_SHA256: &str = "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a";
+
+/// Why the active kit could not record frame times, or None. Every run copies the bundled kit over the
+/// installed one, so the bundled PresentMon counts when there is one.
+fn presentmon_problem(project: &Value) -> Option<String> {
+    let kit3 = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard")) == "kit3";
+    let (folder, installed) = if kit3 { ("kit3", find_kit3_root(project)) } else { (STANDARD_KIT_DIR, Some(project_root(project))) };
+    let roots = [find_bundled_assets_root(project).map(|assets| assets.join(folder)), installed];
+    let files: Vec<PathBuf> = roots.into_iter().flatten().map(|root| root.join("tools").join("PresentMon.exe")).collect();
+    presentmon_file_problem(files.iter().find(|file| file.is_file()).or(files.first())?)
+}
+
+fn presentmon_file_problem(file: &Path) -> Option<String> {
+    let fix = "Antivirus software may have removed it. Unzip the Dora Bench download again to a new folder, then restart Dora.";
+    if !file.is_file() {
+        return Some(format!("PresentMon is missing: {}. {}", display_path(file), fix));
+    }
+    if sha256_file(file) == PRESENTMON_SHA256 { return None; }
+    // Another version: the kits accept each 2.x by the first line of its help.
+    let help = no_window(Command::new(file).arg("--help").stdin(std::process::Stdio::null())).output();
+    let is_2x = help.is_ok_and(|out| [out.stderr, out.stdout].iter().any(|text| {
+        String::from_utf8_lossy(text).lines().find(|line| !line.trim().is_empty()).is_some_and(|line| line.starts_with("PresentMon 2."))
+    }));
+    (!is_2x).then(|| format!("{} is not Intel PresentMon 2. {}", display_path(file), fix))
+}
+
+/// Why no frame times could be recorded now. Checked before a run, so it does not fail minutes later without frames.
+fn capture_problem(project: &Value, may_record_frames: bool) -> Option<String> {
+    if allow_no_etw(project) { return None; }
+    if !may_record_frames {
+        return Some("Dora Bench cannot record frame times without administrator rights. Close Dora, right-click Dora-Bench.exe and choose \"Run as administrator\". Or add your Windows account to the \"Performance Log Users\" group, then sign out and back in.".to_string());
+    }
+    presentmon_problem(project)
+}
+
+/// The user chose to run without frame times.
+fn allow_no_etw(project: &Value) -> bool {
+    project.get("allow_no_etw").and_then(|v| v.as_bool()).unwrap_or(false)
+        || project.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false)
+        || std::env::var("BENCH_ALLOW_NO_ETW")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
 }
 
 fn live_status(state: &State<'_, AppState>, project: &Value) -> Value {
@@ -4843,12 +4889,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
             cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
         }
         cmd.env("BENCH_BUILD_DIR", work_dir(&project));
-        let allow_no_etw = project.get("allow_no_etw").and_then(|v| v.as_bool()).unwrap_or(false)
-            || project.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false)
-            || std::env::var("BENCH_ALLOW_NO_ETW")
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-                .unwrap_or(false);
-        if allow_no_etw {
+        if allow_no_etw(&project) {
             cmd.env("BENCH_ALLOW_NO_ETW", "1");
         }
         // The kit's own pre-flight runs inside run_bench.ps1, so give it a writable results
@@ -5737,6 +5778,10 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     }
     if state.build_active.lock().map(|active| *active).unwrap_or(false) {
         return Ok(json!({"ok": false, "message": "A build or a freecam flight is running. Wait for it to finish, or press Abort."}));
+    }
+    if let Some(problem) = capture_problem(active_project(&read_state()), session_user::may_record_frames()) {
+        let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Run blocked: {}", problem)}));
+        return Ok(json!({"ok": false, "message": problem}));
     }
     if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
@@ -7013,6 +7058,59 @@ mod tests {
             assert!(said.contains("stopped after 2 s"), "{bundled}: {said}");
             assert!(began.elapsed() < Duration::from_secs(40), "{bundled}");
         }
+    }
+
+    #[test]
+    fn a_run_needs_the_right_to_record_frames_and_a_real_presentmon() {
+        let project = json!({});
+        assert!(capture_problem(&project, false).unwrap().contains("Run as administrator"));
+        assert_eq!(capture_problem(&json!({"allow_no_etw": true}), false), None);
+        assert_eq!(capture_problem(&project, true), None, "the bundled PresentMon");
+
+        let tmp = TestDir::new("presentmon");
+        let file = tmp.path().join("PresentMon.exe");
+        assert!(presentmon_file_problem(&file).unwrap().contains("missing"));
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        fs::copy(system.join("whoami.exe"), &file).unwrap();
+        assert!(presentmon_file_problem(&file).unwrap().contains("is not Intel PresentMon 2"));
+        // The same program with another hash, as a newer 2.x would have.
+        let mut newer = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kit4/tools/PresentMon.exe")).unwrap();
+        newer.push(0);
+        fs::write(&file, newer).unwrap();
+        assert_eq!(presentmon_file_problem(&file), None);
+    }
+
+    #[test]
+    fn a_pass_without_frames_stops_the_kit_with_a_plain_message() {
+        let tmp = TestDir::new("no-frames");
+        let kit4 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kit4");
+        let part = |file: &str, from: &str, to: &str| {
+            let text = fs::read_to_string(kit4.join(file)).unwrap().replace("\r\n", "\n");
+            let start = text.find(from).unwrap();
+            text[start..start + text[start..].find(to).unwrap()].to_string()
+        };
+        let gate = part("scripts/run_bench.ps1", "function Assert-Frames", "# Memory watchdog");
+        let handler = part("Start-Bench.ps1", "} catch {\n    # A STOP message", "} finally {\n    Restore-Switches");
+        let script = tmp.path().join("gate.ps1");
+        fs::write(&script, format!(
+            "param($Out)\n{gate}\ntry {{\n    & {{ Assert-Frames 'prologue-warm' $Out }} *>&1 | Out-Host\n    'went on'\n{handler}}} finally {{ 'cleaned up' }}\n")).unwrap();
+        let run = |log: &str| {
+            // PresentMon writes its messages as UTF-16.
+            let bytes: Vec<u8> = format!("\u{feff}{log}").encode_utf16().flat_map(u16::to_le_bytes).collect();
+            fs::write(tmp.path().join("prologue-warm.presentmon.log"), bytes).unwrap();
+            let done = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&script).arg(tmp.path()).output().unwrap();
+            assert_eq!(done.status.code(), Some(1));
+            assert_eq!(String::from_utf8_lossy(&done.stderr), "", "no PowerShell error dump");
+            String::from_utf8_lossy(&done.stdout).into_owned()
+        };
+        let lost = run("warning: 1103201 ETW events were lost.\r\n");
+        for part in ["STOP: ", "1103201", "Performance Log Users", "RTSS, MSI Afterburner, NVIDIA Overlay or OBS", "cleaned up"] {
+            assert!(lost.contains(part), "{part}: {lost}");
+        }
+        assert!(!lost.contains("went on") && !lost.contains("FullyQualifiedErrorId"), "{lost}");
+        let denied = run("error: failed to start trace session: access denied.\r\n");
+        assert!(denied.contains("STOP: ") && denied.contains("failed to start trace session"), "{denied}");
     }
 
     #[test]

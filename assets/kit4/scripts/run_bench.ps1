@@ -238,6 +238,13 @@ function Assert-Frames([string]$tag, [string]$outDir) {
         }
         $pmLog = Join-Path $outDir "$tag.presentmon.log"
         $said = @(Get-Content -LiteralPath $pmLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | Select-Object -First 2) -join ' / '
+        # The recording ran, but Windows dropped the events the frames are made from.
+        if ("$(Get-Content -LiteralPath $pmLog -Raw -ErrorAction SilentlyContinue)" -match '(\d+) ETW events were lost') {
+            throw ("STOP: no frame times for pass '$tag': Windows lost $($Matches[1]) events before PresentMon could read them. " +
+                'Likely causes: other programs that record frames at the same time (RTSS, MSI Afterburner, NVIDIA Overlay or OBS), ' +
+                'or missing rights (administrator or Performance Log Users). ' +
+                "Close those programs, start Dora Bench as administrator and run again. Details: $pmLog")
+        }
         $msg = "STOP: no frame times for pass '$tag' ($rows frame row(s) in $csv). PresentMon recorded nothing."
         if ($said) { $msg += " PresentMon said: $($said.Trim())" }
         $msg += " Check the elevation gate (Administrator or Performance Log Users) and that $BenchPresentMon is Intel PresentMon 2.x. See $pmLog."

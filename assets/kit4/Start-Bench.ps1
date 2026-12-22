@@ -366,6 +366,12 @@ try {
         $zipPath = Join-Path $dir "zips\$($next.Name).zip"
         if (Test-Path -LiteralPath $zipPath) { Write-Output ("FAIRBENCH_ZIP=" + $zipPath) }
     }
+} catch {
+    # A STOP message is written for the user: show it without PowerShell's error dump around it.
+    if ("$($_.Exception.Message)" -notlike 'STOP:*') { throw }
+    Write-Host ''
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    exit 1
 } finally {
     Restore-Switches
     Clear-OrphanBenchEtwSessions | Out-Null

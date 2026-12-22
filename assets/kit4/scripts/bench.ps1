@@ -444,6 +444,8 @@ while ($true) {
                     $pm = Start-Process $PresentMon -ArgumentList '--process_id', $p.Id, '--timed', $Seconds, '--terminate_after_timed',
                         '--terminate_on_proc_exit', '--no_console_stats', '--output_file', "`"$framesCsv`"", '--session_name', "Bench_$Tag",
                         '--stop_existing_session' -WindowStyle Hidden -PassThru -RedirectStandardError "$Out\$Tag.presentmon.log"
+                    # A build that compiles shaders on every core can keep PresentMon from reading its events in time.
+                    try { $pm.PriorityClass = 'High' } catch { }
                 } catch { "  PresentMon did not start: $($_.Exception.Message)" }
             }
         }

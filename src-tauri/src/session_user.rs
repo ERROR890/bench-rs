@@ -20,6 +20,11 @@ pub fn behind_elevation() -> Option<&'static SessionUser> {
     FOUND.get_or_init(|| pick(win::is_elevated(), super::own_account().as_deref(), win::signed_in_account(), win::local_app_data_of)).as_ref()
 }
 
+/// Whether PresentMon may record frame times: that takes an administrator or a member of Performance Log Users.
+pub fn may_record_frames() -> bool {
+    win::is_elevated() || win::in_group("S-1-5-32-559")
+}
+
 fn pick(elevated: bool, own: Option<&str>, signed_in: Option<String>, folder_of: impl Fn(&str) -> Option<PathBuf>) -> Option<SessionUser> {
     let account = signed_in.filter(|name| elevated && own.is_some_and(|own| !own.eq_ignore_ascii_case(name)))?;
     let local_app_data = folder_of(&account)?;
@@ -45,6 +50,8 @@ mod win {
     extern "system" {
         fn LookupAccountNameW(system: *const u16, account: *const u16, sid: *mut c_void, sid_len: *mut u32,
             domain: *mut u16, domain_len: *mut u32, kind: *mut i32) -> i32;
+        fn ConvertStringSidToSidW(text: *const u16, sid: *mut *mut c_void) -> i32;
+        fn CheckTokenMembership(token: *mut c_void, sid: *mut c_void, member: *mut i32) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
         fn RegGetValueW(key: *mut c_void, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32,
             data: *mut c_void, bytes: *mut u32) -> i32;
@@ -64,6 +71,17 @@ mod win {
     }
 
     pub fn is_elevated() -> bool { unsafe { IsUserAnAdmin() != 0 } }
+
+    /// Whether this process has the rights of a group. A new member only gets them at the next sign-in.
+    pub fn in_group(sid_text: &str) -> bool {
+        let (mut sid, mut member) = (null_mut(), 0);
+        unsafe {
+            if ConvertStringSidToSidW(wide(sid_text).as_ptr(), &mut sid) == 0 { return false; }
+            let checked = CheckTokenMembership(null_mut(), sid, &mut member) != 0;
+            LocalFree(sid);
+            checked && member != 0
+        }
+    }
 
     fn session_text(class: i32) -> Option<String> {
         const CURRENT_SESSION: u32 = u32::MAX;
@@ -114,6 +132,7 @@ mod win {
 mod win {
     use std::path::PathBuf;
     pub fn is_elevated() -> bool { false }
+    pub fn in_group(_sid: &str) -> bool { false }
     pub fn signed_in_account() -> Option<String> { None }
     pub fn local_app_data_of(_account: &str) -> Option<PathBuf> { None }
 }
@@ -133,6 +152,14 @@ mod tests {
         assert_eq!(pick(true, Some(r"PC\boss"), me(), |_| None), None, "unknown folder");
         assert_eq!(pick(true, Some(r"PC\boss"), me(), folder),
             Some(SessionUser { account: r"PC\me".into(), local_app_data: folder(r"PC\me").unwrap() }));
+    }
+
+    #[test]
+    fn group_rights_are_read_from_windows() {
+        assert!(win::in_group("S-1-1-0"), "Everyone");
+        assert!(!win::in_group("S-1-5-32-9999"), "no such group");
+        assert!(!win::in_group("nonsense"));
+        assert_eq!(win::is_elevated(), win::in_group("S-1-5-32-544"), "Administrators");
     }
 
     #[test]
