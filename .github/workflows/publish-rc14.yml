@@ -1,0 +1,74 @@
+# One-time job: publishes v0.1.2-rc14 with the zip from GTAHub, then removes the release pages of older release
+# candidates. Tags stay. The branch is deleted afterwards.
+name: publish-rc14
+on:
+  push:
+    branches: [publish-rc14]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.1.2-rc14
+      ZIP: Dora-Bench-0.1.2-rc14-win-x64.zip
+      SHA: 6cec336fe1decaae91a4a1c4e713daad3140df655655b95f2de929b06e8aa1ad
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish, then remove older release candidates
+        run: |
+          set +e
+          cat > work.sh <<'WORK'
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors -o "$ZIP" "https://git.gtahub.st/error_890/bench-rs/releases/download/$TAG/$ZIP"
+          echo "$SHA  $ZIP" | sha256sum -c -
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --prerelease --title "Dora Bench $TAG" --notes-file rc14-notes.md
+          fi
+          gh release upload "$TAG" "$ZIP" --clobber
+          mkdir check
+          gh release download "$TAG" -p "$ZIP" -D check
+          (cd check && echo "$SHA  $ZIP" | sha256sum -c -)
+          echo "PUBLISHED $TAG"
+          gh release list --limit 200 --json tagName -q '.[].tagName' > all.txt
+          grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-rc\.?[0-9]+$' all.txt | grep -vxF "$TAG" > old.txt || true
+          for old in $(cat old.txt); do
+            mkdir -p "backup/$old"
+            gh release view "$old" --json tagName,name,body,publishedAt,assets > "backup/$old/release.json"
+            if [ "$(jq '.assets | length' "backup/$old/release.json")" -gt 0 ]; then
+              gh release download "$old" -D "backup/$old"
+            fi
+          done
+          for old in $(cat old.txt); do
+            gh release delete "$old" --yes
+            echo "REMOVED $old"
+          done
+          echo "LEFT:"
+          gh release list --limit 200
+          echo "RC TAGS: $(git ls-remote --tags origin 'v*-rc*' | grep -vc '\^{}')"
+          WORK
+          bash work.sh > result.txt 2>&1
+          echo "EXIT $?" >> result.txt
+          cat result.txt
+      - name: Keep a copy of the removed releases
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: removed-release-candidates
+          path: backup
+          retention-days: 90
+      - name: Report through git
+        if: always()
+        run: |
+          git config user.name "$(git log -1 --format=%an)"
+          git config user.email "$(git log -1 --format=%ae)"
+          git checkout -q --orphan publish-rc14-result
+          git rm -rq --cached .
+          git add -f result.txt
+          git commit -qm "Result of the rc14 publish job"
+          git push -q origin publish-rc14-result
+          tail -n 1 result.txt | grep -qx 'EXIT 0'
