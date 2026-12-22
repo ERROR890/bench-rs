@@ -6088,7 +6088,7 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
                     .filter(|status| status.get("running").and_then(|v| v.as_bool()).unwrap_or(false));
                 let live = running.unwrap_or_else(|| json!({
                     "state": "FREECAM", "running": true, "elapsed": 0.0, "scene": "Starting",
-                    "retry": "", "frametime": "-", "draws": "-", "fps": "-", "vram": "-", "label": "Freecam Series X"
+                    "retry": "", "frametime": "-", "draws": "-", "fps": "-", "vram": "-", "label": format!("Freecam {}", freecam::Console::DEFAULT.label())
                 }));
                 let st = read_state();
                 return Ok(json!({

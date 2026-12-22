@@ -2,7 +2,7 @@
 //! warm-up flight that fills the shader cache, then the measured flight. Everything stays in
 //! `<work folder>\freecam`; the kits, their results and the game folder are not touched.
 use super::*;
-use crate::freecam::{self, Console};
+use crate::freecam::{self, Console, Profile};
 use crate::{audit, preflight};
 
 const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
@@ -48,7 +48,13 @@ fn settings_prefixes(work: &Path, slug: &str, exe: &Path, family: &str) -> Vec<S
 /// The console profile and switches of the Standard Kit, so freecam uses the same rules as its runs.
 fn kit_fair_dir(project: &Value) -> Option<PathBuf> {
     let bundled = find_bundled_assets_root(project).map(|assets| assets.join(STANDARD_KIT_DIR).join("fair"));
-    [Some(project_root(project).join("fair")), bundled].into_iter().flatten().find(|dir| dir.join("switches.json").is_file())
+    readable_fair_dir([Some(project_root(project).join("fair")), bundled])
+}
+
+/// A kit folder that Dora wrote as administrator can be closed to a Dora without those rights. Then the kit
+/// that comes with Dora does.
+fn readable_fair_dir(folders: [Option<PathBuf>; 2]) -> Option<PathBuf> {
+    folders.into_iter().flatten().find(|dir| fs::read(dir.join("switches.json")).is_ok() && fs::read_dir(dir.join("profiles")).is_ok())
 }
 
 #[derive(Clone)]
@@ -75,6 +81,8 @@ struct Flight {
     switches: Value,
     fps_cap: u32,
     skip_warmup: bool,
+    /// None when the chosen VIrage has no profiles.
+    profile: Option<Profile>,
     /// The NVIDIA shader heap the flight runs with (`nv_heap::ensure`), None without an NVIDIA GPU.
     nvidia_heap: Option<Value>,
 }
@@ -159,7 +167,14 @@ impl Flight {
             let wipe = freecam::clear_cache(&cache, &cache_root)?;
             log(&self.app, "stdout", format!("Freecam: cleared this build's freecam shader cache ({} files, {} in use).", wipe.removed, wipe.locked));
             wiped = Some(wipe.locked == 0);
-            let flown = self.fly(&console, true, &flight, &cache, &settings).await?;
+            let mut flown = self.fly(&console, true, &flight, &cache, &settings).await?;
+            // Freezes are common while shaders compile. The cache keeps what is done, so a second try gets further.
+            if flown.report.as_ref().is_some_and(|report| report.froze) && !self.aborted()
+                && fs::rename(flight.join("warmup"), flight.join("warmup-frozen")).is_ok() {
+                log(&self.app, "stdout", "Freecam: the game froze during the warm-up, so it flies once more. The compiled shaders are kept.".to_string());
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                flown = self.fly(&console, true, &flight, &cache, &settings).await?;
+            }
             let zones = flown.report.as_ref().map(|r| r.passes.iter().filter(|p| matches!(p.status.as_str(), "complete" | "contaminated")).count()).unwrap_or(0);
             if self.aborted() || zones == 0 {
                 self.save(&console, &flight, &started_utc, Some(&flown), None, wiped);
@@ -200,6 +215,7 @@ impl Flight {
             build_exe: self.build_exe.clone(), game_exe: self.game_exe.clone(),
             prefixes: self.prefixes.clone(), title_settings: Some(settings.to_path_buf()), cache_dir: cache.to_path_buf(),
             runs_dir: runs_dir.clone(),
+            profile: self.profile,
         };
         let mut command = tokio::process::Command::new(&self.tool.exe);
         command.args(freecam::arguments(&plan)).current_dir(flight)
@@ -267,6 +283,9 @@ impl Flight {
             let log = audit::read_log_tail(&run.join("victory.log"), LOG_TAIL_BYTES).unwrap_or_default();
             freecam::read_report(&run).map(|mut report| {
                 let mut exit_note = exit_note;
+                // Code 3 is VIrage's "contaminated", which read_report takes back when only Windows Defender caused it.
+                if exit == 3 && report.complete() { exit_note = None; }
+                if report.explained() { exit_note = None; }
                 if exit_note.is_some() && exit == 14 && freecam::never_counted(&run) {
                     exit_note = Some(freecam::NEVER_COUNTED);
                     report.reason = Some(freecam::NEVER_COUNTED.to_string());
@@ -379,7 +398,7 @@ fn tool_state(project: &Value) -> Value {
         return json!({"path": "", "ok": false, "message": ""});
     };
     match freecam::find_tool(&folder) {
-        Ok(tool) => json!({"path": path, "ok": true, "version": tool.version, "verified": tool.verified,
+        Ok(tool) => json!({"path": path, "ok": true, "version": tool.version, "verified": tool.verified, "profiles": tool.profiles,
             "bundled": path.trim().is_empty()}),
         Err(message) => json!({"path": path, "ok": false, "message": message}),
     }
@@ -414,8 +433,12 @@ pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
 
 /// `consoles`: "series-s", "series-x" or "both". Refuses with a message when something is wrong.
 #[tauri::command]
-pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool) -> Result<Value, String> {
+pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool, profile: Option<String>) -> Result<Value, String> {
     let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
+    let profile = match profile.as_deref().map_or(Ok(Profile::DEFAULT), Profile::parse) {
+        Ok(profile) => profile,
+        Err(message) => return refuse(message),
+    };
     if state.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
     let consoles = match consoles.as_str() {
         "both" => vec![Console::S, Console::X],
@@ -427,16 +450,16 @@ pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, sl
     let (pid, active) = (state.job_pid.lock().ok().and_then(|pid| *pid), state.build_active.lock().map(|active| *active).unwrap_or(false));
     if let Err(message) = may_start(pid, active) { return refuse(message.to_string()); }
     if let Ok(mut flag) = state.abort_flag.lock() { *flag = false; }
-    launch_flight(app, AppStateParts::from(&*state), slug, consoles, fps_cap, skip_warmup, None, false).await
+    launch_flight(app, AppStateParts::from(&*state), slug, consoles, fps_cap, skip_warmup, profile, None, false).await
 }
 
-/// Starts a queued freecam flight with the default Series X profile, 240 fps cap and warm-up.
+/// Starts a queued freecam flight with the default console and VIrage profiles, 240 fps cap and warm-up.
 pub(crate) async fn start_selected_flight(app: AppHandle, state: &AppState, item: Value, queue_mode: bool) -> Result<Value, String> {
     let slug = text(&item, "slug").to_string();
-    launch_flight(app, AppStateParts::from(state), slug, vec![Console::X], 240, false, Some(item), queue_mode).await
+    launch_flight(app, AppStateParts::from(state), slug, vec![Console::DEFAULT], 240, false, Profile::DEFAULT, Some(item), queue_mode).await
 }
 
-async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, consoles: Vec<Console>, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool) -> Result<Value, String> {
+async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, consoles: Vec<Console>, fps_cap: u32, skip_warmup: bool, profile: Profile, selected: Option<Value>, queue_mode: bool) -> Result<Value, String> {
     let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
     if parts.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
     let queue_item_id = selected.as_ref().and_then(|item| item.get("id")).and_then(|v| v.as_str())
@@ -445,7 +468,7 @@ async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, conso
         let app_for_prepare = app.clone();
         let parts_for_prepare = parts.clone();
         let item_id_for_prepare = queue_item_id.clone();
-        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare)).await.map_err(|err| err.to_string())? {
+        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, profile, selected, queue_mode, item_id_for_prepare)).await.map_err(|err| err.to_string())? {
             Ok(flight) => flight,
             Err(message) => {
                 if let Some(id) = queue_item_id.as_deref() { set_queue_status(Some(id), "error", &message); }
@@ -493,7 +516,7 @@ impl From<&AppState> for AppStateParts {
     }
 }
 
-fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>) -> Result<Flight, String> {
+fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, profile: Profile, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>) -> Result<Flight, String> {
     let st = read_state();
     let project = active_project(&st);
     let mut slug = slug.trim().to_string();
@@ -513,6 +536,11 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     let tool = tool_folder(project, std::env::current_exe().ok().as_deref())
         .ok_or("Choose the folder with virage.exe first.")?;
     let tool = freecam::find_tool(&tool)?;
+    let profile = tool.profiles.then_some(profile);
+    log(&app, "stdout", match profile {
+        Some(profile) => format!("Freecam: VIrage {}, profile {}.", freecam::FORK_VERSION, profile.id()),
+        None => "Freecam: this VIrage has no profiles, so it flies by its own strict rules.".to_string(),
+    });
     let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
     if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
     if preflight::probe_exe(&build_exe).is_ok_and(|probe| probe.vulkan_only()) { return Err(freecam::vulkan_message(&name)); }
@@ -540,7 +568,7 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     Ok(Flight { app, nvidia_heap, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
         abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active,
         queue_mode, queue_item_id, tool, slug, name, build_exe, game_exe, prefixes, shader_replace, root, fair_dir, switches,
-        fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup })
+        fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup, profile })
 }
 
 /// Read-only checks of the chosen files. Kit runs show them as notes and go on; freecam stops at a block.
@@ -562,6 +590,21 @@ fn made_by_kit(exe: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kit_folder_that_cannot_be_read_is_passed_over() {
+        let dir = build_repairs::ScratchFolder::new("fairdir").unwrap();
+        let (own, bundled) = (dir.0.join("own"), dir.0.join("bundled"));
+        for folder in [&own, &bundled] { fs::create_dir_all(folder.join("profiles")).unwrap(); }
+        // A folder in place of the file: it is there, but reading it fails, as without the rights.
+        fs::create_dir(own.join("switches.json")).unwrap();
+        fs::write(bundled.join("switches.json"), "{}").unwrap();
+        assert_eq!(readable_fair_dir([Some(own.clone()), Some(bundled.clone())]), Some(bundled.clone()));
+        fs::remove_dir(own.join("switches.json")).unwrap();
+        fs::write(own.join("switches.json"), "{}").unwrap();
+        assert_eq!(readable_fair_dir([Some(own.clone()), Some(bundled)]), Some(own));
+        assert_eq!(readable_fair_dir([None, None]), None);
+    }
 
     #[test]
     fn the_chosen_virage_goes_before_the_bundled_one() {

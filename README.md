@@ -19,7 +19,7 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 ## Features
 
 - **Alternate Kit runner:** launches Alternate Kit passes through `Start-Bench.ps1` and `run_bench.ps1`, including the extra City pass and warn-only gate/parity receipts.
-- **Freecam flights:** the same 6-zone camera flight for every build, at Series S or Series X settings, with FPS per zone, a comparison of your builds and a check of the game's log. See [Freecam](#freecam).
+- **Freecam flights:** the same 6-zone camera flight for every build, at Series S (default) or Series X settings, with FPS per zone, a comparison of your builds and a check of the game's log. See [Freecam](#freecam).
 - **Pre-checks:** before a run, Dora looks for things that spoil it, such as a launcher instead of the engine exe, leftover mod loaders in the game folder or a missing `SDL3.dll`. Kit runs only show these as notes.
 - **Isolated save handling:** each pass gets a fresh save copy; launchers use the generated `DATA_DIR` and `builds/_auto/larp-play.ps1` handoff without touching personal saves.
 - **1 Hz GPU telemetry:** records NVIDIA and AMD telemetry with graceful fallback to Windows GPU counters, selecting the highest-VRAM adapter where multiple GPUs are present.
@@ -37,12 +37,21 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 
 ## Freecam
 
-Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains the official VIrage 0.7.3, unchanged, in the `virage` folder. Dora never downloads it.
+Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains a version of VIrage 0.7.3 modified for Dora, `0.7.3+dora.1`, in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). It is not an official VIrage release. Dora never downloads it.
 
 1. Keep the `virage` folder beside `Dora-Bench.exe` and open **Freecam**. To use another copy of VIrage, enter its folder there and press **Save**.
-2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
+2. Choose a build that is already built, the console settings, the VIrage profile and the frame rate cap, then press **Start Flight**.
+
+| VIrage profile | What it does |
+| --- | --- |
+| **Relaxed (Default)** | Flies on through hitches. A zone stops counting only when a disturbance lasts 5 seconds, such as a freeze, a camera that stands still or background load over 25% CPU or 30% GPU. A lost camera is switched on again. The flight ends when the game exits or shows no frame for 20 seconds. |
+| **Strict** | The rules of the official VIrage 0.7.3: about a second of freeze or lost camera can end the flight, and one load sample over 15% CPU or 20% GPU marks a zone. |
+
+Every flight records its VIrage version and profile, and Results shows a **Relaxed** or **Strict** badge. Dora compares only flights with the same console settings, frame rate cap, VIrage version and profile. The official VIrage has no profiles: with your own copy of it, Dora flies by its rules and shows no badge.
 
 Freecam can only measure builds that show their frames through DirectX. For a Vulkan build, such as qfv, Dora says so and does not start the flight. Use Save-Game Kit (kit4) for it.
+
+VIrage flags a flight when other programs load the PC too much. Essential Windows background services such as Windows Defender do not count as background load in Dora, so VIrage's own `run.json` can still say `contaminated` for a flight that Dora shows as complete.
 
 Dora clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results, logs and the check of the log are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
 
@@ -51,6 +60,7 @@ Dora clears only the freecam shader cache of that build, flies once to compile t
 - Windows 10 or Windows 11 with WebView2.
 - Administrator rights or membership in **Performance Log Users** for PresentMon ETW capture.
 - NVIDIA, AMD, or Intel GPU drivers as appropriate for the selected build.
+- Recommended for Freecam: 32 GB of RAM and a graphics card with 12 GB of video memory for Series S settings, or 16 GB for Series X settings. With less, the game can stutter or crash.
 
 ## Build from Source
 
@@ -70,7 +80,7 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 `0.1.0-beta -> 0.1.0-rc1 -> 0.1.0-rc2 -> 0.1.0`
 
-The upcoming pre-release target is `0.1.2-rc23`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
+The upcoming pre-release target is `0.2.0-rc1`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
 
 ## Troubleshooting & Notes
 
@@ -90,6 +100,6 @@ Dora Bench is free software: you can redistribute it and/or modify it under the 
 
 **ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Dora Bench grew out of that app; its code here is our own.
 
-The release zip also holds [VIrage](https://github.com/VIrage-bench/VIrage) by The VIrage Team (GPL-3.0-or-later), a separate program that Dora starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
+The release zip also holds a modified version of [VIrage](https://github.com/VIrage-bench/VIrage) by The VIrage Team (GPL-3.0-or-later), a separate program that Dora starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
 
 Bundled third-party files keep their own licenses: the Alternate Kit files under `assets/kit3` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/kit3/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).

@@ -3,8 +3,9 @@
   python tools/package.py kits                    rebuild the kit zips compiled into the exe
   python tools/package.py release <exe> <outdir>  build the release zip and print its SHA-256
 
-A release holds VIrage, the freecam tool, unchanged. Put its release zip in artifacts/ first. VIrage is
-GPL-3.0-or-later, so attach its source zip (VIRAGE_SOURCE) to every release that holds it.
+A release holds Dora's version of VIrage, the freecam tool (https://github.com/ERROR890/VIrage). Put both of
+its zips in artifacts/ first. VIrage is GPL-3.0-or-later, so attach its source zip (VIRAGE_SOURCE) to every
+release that holds it. The SHA-256 of its virage.exe and virage.dll are in PINS in src-tauri/src/freecam.rs.
 
 Files keep a fixed order and timestamp, so the same input gives the same zip.
 """
@@ -20,17 +21,17 @@ ASSETS = REPO / "assets"
 KITS = {"kit4": ("activity-bench-kit.zip", "activity-bench-kit"), "kit3": ("kit3.zip", "kit3")}
 
 
-VIRAGE = "virage-v0.7.3-win-x64.zip"
-VIRAGE_SHA = "157326c0b9a89ea5d6f0e2a7c1322a75779559e3c521ba218e2f1e714ef6be3d"
-VIRAGE_SOURCE = "virage-v0.7.3-source.zip"
-VIRAGE_SOURCE_SHA = "a801708a48617b6e3e5b32386febaca6907bc6d3f565b2f5973eee75de84cbb4"
+VIRAGE = "virage-v0.7.3-dora.1-win-x64.zip"
+VIRAGE_SHA = "693a40c8a18b3dac44ce5e1207d6d14b03826a213d8582515ec5c435cb3157df"
+VIRAGE_SOURCE = "virage-v0.7.3-dora.1-source.zip"
+VIRAGE_SOURCE_SHA = "29e3b7bc4dd2e91c2819da8689197bbe77937b4b45a137de79e0cedb0b83136d"
 
 
 def checked(name, sha):
     path = REPO / "artifacts" / name
     if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
-        sys.exit(f"{path} is missing or not the official file. "
-                 "Get it from https://github.com/VIrage-bench/VIrage/releases/tag/v0.7.3")
+        sys.exit(f"{path} is missing or not the file of the release. "
+                 "Get it from https://github.com/ERROR890/VIrage/releases/tag/v0.7.3-dora.1")
     return path
 
 

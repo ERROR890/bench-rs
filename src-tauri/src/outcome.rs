@@ -42,6 +42,7 @@ fn outcome(code: &str, reason: &str) -> Value {
     let label = match code {
         "ok" => "Completed",
         "warnings" => "Completed, check failed",
+        "marked" => "Completed, not comparable",
         "watchdog" => "Watchdog Stop",
         "no_frames" => "No Frame Data / ETW Lost",
         "cancelled" => "Cancelled",
@@ -320,6 +321,10 @@ pub(crate) fn of_flight(row: &Value) -> Value {
     let part = last_part(row);
     let failure_code = nested_text(row, part, "failure_code").unwrap_or_default();
     let lowered = status.to_lowercase();
+    // In the relaxed profile a zone that does not count no longer ends the flight.
+    if status == "contaminated" && !crashed && failure_code.is_empty() && row["virage_profile"] == "relaxed" {
+        return outcome("marked", &nested_text(row, part, "reason").or_else(|| text_field(row, "note")).unwrap_or_default());
+    }
     if !complete
         && (crashed
             || !failure_code.is_empty()
@@ -586,6 +591,17 @@ mod tests {
         assert_eq!(out["code"], "failed");
         assert_eq!(out["label"], "Failed");
         assert_eq!(out["reason"], "Game exited. Close overlays.");
+    }
+
+    #[test]
+    fn relaxed_flight_with_a_marked_zone_is_no_failure() {
+        let mut row = json!({"kind": "freecam", "status": "contaminated", "complete": false, "virage_profile": "relaxed",
+            "measured": {"frames": 100, "reason": "All zones flew, but not all of them count. Zone 6: x."}});
+        let out = of_flight(&row);
+        assert_eq!((&out["code"], &out["label"]), (&json!("marked"), &json!("Completed, not comparable")));
+        assert!(out["reason"].as_str().unwrap().contains("Zone 6"));
+        row["virage_profile"] = Value::Null;
+        assert_eq!(of_flight(&row)["code"], "failed");
     }
 
     #[test]
