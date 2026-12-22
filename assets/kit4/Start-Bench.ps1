@@ -134,6 +134,18 @@ if (-not $priv.Ok) {
 `$ErrorActionPreference = 'Stop'
 `$ProgressPreference = 'SilentlyContinue'
 $envAssignmentText
+# Stopping the window that asked for this elevated run (Dora's Abort) cannot end it, because that
+# process has no rights over this one. So this side watches it and ends its own children.
+`$watch = [powershell]::Create().AddScript({
+    param(`$owner, `$self, `$done)
+    Wait-Process -Id `$owner -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath `$done) { return }
+    Get-CimInstance Win32_Process -Filter "ParentProcessId=`$self" |
+        Where-Object { `$_.Name -ne 'conhost.exe' } |
+        ForEach-Object { & taskkill.exe /PID `$_.ProcessId /T /F }
+    Stop-Process -Id `$self -Force
+}).AddArgument($PID).AddArgument(`$PID).AddArgument('$doneEsc')
+`$null = `$watch.BeginInvoke()
 `$rc = 1
 try {
     & '$psExeEsc' -NoProfile -ExecutionPolicy Bypass -File '$scriptEsc'$argLine *>> '$logEsc'

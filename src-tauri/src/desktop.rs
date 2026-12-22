@@ -425,6 +425,47 @@ fn publish_dock_icon(theme: &str, image: &image::RgbaImage) -> Result<(), String
 }
 
 /// Taskbar and title-bar icon, decoded from the bundled app icon.
+/// Windows draws the taskbar button from a window's large icon, which iced never sets.
+#[cfg(windows)]
+fn set_taskbar_icon(window: &dyn iced::window::Window, image: &image::RgbaImage) {
+    use raw_window_handle::RawWindowHandle;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIcon, DestroyIcon, SendMessageW, HICON, ICON_BIG, WM_SETICON,
+    };
+    const SIDE: u32 = 64;
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let mut pixels =
+        image::imageops::resize(image, SIDE, SIDE, image::imageops::FilterType::Lanczos3).into_raw();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2); // Windows wants blue first.
+    }
+    let mask = [0u8; (SIDE * SIDE / 8) as usize];
+    // SAFETY: both buffers cover a SIDE x SIDE icon at the stated depths, the handle is this
+    // live window's, and the icon it replaces is one this function made.
+    unsafe {
+        let side = SIDE as i32;
+        let Ok(icon) = CreateIcon(None, side, side, 1, 32, mask.as_ptr(), pixels.as_ptr()) else {
+            return;
+        };
+        let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
+        let previous = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icon.0 as isize)),
+        );
+        if previous.0 != 0 {
+            let _ = DestroyIcon(HICON(previous.0 as *mut std::ffi::c_void));
+        }
+    }
+}
+
 fn window_icon() -> Option<iced::window::Icon> {
     let png = include_bytes!("../icons/icon.png");
     let image = remove_edge_black_matte(
@@ -738,8 +779,21 @@ impl Studio {
         }
         self.icon_theme = Some(id);
         let (width, height) = image.dimensions();
+        #[cfg(windows)]
+        let large = image.clone();
         let icon = iced::window::icon::from_rgba(image.into_raw(), width, height).ok()?;
-        Some(iced::window::oldest().and_then(move |window| iced::window::set_icon(window, icon.clone())))
+        Some(iced::window::oldest().and_then(move |window| {
+            let small = iced::window::set_icon(window, icon.clone());
+            #[cfg(windows)]
+            let small = {
+                let large = large.clone();
+                small.chain(
+                    iced::window::run(window, move |handle| set_taskbar_icon(handle, &large))
+                        .discard(),
+                )
+            };
+            small
+        }))
     }
 
     fn update_page(&mut self, message: Message) -> Task<Message> {
