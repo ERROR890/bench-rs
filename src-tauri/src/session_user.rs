@@ -24,9 +24,16 @@ pub fn behind_elevation() -> Option<&'static SessionUser> {
 pub fn is_admin() -> bool { win::is_elevated() }
 
 /// Whether PresentMon may record frame times: that takes an administrator or a member of Performance Log Users.
-pub fn may_record_frames() -> bool {
-    win::is_elevated() || win::in_group("S-1-5-32-559")
-}
+pub fn may_record_frames() -> bool { win::is_elevated() || in_log_users() }
+
+/// Windows' own group "Performance Log Users", which has a different name in each language.
+pub const LOG_USERS_SID: &str = "S-1-5-32-559";
+
+/// Whether the account is in Performance Log Users since its last sign-in, so frame times need no administrator.
+pub fn in_log_users() -> bool { win::in_group(LOG_USERS_SID) }
+
+/// The SID of an account, such as DOMAIN\name.
+pub fn sid_of(account: &str) -> Option<String> { win::sid_of(account) }
 
 fn pick(elevated: bool, own: Option<&str>, signed_in: Option<String>, folder_of: impl Fn(&str) -> Option<PathBuf>) -> Option<SessionUser> {
     let account = signed_in.filter(|name| elevated && own.is_some_and(|own| !own.eq_ignore_ascii_case(name)))?;
@@ -103,7 +110,7 @@ mod win {
         Some(format!("{}\\{}", session_text(DOMAIN_NAME)?, session_text(USER_NAME)?))
     }
 
-    fn sid_of(account: &str) -> Option<String> {
+    pub fn sid_of(account: &str) -> Option<String> {
         let account = wide(account);
         // u64 keeps the SID aligned. A SID is at most 68 bytes, a domain name at most 255 characters.
         let (mut sid, mut sid_len) = ([0u64; 16], 128u32);
@@ -136,6 +143,7 @@ mod win {
     use std::path::PathBuf;
     pub fn is_elevated() -> bool { false }
     pub fn in_group(_sid: &str) -> bool { false }
+    pub fn sid_of(_account: &str) -> Option<String> { None }
     pub fn signed_in_account() -> Option<String> { None }
     pub fn local_app_data_of(_account: &str) -> Option<PathBuf> { None }
 }

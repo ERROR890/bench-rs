@@ -85,6 +85,8 @@ struct Flown {
     log: String,
     /// What virage.exe's exit code means, when it is not 0.
     exit_note: Option<&'static str>,
+    /// What the memory watchdog said when it stopped the game.
+    guard_stop: Option<String>,
 }
 
 impl Flight {
@@ -180,6 +182,7 @@ impl Flight {
     }
 
     fn failure(&self, what: &str, flown: &Flown) -> String {
+        if let Some(stop) = &flown.guard_stop { return format!("{}: {}", what, stop.trim_end_matches('.')); }
         let report = flown.report.as_ref();
         let cause = audit::classify_crash(&flown.log, report.and_then(|r| r.game_exit_code)).map(|crash| format!("{}. {}", crash.title, crash.advice))
             .or_else(|| report.and_then(|r| r.reason.clone()))
@@ -229,8 +232,14 @@ impl Flight {
             }))
         });
         let guard_log = self.app.clone();
+        let guard_stop = Arc::new(Mutex::new(None::<String>));
+        let guard_said = guard_stop.clone();
         let guard = child.id().map(|pid| memguard::start(pid, bench_game_names(&self.build_exe.to_string_lossy(), &self.game_exe.to_string_lossy()),
-            flight.to_path_buf(), memguard::MemGuardConfig::default(), move |report| log(&guard_log, "stderr", memguard_message(report))));
+            runs_dir.clone(), memguard::MemGuardConfig::default(), move |report| {
+                let message = memguard_message(report);
+                if !report.killed.is_empty() { if let Ok(mut said) = guard_said.lock() { *said = Some(message.clone()); } }
+                log(&guard_log, "stderr", message);
+            }));
 
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let exit = loop {
@@ -262,13 +271,15 @@ impl Flight {
                     exit_note = Some(freecam::NEVER_COUNTED);
                     report.reason = Some(freecam::NEVER_COUNTED.to_string());
                 }
-                Flown { report: Some(report), log, exit_note }
+                Flown { report: Some(report), log, exit_note, guard_stop: None }
             })
         }).await.map_err(|err| err.to_string())?;
-        Ok(read.unwrap_or_else(|err| {
+        let mut flown = read.unwrap_or_else(|err| {
             if !self.aborted() { log(&self.app, "stderr", format!("Freecam: {}", err)); }
-            Flown { report: None, log: String::new(), exit_note }
-        }))
+            Flown { report: None, log: String::new(), exit_note, guard_stop: None }
+        });
+        flown.guard_stop = guard_stop.lock().ok().and_then(|mut said| said.take());
+        Ok(flown)
     }
 
     /// Writes freecam.json (numbers) and gate_receipt.json (log check) into the flight folder.
@@ -283,7 +294,11 @@ impl Flight {
         summary["note"] = json!(measured.or(warmup).and_then(|flown| flown.exit_note));
         if let Some(flown) = measured.or(warmup) {
             if !flown.report.as_ref().is_some_and(|r| r.complete()) {
-                if let Some(crash) = audit::classify_crash(&flown.log, flown.report.as_ref().and_then(|r| r.game_exit_code)) {
+                // The game's exit code only says that it was ended, so it is no crash.
+                if let Some(stop) = &flown.guard_stop {
+                    summary["watchdog"] = json!(stop);
+                    summary["note"] = Value::Null;
+                } else if let Some(crash) = audit::classify_crash(&flown.log, flown.report.as_ref().and_then(|r| r.game_exit_code)) {
                     summary["crash"] = json!({"code": crash.code, "title": crash.title, "advice": crash.advice});
                 }
             }

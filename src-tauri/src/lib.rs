@@ -1654,6 +1654,39 @@ fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
     json!({"ok": all_ok, "message": message, "results": results})
 }
 
+/// What the elevated window runs to add an account to Performance Log Users. Exit 0: added, 10: it was a member already.
+fn add_log_user_script(account_sid: &str) -> String {
+    format!(
+        "try {{ Add-LocalGroupMember -SID '{}' -Member '{}' -ErrorAction Stop; exit 0 }} catch {{ if ($_.FullyQualifiedErrorId -like 'MemberExists*') {{ exit 10 }}; exit 3 }}",
+        session_user::LOG_USERS_SID, account_sid
+    )
+}
+
+/// Lets the user's account record frame times without administrator rights. Windows asks once, and the
+/// new right counts from the next sign-in.
+#[tauri::command]
+async fn allow_without_admin() -> Value {
+    tokio::task::spawn_blocking(|| {
+        let Some(sid) = current_user_account().and_then(|account| session_user::sid_of(&account)) else {
+            return json!({"ok": false, "message": "Windows did not say which account you use, so nothing was changed."});
+        };
+        const CANCELLED: i32 = 1223;
+        let outer = format!(
+            "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
+            utf16le_base64(&add_log_user_script(&sid)), CANCELLED
+        );
+        let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
+            .stdin(std::process::Stdio::null()).output();
+        let (ok, message) = match done.map(|out| out.status.code()) {
+            Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Dora can run benchmarks without administrator rights."),
+            Ok(Some(10)) => (true, "Your account already has this right. Sign out of Windows and back in if Dora still asks for administrator rights."),
+            Ok(Some(CANCELLED)) => (false, "The Windows prompt was not accepted, so nothing was changed."),
+            _ => (false, "Windows could not add your account to the \"Performance Log Users\" group. Nothing was changed."),
+        };
+        json!({"ok": ok, "message": message})
+    }).await.unwrap_or_else(|err| json!({"ok": false, "message": err.to_string()}))
+}
+
 /// Adds Dora's default to the variables a kit passes on to the game, unless the user set it.
 fn kit_extra_env(own: &str) -> String {
     const HEAP_OFFER: &str = "DARNER_NV_HEAP_OFFER";
@@ -3209,6 +3242,7 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
         "live": live,
         "status": status,
         "presentmonProblem": presentmon_problem(project),
+        "runsWithoutAdmin": session_user::in_log_users(),
     })
 }
 
@@ -3243,7 +3277,7 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
 fn capture_problem(project: &Value, may_record_frames: bool) -> Option<String> {
     if allow_no_etw(project) { return None; }
     if !may_record_frames {
-        return Some("Dora Bench cannot record frame times without administrator rights. Close Dora, right-click Dora-Bench.exe and choose \"Run as administrator\". Or add your Windows account to the \"Performance Log Users\" group, then sign out and back in.".to_string());
+        return Some("Dora Bench cannot record frame times without administrator rights. Close Dora, right-click Dora-Bench.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.".to_string());
     }
     presentmon_problem(project)
 }
@@ -6845,6 +6879,7 @@ pub fn run() {
             open_build_folder,
             open_elevated_logs_folder,
             repair_results_permissions,
+            allow_without_admin,
             open_kit_zips_folder,
             open_result_zip,
             open_result_zip_folder,
@@ -7397,6 +7432,7 @@ mod tests {
     fn a_run_needs_the_right_to_record_frames_and_a_real_presentmon() {
         let project = json!({});
         assert!(capture_problem(&project, false).unwrap().contains("Run as administrator"));
+        assert!(capture_problem(&project, false).unwrap().contains("Allow without admin"), "the page shows its button by this text");
         assert_eq!(capture_problem(&json!({"allow_no_etw": true}), false), None);
         assert_eq!(capture_problem(&project, true), None, "the bundled PresentMon");
 

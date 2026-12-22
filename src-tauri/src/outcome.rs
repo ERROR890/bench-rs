@@ -270,11 +270,24 @@ pub(crate) fn of_failed_run(row: &Value) -> Value {
     outcome("failed", &reason)
 }
 
+/// The part of a flight that decides its outcome. A flight that ended in its warm-up has no measured report.
+fn last_part(row: &Value) -> &'static str {
+    if row.get("measured").is_some_and(Value::is_object) { "measured" } else { "warmup" }
+}
+
+/// "Pass 5: jason-house failed. ", or nothing when no pass failed.
+fn failed_pass(row: &Value) -> String {
+    let passes = row.get(last_part(row)).and_then(|report| report.get("passes")).and_then(Value::as_array);
+    let Some(pass) = passes.and_then(|passes| passes.iter().find(|pass| pass["status"] == "failed")) else { return String::new() };
+    let zone = pass["name"].as_str().filter(|name| !name.is_empty()).map(|name| format!(": {name}")).unwrap_or_default();
+    format!("Pass {}{zone} failed. ", pass["index"])
+}
+
 /// Outcome for a row of `freecam::history` (a flight's freecam.json).
 pub(crate) fn of_flight(row: &Value) -> Value {
     let texts = row_texts(row, &["status", "note", "reason", "crash", "measured", "watchdog"]);
     if let Some(reason) = matched_reason(&texts, WATCHDOG_PHRASES) {
-        return outcome("watchdog", &reason);
+        return outcome("watchdog", format!("{}{reason}", failed_pass(row)).trim());
     }
     let frames_zero = row
         .get("measured")
@@ -304,8 +317,7 @@ pub(crate) fn of_flight(row: &Value) -> Value {
         .get("crash")
         .and_then(Value::as_object)
         .is_some_and(|crash| !crash.is_empty());
-    // A flight that ended in its warm-up has no measured report.
-    let part = if row.get("measured").is_some_and(Value::is_object) { "measured" } else { "warmup" };
+    let part = last_part(row);
     let failure_code = nested_text(row, part, "failure_code").unwrap_or_default();
     let lowered = status.to_lowercase();
     if !complete
@@ -336,13 +348,7 @@ pub(crate) fn of_flight(row: &Value) -> Value {
         if let Some(code) = report.and_then(|r| r.get("game_exit_code")).and_then(Value::as_i64).filter(|code| *code != 0) {
             reason = format!("Game exit code: {}. {reason}", crate::audit::exit_code_text(code));
         }
-        let stopped_at = report.and_then(|r| r.get("passes")).and_then(Value::as_array)
-            .and_then(|passes| passes.iter().find(|pass| pass["status"] == "failed"));
-        if let Some(pass) = stopped_at {
-            let zone = pass["name"].as_str().filter(|name| !name.is_empty()).map(|name| format!(": {name}")).unwrap_or_default();
-            reason = format!("Pass {}{zone} failed. {reason}", pass["index"]);
-        }
-        return outcome("failed", reason.trim());
+        return outcome("failed", format!("{}{reason}", failed_pass(row)).trim());
     }
     let check = row.get("check");
     let overall = check.and_then(|value| value.get("overall")).and_then(Value::as_str);
@@ -536,6 +542,14 @@ mod tests {
         let out = of_flight(&row);
         assert_eq!(out["code"], "watchdog");
         assert_eq!(out["label"], "Watchdog Stop");
+        let stopped = "Run stopped: memory guard. Free RAM 649 MB, under 1000 MB for 10.0 s. Stopped: dagorhir.exe (17784).";
+        let out = of_flight(&json!({
+            "status": "failed", "complete": false, "cancelled": false, "crash": null, "watchdog": stopped,
+            "measured": {"frames": 7317, "failure_code": "game_exited", "game_exit_code": 1, "reason": "Victory exited during flyover (1)",
+                "passes": [{"index": 4, "name": "port-gellhorn-road", "status": "complete"}, {"index": 5, "name": "jason-house", "status": "failed"}]}
+        }));
+        assert_eq!(out["code"], "watchdog");
+        assert_eq!(out["reason"], format!("Pass 5: jason-house failed. {stopped}"));
     }
 
     #[test]

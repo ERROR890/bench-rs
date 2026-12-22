@@ -31,7 +31,7 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 ## Quick Start
 
 1. Download the latest release from the [Releases page](https://github.com/ERROR890/bench-rs/releases).
-2. Extract the archive, right-click `Dora-Bench.exe` and choose **Run as administrator**. Instead, you can add your account to **Performance Log Users** and sign in again. PresentMon needs one of these to record frame times, so Dora does not start a run without it.
+2. Extract the archive, right-click `Dora-Bench.exe` and choose **Run as administrator**. Instead, you can click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again. PresentMon needs one of these to record frame times, so Dora does not start a run without it.
 3. Add or select a build in **Benchmarks**, then click **Run Selected**.
 4. Inspect completed results and gate/parity warnings in **Results** and **Gates & Logs**.
 

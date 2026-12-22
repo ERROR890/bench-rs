@@ -1050,6 +1050,18 @@ fn passes_mean(passes: &[Pass]) -> Option<f64> {
     Some(sum / passes.len() as f64)
 }
 
+/// What the memory watchdog wrote about a flight that an older Dora saved as a crash of the game. Both parts of
+/// such a flight shared one report file, so it only counts when it is from the last part.
+fn unread_guard_stop(dir: &Path, flight: &Value) -> Option<String> {
+    if flight["complete"] == true || flight["watchdog"].is_string() { return None; }
+    let report: crate::memguard::MemGuardReport = serde_json::from_str(&fs::read_to_string(dir.join("memguard_oom.json")).ok()?).ok()?;
+    let part = if flight["measured"].is_object() { "measured" } else { "warmup" };
+    let started = find_run(&dir.join(part)).ok()?.file_name()?.to_string_lossy().into_owned();
+    // The run folder starts with its time: 20261222T155246Z-4133c290
+    let stopped: String = report.utc.chars().filter(char::is_ascii_alphanumeric).collect();
+    (!report.killed.is_empty() && stopped.as_str() >= started.split('-').next()?).then(|| crate::memguard_message(&report))
+}
+
 /// Brings a flight that an older Dora saved up to date: zone names instead of the pass name all zones
 /// share, and the current text for a GPU error and for a flight without one counted frame.
 fn refresh_flight(dir: &Path, flight: &mut Value) {
@@ -1059,6 +1071,11 @@ fn refresh_flight(dir: &Path, flight: &mut Value) {
     }
     if crash.starts_with("gpu_device_") {
         flight["crash"]["advice"] = json!(crate::audit::GPU_ADVICE);
+    }
+    if let Some(stop) = unread_guard_stop(dir, flight) {
+        flight["watchdog"] = json!(stop);
+        flight["crash"] = Value::Null;
+        flight["note"] = Value::Null;
     }
     for part in ["warmup", "measured"] {
         let report = &flight[part];
@@ -2193,6 +2210,27 @@ texture_level_bias = -1.5
         let summary = summary(&meta, None, Some(&measured));
         assert_eq!(summary["reference_track"], json!(false));
         assert_eq!(summary["comparable"], json!(false), "numbers are not comparable without the reference track");
+    }
+
+    #[test]
+    fn an_older_flight_stopped_by_the_watchdog_is_no_crash() {
+        let guard = TempDir::new("guardstop");
+        let run = guard.path().join("measured").join("20261222T155246Z-4133c290");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("run.json"), "{}").unwrap();
+        let report = |utc: &str| fs::write(guard.path().join("memguard_oom.json"), json!({"utc": utc, "reason": "softFloorHold", "freeMb": 649,
+            "commitLeftMb": 16450, "hardFloorMb": 500, "softFloorMb": 1000, "softHoldMs": 10000, "rootPid": 1,
+            "killed": [{"pid": 2, "name": "dagorhir.exe"}]}).to_string()).unwrap();
+        let saved = json!({"complete": false, "crash": {"code": "process_exit", "title": "x"}, "measured": {"passes": []}});
+        report("2026-12-22T15:59:28Z");
+        let mut flight = saved.clone();
+        refresh_flight(guard.path(), &mut flight);
+        assert!(flight["watchdog"].as_str().unwrap().contains("Free RAM 649 MB"), "{flight}");
+        assert!(flight["crash"].is_null());
+        report("2026-12-22T15:52:41Z");
+        let mut flight = saved.clone();
+        refresh_flight(guard.path(), &mut flight);
+        assert_eq!(flight["crash"]["code"], "process_exit", "that stop was in the warm-up");
     }
 
     #[test]

@@ -323,6 +323,7 @@
         return res;
       },
       add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
+      allow_without_admin: async () => await tauriInvoke("allow_without_admin"),
       // Wrapped: call() takes an answer with a "state" of its own for the state of the whole app.
       nvidia_heap_state: async (slug) => ({ heap: await tauriInvoke("nvidia_heap_state", { slug }) }),
       save_build_settings: async (slug, payload) => await tauriInvoke("save_build_settings", { slug, payload }),
@@ -552,7 +553,21 @@
     const denied = Boolean(text) && PERM_BLOCK_RE.test(text);
     const report = denied || /\bSTOP:/.test(text) || (text && text === lastFailure?.notice)
       ? ' <button class="btn btn-sm" data-report-issue="1">Report Issue</button>' : "";
-    return `${esc(text)}${denied ? ` ${permFixButtonHtml(text)}` : ""}${report}`;
+    const admin = /Allow without admin/.test(text) ? ` ${ALLOW_BUTTON}` : "";
+    return `${esc(text)}${denied ? ` ${permFixButtonHtml(text)}` : ""}${admin}${report}`;
+  }
+
+  const ALLOW_BUTTON = '<button class="btn btn-sm" data-allow-no-admin="1">Allow without admin</button>';
+  let allowNotice = ""; // what the button did, until Dora is closed
+
+  async function allowWithoutAdmin(btn) {
+    if (!window.confirm("Dora adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights.\n\nWindows asks for administrator approval once. Sign out of Windows and back in afterwards.")) return;
+    btn.disabled = true;
+    const result = await call("allow_without_admin");
+    btn.disabled = false;
+    if (!result || !result.ok) return;
+    allowNotice = benchNotice = result.message;
+    renderAll();
   }
 
   // Runs the elevated permission reset for kit folders a non-elevated run cannot write
@@ -594,6 +609,8 @@
   document.addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-fix-perms]");
     if (btn) fixPermissions(btn);
+    const allow = ev.target.closest("[data-allow-no-admin]");
+    if (allow) allowWithoutAdmin(allow);
     const report = ev.target.closest("[data-report-issue]");
     if (report) reportIssue(report);
   });
@@ -2430,6 +2447,14 @@
             <div class="kv"><span class="k">Project kit</span><span class="v">${esc(s.projectRoot || "-")}</span></div>
             <div class="kv"><span class="k">Kit root</span><span class="v">${esc(s.kitRoot || "-")}</span></div>
             <div class="kv"><span class="k">State file</span><span class="v">${esc(s.statePath || "-")}</span></div>
+          </div>
+          <div class="setting-row">
+            <div class="label-col">
+              <div class="label">Benchmarks without administrator rights</div>
+              <div class="desc" id="allowNote">${esc(state.runsWithoutAdmin ? "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
+                : allowNotice || "The Save-Game Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Dora normally. Freecam does not need this.")}</div>
+            </div>
+            ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
           </div>
           <div class="toolbar-group" style="margin-top:12px;">
             <button class="btn btn-sm" id="settingsRefresh">Refresh</button>
