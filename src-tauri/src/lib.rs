@@ -928,7 +928,8 @@ fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_
 }
 
 /// PowerShell that ends the programs in `roots` that started in the last `seconds`. Programs that were already
-/// open stay open, and so does Dora.
+/// open stay open, and so does Dora. A program started through a short folder name reports that name, so
+/// `GetFullPath` expands it.
 fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
     let folders: Vec<String> = roots.iter()
         .map(|root| format!("'{}\\'", display_path(root).trim_end_matches('\\').replace('\'', "''")))
@@ -936,7 +937,7 @@ fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
     format!(
         "$since = (Get-Date).AddSeconds(-{seconds}); $folders = @({}); \
          Get-Process | Where-Object {{ $_.Id -ne {} -and $_.Path -and $_.StartTime -ge $since }} | \
-         Where-Object {{ $file = $_.Path; @($folders | Where-Object {{ $file.StartsWith($_, 'OrdinalIgnoreCase') }}).Count }} | \
+         Where-Object {{ $file = [IO.Path]::GetFullPath($_.Path); @($folders | Where-Object {{ $file.StartsWith($_, 'OrdinalIgnoreCase') }}).Count }} | \
          Stop-Process -Force -ErrorAction SilentlyContinue",
         folders.join(", "),
         std::process::id()
