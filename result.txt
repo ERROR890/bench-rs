@@ -1,0 +1,20 @@
+Dora-Bench-0.1.2-rc15-win-x64.zip: OK
+virage-v0.7.3-source.zip: OK
+https://github.com/ERROR890/bench-rs/releases/tag/v0.1.2-rc15
+Dora-Bench-0.1.2-rc15-win-x64.zip: OK
+virage-v0.7.3-source.zip: OK
+PUBLISHED v0.1.2-rc15
+REMOVED v0.1.2-rc14
+LEFT:
+Dora Bench v0.1.2-rc15	Pre-release	v0.1.2-rc15	2026-12-22T10:23:23Z
+Dora Bench v0.1.2-beta	Pre-release	v0.1.2-beta	2026-12-21T11:44:05Z
+Dora Bench v0.1.0-beta	Pre-release	v0.1.0-beta	2026-12-20T18:39:56Z
+Dora Bench v0.1.1-beta	Pre-release	v0.1.1-beta	2026-12-21T08:06:47Z
+EXIT 0
+CI for 69a4ce6:
+51032956090 guards main completed success
+51032956409 guards v0.1.2-rc15 completed success
+  test: success
+  guards: success
+  guards: success
+  test: success
