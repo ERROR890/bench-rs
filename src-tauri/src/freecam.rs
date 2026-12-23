@@ -264,6 +264,7 @@ fn hex(bytes: &[u8]) -> String {
 pub struct Plan {
     pub build_exe: PathBuf,
     pub game_exe: PathBuf,
+    pub console: Console,
     pub prefixes: Vec<String>,
     pub title_settings: Option<PathBuf>,
     pub cache_dir: PathBuf,
@@ -297,6 +298,10 @@ pub fn arguments(plan: &Plan) -> Vec<OsString> {
         args.push(OsString::from("--load-dlls-env"));
         args.push(OsString::from(format!("{prefix}LOAD_DLLS")));
     }
+    // The build's own option, as the kits start every build. Without it a build runs as a Series X, whatever
+    // its settings say.
+    args.push(OsString::from("--arg=--console"));
+    args.push(OsString::from(format!("--arg={}", plan.console.id())));
     // The first launch may compile shaders for a long time.
     args.push(OsString::from("--startup-timeout"));
     args.push(OsString::from(STARTUP_TIMEOUT_SECS.to_string()));
@@ -494,8 +499,11 @@ pub struct Closest {
 /// Reads from a build's log which console values it refused:
 /// "`0.8` is not a value of grass_lod (default, 0.25, 0.5, 0.75, 1), ignored".
 /// Between two equally close values the one nearer to 0 is used.
+/// A refused value is only replaced when the last readback shows that the game runs with another one: as the
+/// right console it often has the console's value already, although the build does not offer it as an option.
 pub fn closest_values(log: &str) -> Vec<Closest> {
     let mut found: Vec<Closest> = Vec::new();
+    let readback = crate::audit::last_readback(log);
     for line in crate::audit::strip_ansi(log).lines() {
         let Some((before, after)) = line.split_once("` is not a value of ") else { continue };
         let Some((_, want)) = before.rsplit_once('`') else { continue };
@@ -504,6 +512,8 @@ pub fn closest_values(log: &str) -> Vec<Closest> {
         let Some((_, key)) = CLOSEST_KEYS.iter().find(|(build, _)| *build == name) else { continue };
         let number = |text: &str| text.trim().parse::<f64>().ok().filter(|value| value.is_finite());
         let Some(target) = number(want) else { continue };
+        let runs_with = CLOSEST_KEYS.iter().filter(|(_, kit)| kit == key).find_map(|(build, _)| number(readback.get(*build)?));
+        if runs_with.is_none_or(|value| (value - target).abs() <= 1e-4) { continue; }
         let rank = |text: &str| number(text).map(|value| ((value - target).abs(), value.abs()));
         let used = offered.split(',').map(str::trim).filter_map(|text| Some((rank(text)?, text)))
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
@@ -1583,6 +1593,7 @@ mod tests {
         Plan {
                 build_exe: PathBuf::from(r"D:\ports\victory\victory.exe"),
             game_exe: PathBuf::from(r"D:\Game\game_scarlett_master.exe"),
+            console: Console::S,
             prefixes,
             title_settings,
             cache_dir: PathBuf::from(r"D:\bench\flight-cache"),
@@ -1624,6 +1635,18 @@ mod tests {
         assert_eq!(args[args.len() - 1], "2400");
         for absent in ["--no-inject", "--console", "--mods-dir", "--scout"] {
             assert!(!args.contains(&absent.to_string()), "{absent} must not be passed");
+        }
+    }
+
+    #[test]
+    fn every_build_starts_as_the_chosen_console() {
+        for (console, id) in [(Console::S, "series-s"), (Console::X, "series-x")] {
+            for prefixes in [vec![], vec!["VICTORY_".to_string()], vec!["LARP_".to_string()]] {
+                let args = as_strings(&arguments(&Plan { console, ..sample_plan(prefixes, None) }));
+                let at = args.iter().position(|a| a == "--arg=--console").expect("--console for the build");
+                assert_eq!(args[at + 1], format!("--arg={id}"));
+                assert_eq!(args.iter().filter(|a| a.starts_with("--arg")).count(), 2);
+            }
         }
     }
 
@@ -1969,6 +1992,8 @@ texture_level_bias = -1.5
 \u{1b}[33m WARN\u{1b}[0m settings: x line 53: `0.8` is not a value of grass_lod (default, 0.25, 0.5, 0.75, 1, 1.5, 2, 4), ignored
  WARN settings: x line 110: unknown key `texture_level_bias`, ignored
  WARN settings: x line 131: `-1.5` is not a value of manual_mip_bias (default, -2, -1, -0.5, 0, 0.5, 1), ignored
+readback #1: grass_lod=0.8 manual_mip_bias=-1.5
+readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
 ";
 
     #[test]
@@ -1991,6 +2016,20 @@ texture_level_bias = -1.5
         let dir = write_title_settings(&with_closest(SERIES_S_INI, &[]), 0, plain.path()).unwrap();
         let (sections, same_total, _) = parse_output_ini(&fs::read_to_string(dir.join("settings.ini")).unwrap());
         assert_eq!((same_total, ini_value(&sections, "untested", "grass_lod")), (total, Some("0.8")));
+    }
+
+    #[test]
+    fn a_console_value_the_game_already_has_is_not_replaced() {
+        let last = "readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4";
+        let log = |readback: &str| REFUSED_LOG.replace(last, readback);
+        let keys = |log: &str| closest_values(log).into_iter().map(|c| c.key).collect::<Vec<_>>();
+        assert!(keys(&log("readback #2: grass_lod=0.8 manual_mip_bias=-1.5")).is_empty());
+        assert!(keys(&log("\u{1b}[2mreadback #2:\u{1b}[0m grass_lod=0.800000 texture_level_bias=-1.50")).is_empty());
+        assert_eq!(keys(&log("readback #2: grass_lod=0.8 manual_mip_bias=0")), ["texture_level_bias"]);
+        assert_eq!(keys(&log("readback #2: grass_lod=1 texture_level_bias=-1.5")), ["grass_lod"]);
+        // Nothing shows that the game runs with another value.
+        assert!(keys(&log("readback #2: frame_rate=240")).is_empty());
+        assert!(keys(REFUSED_LOG.split("readback").next().unwrap()).is_empty());
     }
 
     #[test]

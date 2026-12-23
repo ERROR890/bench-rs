@@ -87,6 +87,8 @@ pub struct Input<'a> {
     pub cold_log: &'a str,
     /// Measured pass log.
     pub measured_log: &'a str,
+    /// The console the run was started as, "series-s" or "series-x".
+    pub console: &'a str,
     /// Expected console values (kit key = expected value).
     pub expect: &'a BTreeMap<String, String>,
     /// Shortcut patterns to scan for, usually the rows of the kit cuts file.
@@ -318,6 +320,31 @@ fn value_ok(key: &str, expected: &str, actual: &str, fps_cap: u32) -> bool {
     }
 }
 
+/// The options of one readback line, after its "readback #1:". Names in lower case.
+fn readback_values(body: &str) -> BTreeMap<String, String> {
+    body.split_whitespace().filter_map(|token| token.split_once('='))
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, value)| (key.to_lowercase(), value.to_string())).collect()
+}
+
+/// What the game ran with, by the last readback in its log. Empty without a readback.
+pub fn last_readback(log: &str) -> BTreeMap<String, String> {
+    let log = strip_ansi(log);
+    let last = res().and_then(|r| r.readback.find_iter(&log).last());
+    last.and_then(|mark| log.get(mark.end()..)?.lines().next()).map(readback_values).unwrap_or_default()
+}
+
+/// The first "console  Xbox Series X" line of a log that names another console than `console` ("series-s" or
+/// "series-x"). `None` when they match, and for a build that does not print the line.
+pub fn other_console(log: &str, console: &str) -> Option<String> {
+    let log = strip_ansi(log);
+    let found = res()?.console.captures_iter(&log)
+        .filter_map(|caps| caps.get(1)).map(|name| name.as_str())
+        .find(|name| !format!("series-{name}").eq_ignore_ascii_case(console))
+        .map(|name| format!("Xbox Series {}", name.to_uppercase()));
+    found
+}
+
 /// What to try after a GPU error. It names no single cause, because there are many.
 pub const GPU_ADVICE: &str = "Check run.json exit code, lower console preset/cap, close background GPU apps, or reset any GPU overclock/undervolt.";
 
@@ -393,6 +420,7 @@ pub fn classify_crash(log: &str, exit_code: Option<i64>) -> Option<Crash> {
 struct Res {
     harmless: [Regex; 3],
     asked_true: Regex,
+    console: Regex,
     readback: Regex,
     lod: Regex,
     readings: Regex,
@@ -468,6 +496,7 @@ impl Res {
                 re(r"(?i)host device:[^\n]*?(native 16-bit)[^\n]*?(?:asked=false|native_16=(?:true|false))")?,
             ],
             asked_true: re(r"(?i)asked\W*true")?,
+            console: re(r"(?im)^[ \t]*console[ \t]+Xbox Series ([SX])[ \t\r]*$")?,
             readback: re(r"(?im)^\s*readback\s*#\d+\s*:")?,
             lod: re(r"(?im)object detail distance put back to\s*([0-9]*\.?[0-9]+)")?,
             readings: re(r"(?im)dropped per frame:\s*([0-9]*\.?[0-9]+)\s+without a host pipeline")?,
@@ -1454,8 +1483,16 @@ pub fn audit(input: &Input) -> Audit {
         }
     });
 
-    // Console parity: verify the last readback against the expected values.
+    // Console parity: the game ran as the chosen console, in both passes, and its last readback has the
+    // expected values.
     let mut findings: Vec<Finding> = Vec::new();
+    let other = other_console(&combined, input.console);
+    if let Some(name) = &other {
+        findings.push(Finding {
+            what: format!("the game ran as {name}, not as {}", input.console),
+            evidence: format!("console {name}"),
+        });
+    }
     let mut wrong = 0usize;
     let mut missing_keys: Vec<&str> = Vec::new();
     if readbacks > 0 && !input.expect.is_empty() {
@@ -1463,14 +1500,7 @@ pub fn audit(input: &Input) -> Audit {
             .get(last_body_start.unwrap_or(combined.len())..)
             .and_then(|rest| rest.lines().next())
             .unwrap_or("");
-        let mut kv: BTreeMap<String, String> = BTreeMap::new();
-        for tok in body.split_whitespace() {
-            if let Some((k, v)) = tok.split_once('=') {
-                if !k.is_empty() {
-                    kv.insert(k.to_lowercase(), v.to_string());
-                }
-            }
-        }
+        let kv = readback_values(body);
         for (key, expected) in input.expect {
             let k = key.to_lowercase();
             let actual = kv.get(&k).or_else(|| alias_of(&k).and_then(|a| kv.get(a)));
@@ -1553,7 +1583,7 @@ pub fn audit(input: &Input) -> Audit {
     let g4 = gate_g4(r, &combined, &li);
     let item5 = gate_item5(r, &combined, &li, input.frame_generation_off, input.frames);
 
-    let mut pstatus = if wrong > 0 || cuts.fired > 0 {
+    let mut pstatus = if other.is_some() || wrong > 0 || cuts.fired > 0 {
         GateStatus::Fail
     } else if unverified {
         GateStatus::Hold
@@ -1591,6 +1621,7 @@ pub fn audit(input: &Input) -> Audit {
     };
     parity.put("readback_count", readbacks as f64);
     parity.put("readback_wrong", wrong as f64);
+    parity.put("console_wrong", if other.is_some() { 1.0 } else { 0.0 });
     parity.put("readback_missing", missingv as f64);
     parity.put("cuts_fired", cuts.fired as f64);
     parity.put("cut_matches", cuts.matches as f64);
@@ -1772,6 +1803,7 @@ run complete\n";
         Input {
             cold_log: cold,
             measured_log: measured,
+            console: "series-s",
             expect: empty_expect(),
             cuts: &[],
             fps_cap: 60,
@@ -2446,6 +2478,28 @@ structures_mb=800.5\n";
         assert_eq!(a.readbacks, 2);
         assert!(a.findings.is_empty());
         assert_eq!(a.parity.status, GateStatus::Pass);
+    }
+
+    #[test]
+    fn parity_fails_when_the_game_ran_as_another_console() {
+        let with = |log: &str, name: &str| format!("\u{1b}[2mconsole        \u{1b}[0mXbox Series {name}\r\n{log}");
+        let expect = BTreeMap::from([("frame_rate".to_string(), "60".to_string())]);
+        let run = |cold: &str, measured: &str, console: &str| {
+            let a = audit(&Input { console, ..expect_input(cold, measured, &expect) });
+            (a.parity.status, a.overall == Verdict::Reject)
+        };
+        let (cold_s, s, x) = (with(COLD_OK, "S"), with(MEASURED_OK, "S"), with(MEASURED_OK, "X"));
+        assert_eq!(run(&cold_s, &s, "series-s"), (GateStatus::Pass, false));
+        assert_eq!(run(&cold_s, &x, "series-s"), (GateStatus::Fail, true));
+        assert_eq!(run(COLD_OK, &x, "series-x"), (GateStatus::Pass, false));
+        assert_eq!(run(COLD_OK, &s, "series-x"), (GateStatus::Fail, true));
+        assert_eq!(run(&with(COLD_OK, "X"), &s, "series-s"), (GateStatus::Fail, true), "the warm-up counts too");
+        // A build without the line is checked by its readback alone.
+        assert_eq!(run(COLD_OK, MEASURED_OK, "series-s"), (GateStatus::Pass, false));
+        let a = audit(&expect_input(&cold_s, &x, &expect));
+        assert_eq!(a.parity.detail, "the game ran as Xbox Series X, not as series-s");
+        // Other lines about a console say nothing about the one it runs as.
+        assert!(other_console("profile        Series X (parity)\nthe console Xbox Series X is faster\n", "series-s").is_none());
     }
 
     #[test]

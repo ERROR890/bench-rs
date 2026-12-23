@@ -228,6 +228,8 @@ impl Flight {
             Some(flown) => freecam::closest_values(&flown.log),
             None => freecam::earlier_warmup_log(&self.root, &self.slug, &console, &self.build_exe)
                 .and_then(|log| audit::read_log_tail(&log, LOG_TAIL_BYTES).ok())
+                // Flights from before Dora chose the console ran as a Series X.
+                .filter(|log| audit::other_console(log, console.id()).is_none())
                 .map(|log| freecam::closest_values(&log)).unwrap_or_default(),
         };
         if !closest.is_empty() {
@@ -274,7 +276,7 @@ impl Flight {
         fs::create_dir_all(&runs_dir).map_err(|err| format!("Could not create {}: {}", display_path(&runs_dir), err))?;
         let plan = freecam::Plan {
             build_exe: self.build_exe.clone(), game_exe: self.game_exe.clone(),
-            prefixes: self.prefixes.clone(), title_settings: Some(settings.to_path_buf()), cache_dir: cache.to_path_buf(),
+            console: *console, prefixes: self.prefixes.clone(), title_settings: Some(settings.to_path_buf()), cache_dir: cache.to_path_buf(),
             runs_dir: runs_dir.clone(),
         };
         let mut command = tokio::process::Command::new(&self.tool.exe);
@@ -395,6 +397,7 @@ impl Flight {
             let mut checked = audit::audit(&audit::Input {
                 cold_log: warmup.map(|flown| flown.log.as_str()).unwrap_or(""),
                 measured_log: &measured.log,
+                console: console.id(),
                 expect: &expect,
                 cuts: &audit::parse_cuts(&cuts),
                 fps_cap: self.fps_cap,
