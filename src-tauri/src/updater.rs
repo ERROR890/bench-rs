@@ -132,6 +132,32 @@ fn app_is_busy(state: &crate::AppState) -> bool {
     job || build || build_pid || crate::run_record::runs().elsewhere().is_some()
 }
 
+/// The start of the update helper. The app and the test share it, so that the test covers the real flags.
+fn helper_command(script: &Path, zip: &Path, target: &Path, exe: &Path, wait_pid: u32, log: &Path) -> Command {
+    let mut command = Command::new("powershell.exe");
+    command
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+        .arg(script)
+        .arg("-Zip").arg(zip)
+        .arg("-Target").arg(target)
+        .arg("-Exe").arg(exe)
+        .arg("-WaitPid").arg(wait_pid.to_string())
+        .arg("-Log").arg(log)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Started from PowerShell 7, the app has its module path, and Windows PowerShell cannot unpack the archive with those modules.
+    command.env_remove("PSModulePath");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Not DETACHED_PROCESS: without a console, powershell.exe exits with code 0 and never runs the script.
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 #[tauri::command]
 pub(crate) async fn check_for_app_update(app: AppHandle) -> Result<Value, String> {
     let update = app
@@ -196,27 +222,7 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
     fs::write(&script_path, UPDATE_HELPER).map_err(|err| format!("Could not save the updater: {}", err))?;
     let _ = fs::write(&log_path, "");
 
-    let mut command = Command::new("powershell.exe");
-    command
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-        .arg(&script_path)
-        .arg("-Zip").arg(&zip_path)
-        .arg("-Target").arg(&target)
-        .arg("-Exe").arg(&exe)
-        .arg("-WaitPid").arg(std::process::id().to_string())
-        .arg("-Log").arg(&log_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Started from PowerShell 7, the app has its module path, and Windows PowerShell cannot unpack the archive with those modules.
-    command.env_remove("PSModulePath");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    }
+    let mut command = helper_command(&script_path, &zip_path, &target, &exe, std::process::id(), &log_path);
     let child = command.spawn().map_err(|err| format!("Could not start the updater: {}", err))?;
     drop(child);
 
@@ -278,12 +284,10 @@ mod tests {
         let start = "Start-Process -FilePath $Exe -WorkingDirectory $Target";
         assert_eq!(UPDATE_HELPER.matches("Start-Process").count(), UPDATE_HELPER.matches(start).count());
         fs::write(dir.0.join("apply.ps1"), UPDATE_HELPER.replace(start, "Write-Log \"started $Exe\"")).unwrap();
-        let mut command = Command::new("powershell.exe");
-        command.env_remove("PSModulePath");
-        let _ = command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(dir.0.join("apply.ps1"))
-            .arg("-Zip").arg(dir.0.join("update.zip")).arg("-Target").arg(&target).arg("-Exe").arg(target.join("Dora-Bench.exe"))
-            // No process has this id.
-            .arg("-WaitPid").arg("999999999").arg("-Log").arg(dir.0.join("log.txt")).output().unwrap();
+        // No process has this id.
+        let status = helper_command(&dir.0.join("apply.ps1"), &dir.0.join("update.zip"), &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"))
+            .status().unwrap();
+        assert!(status.success(), "{status}");
         dir
     }
 
@@ -295,7 +299,7 @@ mod tests {
         let old = update(&archive, &[("Dora-Bench.exe", "old"), ("own.txt", "mine")]);
         for name in ["Meridian.exe", "Dora-Bench.exe"] { assert_eq!(read(&old, name).as_deref(), Some("new"), "{name}"); }
         assert_eq!(read(&old, "own.txt").as_deref(), Some("mine"));
-        let log = fs::read_to_string(old.0.join("log.txt")).unwrap();
+        let log = fs::read_to_string(old.0.join("log.txt")).expect("the helper did not run");
         assert!(log.trim_end().ends_with("Meridian.exe") && log.contains("started ") && !log.contains("FAILED"), "{log}");
         let new = update(&archive, &[("Meridian.exe", "old")]);
         assert_eq!(read(&new, "Meridian.exe").as_deref(), Some("new"));
