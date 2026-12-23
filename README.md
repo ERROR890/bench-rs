@@ -158,7 +158,7 @@ Flights from before v0.3.0-beta have no record, so some of these fields are miss
 ## Coming from Dora Bench
 
 - **Your data stays.** When `%LOCALAPPDATA%\Benchmark Studio` exists, Meridian goes on using it, with your settings, builds, kits and results. Nothing is moved or copied. New users get `%LOCALAPPDATA%\Meridian`. Freecam results stay in `freecam` in your build destination.
-- **Updates work.** **Check for updates** in Dora Bench v0.2.0-rc3a or later installs Meridian into the same folder. It keeps the name of the folder, and `Dora-Bench.exe` stays there as a copy of `Meridian.exe`, so your shortcuts still work.
+- **Install Meridian by hand.** The in-app update of Dora Bench v0.2.0-rc3 and v0.2.0-rc3a, and of Meridian v0.3.0-beta, closes the app without installing anything. Download the release and unzip it into a new folder. The old copy is not damaged.
 - **Results stay comparable.** The rules, the route and the result files are the same. The name of the app is in none of the comparisons.
 
 ## Build from Source
