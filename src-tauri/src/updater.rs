@@ -208,6 +208,8 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Started from PowerShell 7, the app has its module path, and Windows PowerShell cannot unpack the archive with those modules.
+    command.env_remove("PSModulePath");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -276,7 +278,9 @@ mod tests {
         let start = "Start-Process -FilePath $Exe -WorkingDirectory $Target";
         assert_eq!(UPDATE_HELPER.matches("Start-Process").count(), UPDATE_HELPER.matches(start).count());
         fs::write(dir.0.join("apply.ps1"), UPDATE_HELPER.replace(start, "Write-Log \"started $Exe\"")).unwrap();
-        let _ = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(dir.0.join("apply.ps1"))
+        let mut command = Command::new("powershell.exe");
+        command.env_remove("PSModulePath");
+        let _ = command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(dir.0.join("apply.ps1"))
             .arg("-Zip").arg(dir.0.join("update.zip")).arg("-Target").arg(&target).arg("-Exe").arg(target.join("Dora-Bench.exe"))
             // No process has this id.
             .arg("-WaitPid").arg("999999999").arg("-Log").arg(dir.0.join("log.txt")).output().unwrap();
