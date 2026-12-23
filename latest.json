@@ -1,11 +1,11 @@
 {
-  "version": "0.3.0-beta",
-  "notes": "Meridian 0.3.0-beta",
-  "pub_date": "2026-12-23T09:56:16Z",
+  "version": "0.2.0-rc3a",
+  "notes": "Supersedes rc3: 2026-12-23-uniform rules for every build, VIrage v0.1.0-dora.1, and Series S flights that run as a Series S.",
+  "pub_date": "2026-12-23T06:07:56Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbEdSeGFmSUl2aDFTQVBVVHVSU0ZZcnI3Mm1uU1hZWkZaM3ZpQlBWYmFHei9EWVJ4clRDUTBNRHJTN3VhQnA4cnZKclI3bW9ZM0tvSkY2YXhvRGtLL3cwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDE5Nzc1CWZpbGU6TWVyaWRpYW4tMC4zLjAtYmV0YS11cGRhdGUtd2luLXg2NC56aXAJdmVyc2lvbjowLjMuMC1iZXRhCmY3MnY3LzE4cWg4dGVOK0g2Wlhac3JONk9IRVNCRXBTSDBFdUdVSDJyYVp3MDZtajlUZzdxMnJweXByUzYzRUVVSFVOTDdENnlDMWgvbVJVS201REJ3PT0K",
-      "url": "https://github.com/ERROR890/meridian/releases/download/v0.3.0-beta/Meridian-0.3.0-beta-update-win-x64.zip"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbEN1S0NZenpOMFJtQ1pHVWgrU1ViUXJia0hTZGZCNVI0dmo0Zm5RSFA3enVKUzJtdFRRWUVHeTA0WkVIb2lIeDdWa0tiM0RBZkhNY1JEREhkM25CQ0FFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDA2MDM5CWZpbGU6RG9yYS1CZW5jaC0wLjIuMC1yYzNhLXdpbi14NjQuemlwCXZlcnNpb246MC4yLjAtcmMzYQp2b01rckN5djdRYURscVNmc0dtSjU2SmhjZDl2NmtuMGxKc3EzMUF1YnduNy92YUFsQ0wxdzV1SU5UQXJzZzFEa21weDVsSkt0OGN3Y1hJYTNHdFBEUT09Cg==",
+      "url": "https://github.com/ERROR890/bench-rs/releases/download/v0.2.0-rc3a/Dora-Bench-0.2.0-rc3a-win-x64.zip"
     }
   }
 }
