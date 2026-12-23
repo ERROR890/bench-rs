@@ -1,4 +1,4 @@
-//! `dora-bench-cli`: starts a freecam flight and reads its state and log check, as one line of JSON on stdout.
+//! `meridian-cli`: starts a freecam flight and reads its state and log check, as one line of JSON on stdout.
 //! It uses the builds, settings and results of the app. Everything else it says goes to stderr.
 use super::*;
 use crate::flight_backend::EventSink;
@@ -10,9 +10,9 @@ use std::pin::Pin;
 use std::sync::LazyLock;
 
 const USAGE: &str = "Usage:
-  dora-bench-cli flight run --build <slug or name> [--console series-s|series-x] [--json]
-  dora-bench-cli status [--run-id <id>] [--json]
-  dora-bench-cli parity --run-id <id> [--json]
+  meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--json]
+  meridian-cli status [--run-id <id>] [--json]
+  meridian-cli parity --run-id <id> [--json]
 
 Prints one line of JSON. `flight run` prints it when the flight starts and ends with the flight.
 Exit codes: 0 done, 1 flight failed or cancelled, 2 wrong arguments, 3 another run is active,
@@ -141,7 +141,7 @@ fn find_build(cards: &[Value], wanted: &str) -> Result<(String, String), Refusal
         None => {
             let list = |cards: Vec<&Value>| cards.into_iter().map(|card| json!({"slug": field(card, "slug"), "name": field(card, "name")})).collect::<Vec<_>>();
             let (code, message, builds) = if named.is_empty() {
-                ("unknown_build", "Dora has no such build.", list(cards.iter().collect()))
+                ("unknown_build", "Meridian has no such build.", list(cards.iter().collect()))
             } else {
                 ("ambiguous_build", "Several builds have this name. Use the slug.", list(named))
             };
@@ -179,7 +179,7 @@ fn fly(project: &Value, build: &str, console: Console) -> i32 {
             LockError::Busy => busy(runs.active()),
             LockError::Unavailable(message) => refusal(INTERNAL, "start_failed", &message),
         })?;
-        // One whose Dora was ended still flies.
+        // One whose Meridian was ended still flies.
         if memguard::process_snapshot().iter().any(|process| process.name.eq_ignore_ascii_case("virage.exe")) { return Err(busy(None)); }
         let flight = freecam_run::prepare_for_cli(Arc::new(Stderr), slug.clone(), lock).map_err(|message| refusal(REFUSED, "preflight_failed", &message))?;
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()
@@ -231,7 +231,7 @@ fn status(runs: &Runs, roots: &[PathBuf], id: Option<&str>) -> Result<Value, Ref
             let state = if code == "cancelled" { "cancelled" } else if flight["complete"] == true { "completed" } else { "failed" };
             json!({"run_id": id, "kind": "freecam", "state": state, "build": flight["build"], "console": flight["console"], "started_utc": flight["started_utc"]})
         }
-        (None, None) => return Err(refusal(UNKNOWN, "unknown_run", "Dora has no such run.")),
+        (None, None) => return Err(refusal(UNKNOWN, "unknown_run", "Meridian has no such run.")),
     };
     answer["schema"] = json!(1);
     answer["result"] = match (&flight, &folder) {
@@ -250,7 +250,7 @@ fn parity(runs: &Runs, roots: &[PathBuf], id: &str) -> Result<Value, Refusal> {
         if record["state"] == "running" { return Err(refusal(REFUSED, "not_finished", "The flight has not ended yet.")); }
     }
     let Some(folder) = flight_folder(roots, id) else {
-        return Err(if record.is_some() { refusal(REFUSED, "no_report", "The flight left no results.") } else { refusal(UNKNOWN, "unknown_run", "Dora has no such run.") });
+        return Err(if record.is_some() { refusal(REFUSED, "no_report", "The flight left no results.") } else { refusal(UNKNOWN, "unknown_run", "Meridian has no such run.") });
     };
     let mut receipt: Value = fs::read(folder.join("gate_receipt.json")).ok().and_then(|text| serde_json::from_slice(&text).ok())
         .ok_or_else(|| refusal(REFUSED, "no_report", "The flight has no measured part, so its log was not checked."))?;

@@ -5,7 +5,7 @@ use crate::freecam;
 use std::future::Future;
 use std::pin::Pin;
 
-/// Receives the events of a flight: the page in Dora's window, or the command line.
+/// Receives the events of a flight: the page in Meridian's window, or the command line.
 pub(crate) trait EventSink: Send + Sync {
     fn send(&self, event: &str, payload: Value);
     /// Starts the next queued item after a flight from the queue.
@@ -40,7 +40,7 @@ pub(crate) trait FlightBackend: Send + Sync {
     fn read(&self, runs_dir: &Path, exit: i32, exit_note: Option<&'static str>) -> Result<Landed, String>;
 }
 
-/// The user's own `virage.exe`, or the one that comes with Dora.
+/// The user's own `virage.exe`, or the one that comes with Meridian.
 pub(crate) struct Virage(pub freecam::Tool);
 
 impl FlightBackend for Virage {

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default permissions for Bench Studio",
+  "description": "Default permissions for Meridian",
   "windows": ["main"],
   "permissions": [
     "core:default",

@@ -1,13 +1,22 @@
-"""Packs Dora Bench. Standard library only.
+"""Packs Meridian. Standard library only.
 
   python tools/package.py kits                    rebuild the kit zips compiled into the exe
-  python tools/package.py release <exe> <outdir>  build the release zip and print its SHA-256
+  python tools/package.py release <exe> <outdir>  build the download and the update zip and print their SHA-256
   python tools/package.py internal <exe> <commit>
                                                   build a tester zip in artifacts/, not for publishing
-  python tools/package.py manifest <zip> <sig> <outdir> [notes]
+  python tools/package.py manifest <update zip> <sig> <outdir> [notes]
                                                   write latest.json for the in-app updater
 
-A release holds Dora's modified fork of upstream VIrage 0.7.3, the freecam tool
+<exe> is target/release/meridian.exe. meridian-cli.exe must be beside it.
+
+A release has two zips with the same program:
+  Meridian-<version>-win-x64.zip         the download, with the folder Meridian/
+  Meridian-<version>-update-win-x64.zip  what the in-app updater installs. This is the one to sign.
+The app was called Dora Bench up to v0.2.0-rc3a. Its updater only takes a zip whose files are all in
+Dora Bench/ and that has Dora-Bench.exe, so the update zip keeps that layout. Without it the installed
+copies cannot update.
+
+A release holds this project's modified fork of upstream VIrage 0.7.3, the freecam tool
 (https://github.com/ERROR890/vIrager, tag v0.1.0-dora.1). It is not an official VIrage
 release and keeps the upstream GPL-3.0-or-later license. Put both of its zips in artifacts/ first, and
 attach its source zip (VIRAGE_SOURCE) to every release that holds it. The SHA-256 of its virage.exe and
@@ -73,52 +82,70 @@ def build_kits():
 
 INTERNAL_NOTE = """INTERNAL TEST BUILD. NOT A RELEASE. Please do not share or publish it.
 
-Dora Bench {version} with later changes, commit {commit} of https://github.com/ERROR890/bench-rs
+Meridian {version} with later changes, commit {commit} of https://github.com/ERROR890/meridian
 The app still shows v{version}.
 Bench rules: {rules}. Don't rank its results together with results from other rules.
 
-Dora Bench: GPL-3.0-only, see LICENSE.
-virage/ holds Dora's modified fork of VIrage (GPL-3.0-or-later), see virage/CREDITS.md and virage/CHANGES-DORA.md.
+Meridian: GPL-3.0-only, see LICENSE.
+virage/ holds this project's modified fork of VIrage (GPL-3.0-or-later), see virage/CREDITS.md and virage/CHANGES-DORA.md.
 Its source code is in source/{source}.
 """
 
 
-def build_release(exe, outdir, commit=None):
-    if re.search(rb"[A-Za-z]:[\\/]Users[\\/]", exe.read_bytes(), re.I):
-        sys.exit("The exe contains a home folder path. Build it with "
-                 'RUSTFLAGS="--remap-path-prefix <home>\\.cargo=cargo".')
-    version = json.loads((REPO / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"]
-    top = "Dora Bench INTERNAL TEST" if commit else "Dora Bench"
-    entries = [(exe, f"{top}/Dora-Bench.exe"), (REPO / "LICENSE", f"{top}/LICENSE")]
+UPDATE_FOLDER = "Dora Bench"
+
+
+def program_files(exe, top, old_name=False):
+    """What every zip holds, in the folder `top`. `old_name` adds the exe under its name up to v0.2.0-rc3a."""
+    entries = [(exe, f"{top}/Meridian.exe")]
+    if old_name:
+        entries.append((exe, f"{top}/Dora-Bench.exe"))
+    entries += [(exe.with_name("meridian-cli.exe"), f"{top}/meridian-cli.exe"), (REPO / "LICENSE", f"{top}/LICENSE")]
     for kit in KITS:
         entries += [(path, f"{top}/{kit}/{rel}") for path, rel in kit_files(kit)]
-    entries += [(data, f"{top}/{rel}") for data, rel in virage_files()]
-    label = ""
+    return entries + [(data, f"{top}/{rel}") for data, rel in virage_files()]
+
+
+def build_release(exe, outdir, commit=None):
+    for program in (exe, exe.with_name("meridian-cli.exe")):
+        if not program.is_file():
+            sys.exit(f"{program} is missing. cargo build --release builds both programs.")
+        if re.search(rb"[A-Za-z]:[\\/]Users[\\/]", program.read_bytes(), re.I):
+            sys.exit(f"{program.name} contains a home folder path. Build it with "
+                     'RUSTFLAGS="--remap-path-prefix <home>\\.cargo=cargo".')
+    version = json.loads((REPO / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"]
+    outdir.mkdir(parents=True, exist_ok=True)
     if commit:
-        label = f"-INTERNAL-TEST-{commit}"
+        top = "Meridian INTERNAL TEST"
         rules = json.loads((ASSETS / "kit4" / "fair" / "switches.json").read_text("utf-8"))["rules"]
         note = INTERNAL_NOTE.format(version=version, commit=commit, rules=rules, source=VIRAGE_SOURCE)
-        entries += [(note.replace("\n", "\r\n").encode(), f"{top}/INTERNAL-TEST.txt"),
-                    (checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA), f"{top}/source/{VIRAGE_SOURCE}")]
-    outdir.mkdir(parents=True, exist_ok=True)
-    target = outdir / f"Dora-Bench-{version}{label}-win-x64.zip"
-    write_zip(target, entries)
-    print("sha256", hashlib.sha256(target.read_bytes()).hexdigest())
-    if commit:
-        return
-    print("attach to the release too:", checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA))
+        zips = {f"Meridian-{version}-INTERNAL-TEST-{commit}-win-x64.zip": program_files(exe, top) + [
+            (note.replace("\n", "\r\n").encode(), f"{top}/INTERNAL-TEST.txt"),
+            (checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA), f"{top}/source/{VIRAGE_SOURCE}")]}
+    else:
+        zips = {f"Meridian-{version}-win-x64.zip": program_files(exe, "Meridian"),
+                f"Meridian-{version}-update-win-x64.zip": program_files(exe, UPDATE_FOLDER, old_name=True)}
+    for name, entries in zips.items():
+        write_zip(outdir / name, entries)
+        print("sha256", hashlib.sha256((outdir / name).read_bytes()).hexdigest())
+    if not commit:
+        print("attach to the release too:", checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA))
 
 
 def build_manifest(zip_path, sig_path, outdir, notes=""):
     version = json.loads((REPO / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"]
+    with zipfile.ZipFile(zip_path) as archive:
+        names = archive.namelist()
+    if f"{UPDATE_FOLDER}/Dora-Bench.exe" not in names or not all(name.startswith(f"{UPDATE_FOLDER}/") for name in names):
+        sys.exit(f"{zip_path.name} is not the update zip. Copies up to v0.2.0-rc3a would refuse it.")
     signature = sig_path.read_text("utf-8").strip()
     if not signature:
         sys.exit(f"{sig_path} is empty")
     tag = f"v{version}"
-    url = f"https://github.com/ERROR890/bench-rs/releases/download/{tag}/{zip_path.name}"
+    url = f"https://github.com/ERROR890/meridian/releases/download/{tag}/{zip_path.name}"
     manifest = {
         "version": version,
-        "notes": notes or f"Dora Bench {version}",
+        "notes": notes or f"Meridian {version}",
         "pub_date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "platforms": {"windows-x86_64": {"signature": signature, "url": url}},
     }

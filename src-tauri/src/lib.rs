@@ -93,15 +93,22 @@ struct FinishedRun {
     kit_reason: Option<String>,
 }
 
-/// The user's local data folder. It stays the same when Dora runs elevated under another account.
+/// The user's local data folder. It stays the same when Meridian runs elevated under another account.
 fn local_app_data() -> Option<PathBuf> {
     session_user::behind_elevation().map(|user| user.local_app_data.clone())
         .or_else(|| std::env::var("LOCALAPPDATA").ok().map(PathBuf::from))
 }
 
+/// Meridian was called Dora Bench, and `Benchmark Studio` before that. Who used it then keeps that folder, with the
+/// settings, kits and results in it: the settings name kit folders by their full path, so nothing is moved or copied.
+fn own_folder(local: &Path, legacy: &str) -> PathBuf {
+    let (new, old) = (local.join("Meridian"), local.join(legacy));
+    if old.is_dir() && !new.join("projects.json").is_file() { old } else { new }
+}
+
 fn app_data_dir() -> PathBuf {
     if let Some(local) = local_app_data() {
-        return local.join("Benchmark Studio");
+        return own_folder(&local, "Benchmark Studio");
     }
     if let Ok(home) = std::env::var("HOME") {
         return PathBuf::from(home).join(".local/share/benchmark-studio");
@@ -193,7 +200,7 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
         ("nova-blue.json", json!({
             "id": "nova-blue",
             "name": "Nova Blue",
-            "author": "Bench Studio",
+            "author": "Meridian",
             "vars": {
                 "--bg-base": "#040B18",
                 "--bg-panel": "rgba(10, 14, 24, 0.58)",
@@ -212,7 +219,7 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
         ("blue-pink.json", json!({
             "id": "blue-pink",
             "name": "Blue Pink",
-            "author": "Bench Studio",
+            "author": "Meridian",
             "vars": {
                 "--bg-base": "#0D061B",
                 "--bg-panel": "rgba(10, 14, 24, 0.58)",
@@ -231,7 +238,7 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
         ("amber-vibe.json", json!({
             "id": "amber-vibe",
             "name": "Amber Vibe",
-            "author": "Bench Studio",
+            "author": "Meridian",
             "vars": {
                 "--bg-base": "#160814",
                 "--bg-panel": "rgba(10, 14, 24, 0.58)",
@@ -367,11 +374,11 @@ fn kit_label(value: &str) -> String {
     }
 }
 
-/// Set once the builds of an older Dora were switched to freecam.
+/// Set once the builds of an older Meridian were switched to freecam.
 const QUEUE_ON_FREECAM: &str = "queue_on_freecam";
 
 /// On launch every project that does not use the Alternate Kit moves to the freecam kit. Builds an older
-/// Dora queued move with it, once: a build queued for the Save-Game Kit after that stays there.
+/// Meridian queued move with it, once: a build queued for the Save-Game Kit after that stays there.
 fn select_freecam_on_launch(state: &mut Value) -> bool {
     if state.get(LOAD_ERROR).is_some() { return false; }
     let move_queue = state.get(QUEUE_ON_FREECAM).is_none();
@@ -537,7 +544,7 @@ fn append_nvidia_heap_args(args: &mut Vec<String>, nvidia_heap_mb: Option<u32>) 
 /// The NVIDIA shader heap profile a build runs with: an explicit configuration wins,
 /// and an unset profile defaults to 2048 MB on machines with an NVIDIA GPU. A
 /// default-sized shader heap can crash the NVIDIA driver (nvlddmkm Event 153) about
-/// 90 seconds into a run, which takes Dora down with it, so NVIDIA builds no longer
+/// 90 seconds into a run, which takes Meridian down with it, so NVIDIA builds no longer
 /// run unset.
 const NVIDIA_HEAP_DEFAULT_MB: u32 = 2048;
 
@@ -554,7 +561,7 @@ fn effective_nvidia_heap_mb(configured: Option<u32>, nvidia_gpu: bool) -> Option
     None
 }
 
-/// Puts the heap a build is set to into the driver before a run, when it is not active yet and Dora may.
+/// Puts the heap a build is set to into the driver before a run, when it is not active yet and Meridian may.
 /// Returns what is active then, or None without an NVIDIA GPU.
 fn ensure_nvidia_heap(configured: Option<u32>, exe: &Path) -> Option<Value> {
     if !nvidia_gpu_detected() { return None; }
@@ -624,7 +631,7 @@ fn runner_args_for_build(slug: &str, nvidia_heap_mb: Option<u32>) -> Vec<String>
     args
 }
 
-/// Set in a state that stands in for saved settings Dora could not read. Such a state is never saved.
+/// Set in a state that stands in for saved settings Meridian could not read. Such a state is never saved.
 const LOAD_ERROR: &str = "load_error";
 
 fn read_state() -> Value {
@@ -678,9 +685,9 @@ fn read_state_from(path: &Path) -> Value {
 fn settings_blocked_message(path: &Path, err: &std::io::Error) -> String {
     let folder = path.parent().unwrap_or(path);
     if err.kind() == std::io::ErrorKind::PermissionDenied {
-        format!("STOP: cannot write to {} (needed for Dora's saved settings): {}. Your saved settings were not changed. Click Fix Permissions (Admin), then try again.", display_path(folder), err)
+        format!("STOP: cannot write to {} (needed for Meridian's saved settings): {}. Your saved settings were not changed. Click Fix Permissions (Admin), then try again.", display_path(folder), err)
     } else {
-        format!("Dora could not use its saved settings in {}: {}. They were not changed.", display_path(path), err)
+        format!("Meridian could not use its saved settings in {}: {}. They were not changed.", display_path(path), err)
     }
 }
 
@@ -729,7 +736,7 @@ fn active_project<'a>(state: &'a Value) -> &'a Value {
 }
 
 /// The kit folder of a project. With no root set (the default Standard Kit), this is the
-/// kit4 folder shipped next to bench-studio.exe in the release zip, used in place.
+/// kit4 folder shipped next to Meridian.exe in the release zip, used in place.
 fn project_root(project: &Value) -> PathBuf {
     let root = project.get("root").and_then(|v| v.as_str()).unwrap_or("");
     if root.trim().is_empty() {
@@ -757,14 +764,14 @@ const RUN_GUARD_INTERVAL: Duration = Duration::from_secs(15);
 const RUN_GUARD_MAX_HOURS: u64 = 72;
 const BLOCKED_BUILD_REPO: &str = "https://github.com/imtaneax/victory-rtx3050-4gb";
 const BLOCKED_BUILD_ID: &str = "victory-rtx3050-4gb";
-const BLOCKED_BUILD_REASON: &str = "Dora does not run VIctory-RTX3050-4gb. Its shader preparation never ends: in one test it wrote 1.6 TB in 23 minutes, until the drive was full. Dora will allow it again when its author has fixed that.";
+const BLOCKED_BUILD_REASON: &str = "Meridian does not run VIctory-RTX3050-4gb. Its shader preparation never ends: in one test it wrote 1.6 TB in 23 minutes, until the drive was full. Meridian will allow it again when its author has fixed that.";
 /// One spelling for the addresses of a repository, to compare them.
 fn repo_key(address: &str) -> String {
     let key = address.trim().trim_end_matches('/').to_ascii_lowercase();
     key.strip_suffix(".git").map(str::to_owned).unwrap_or(key)
 }
 
-/// Why Dora refuses this build, for the one build that is known to fill the drive.
+/// Why Meridian refuses this build, for the one build that is known to fill the drive.
 fn blocked_build_reason(slug: &str, name: &str, source: &str) -> Option<String> {
     let known_name = [slug, name].iter().any(|text| text.to_ascii_lowercase().contains(BLOCKED_BUILD_ID));
     (known_name || repo_key(source) == BLOCKED_BUILD_REPO).then(|| BLOCKED_BUILD_REASON.to_owned())
@@ -853,13 +860,13 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
     }).or_else(embedded_assets_root)
 }
 
-/// Both kits compiled into the exe, so a downloaded Dora works without an
+/// Both kits compiled into the exe, so a downloaded Meridian works without an
 /// assets folder next to it: activity-bench-kit.zip is kit 4 (Standard Kit), kit3.zip is
 /// kit 3 (Alternate Kit).
 const EMBEDDED_KIT_ZIP: &[u8] = include_bytes!("../../assets/activity-bench-kit.zip");
 const EMBEDDED_KIT3_ZIP: &[u8] = include_bytes!("../../assets/kit3.zip");
 
-/// Unpacks the embedded kits once per Dora version into
+/// Unpacks the embedded kits once per Meridian version into
 /// `<app data>\bundled-assets\<zip hash>` (activity-bench-kit.zip,
 /// kit4\ and kit3\) and returns that folder. A `.complete` file marks a finished unpack,
 /// so an interrupted one is redone. Used only when no assets folder is found on disk.
@@ -1028,7 +1035,7 @@ fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_
     let nearly_full = roots.iter().find_map(|root| {
         let free = free_disk_bytes(root)? as f64 / GB;
         (free < min_free_gb).then(|| format!(
-            "Run stopped: only {free:.1} GB is free on the drive with {}. Dora keeps at least {min_free_gb:.0} GB free.",
+            "Run stopped: only {free:.1} GB is free on the drive with {}. Meridian keeps at least {min_free_gb:.0} GB free.",
             display_path(root)
         ))
     });
@@ -1042,7 +1049,7 @@ fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_
 }
 
 /// PowerShell that ends the programs in `roots` that started in the last `seconds`. Programs that were already
-/// open stay open, and so does Dora. A program started through a short folder name reports that name, so
+/// open stay open, and so does Meridian. A program started through a short folder name reports that name, so
 /// `GetFullPath` expands it.
 fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
     let folders: Vec<String> = roots.iter()
@@ -1061,7 +1068,7 @@ fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
 /// Ends what is left of a run: tells the kit to stop, then closes the programs the run started.
 async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf], run_time: Duration) {
     if !stop_root.as_os_str().is_empty() {
-        let _ = fs::write(stop_root.join("STOP"), "Run stopped by Dora Bench disk guard\n");
+        let _ = fs::write(stop_root.join("STOP"), "Run stopped by Meridian disk guard\n");
     }
     let script = stop_programs_script(roots, run_time.as_secs() + 5);
     let _ = no_window_async(&mut tokio::process::Command::new("powershell"))
@@ -1265,7 +1272,7 @@ fn sync_kit_config(src: &Path, dst: &Path) -> Result<(), String> {
     fs::write(dst, merged).map_err(|e| format!("Could not write {}: {}", dst.display(), e))
 }
 
-/// Recreates a missing Standard Kit folder from the bundled kit 4. Only folders Dora owns
+/// Recreates a missing Standard Kit folder from the bundled kit 4. Only folders Meridian owns
 /// (under `<app data>\kits\`) are created; a missing linked kit elsewhere is left alone.
 /// Returns true when the folder was created and synced.
 fn ensure_standard_kit_root(root: &Path, assets: &Path) -> Result<bool, String> {
@@ -1349,7 +1356,7 @@ fn log_permission_reset_warning(message: impl AsRef<str>) {
     eprintln!("[permission-reset] Warning: {}", message.as_ref());
 }
 
-/// The account that must be able to write to the kit folders: the user's own, also when Dora runs under another one.
+/// The account that must be able to write to the kit folders: the user's own, also when Meridian runs under another one.
 fn current_user_account() -> Option<String> {
     session_user::behind_elevation().map(|user| user.account.clone()).or_else(own_account)
 }
@@ -1513,7 +1520,7 @@ fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
 fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     if let Some(path) = paths.iter().find(|path| !may_repair_permissions(path)) {
         return Err(format!(
-            "Dora does not change permissions on {}, because that would also change files that are not part of a kit. Choose another folder in Settings.",
+            "Meridian does not change permissions on {}, because that would also change files that are not part of a kit. Choose another folder in Settings.",
             display_path(path)
         ));
     }
@@ -1544,9 +1551,9 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-/// The user-owned results root Dora falls back to when a kit's own results folder is
-/// write-denied (os error 5): <LOCALAPPDATA>\DoraBench\results\<kit>-<hash>, one folder
-/// per kit so two kits never share results.
+/// The user-owned results root Meridian falls back to when a kit's own results folder is
+/// write-denied (os error 5): <LOCALAPPDATA>\Meridian\results\<kit>-<hash>, one folder
+/// per kit so two kits never share results. PCs with a `DoraBench` folder from before the new name keep that one.
 fn results_fallback_root(kit_root: &Path) -> PathBuf {
     let base_local = local_app_data()
         .unwrap_or_else(|| PathBuf::from("."));
@@ -1559,7 +1566,9 @@ fn results_fallback_root(kit_root: &Path) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(kit_root.to_string_lossy().to_ascii_lowercase().as_bytes());
     let digest = format!("{:x}", hasher.finalize());
-    base_local.join("DoraBench").join("results").join(format!("{}-{}", base, &digest[..8]))
+    let old = base_local.join("DoraBench");
+    let own = if old.is_dir() { old } else { base_local.join("Meridian") };
+    own.join("results").join(format!("{}-{}", base, &digest[..8]))
 }
 
 /// The fallback results root persisted for this project, when it still exists.
@@ -1625,7 +1634,7 @@ fn resolve_results_root(kit_root: &Path, project: &Value) -> (ResultsRoot, Vec<S
     }
 }
 
-/// Repairs kit folders a non-elevated Dora cannot write to (Access is denied, os error 5)
+/// Repairs kit folders a non-elevated Meridian cannot write to (Access is denied, os error 5)
 /// because an earlier elevated run created them: runs an elevated takeown and icacls
 /// reset, then re-probes every folder. With no `paths`, it covers the current project's
 /// kit roots. Returns per-folder results so the UI can show what is still blocked.
@@ -1689,8 +1698,8 @@ async fn allow_without_admin() -> Value {
         let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
             .stdin(std::process::Stdio::null()).output();
         let (ok, message) = match done.map(|out| out.status.code()) {
-            Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Dora can run benchmarks without administrator rights."),
-            Ok(Some(10)) => (true, "Your account already has this right. Sign out of Windows and back in if Dora still asks for administrator rights."),
+            Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Meridian can run benchmarks without administrator rights."),
+            Ok(Some(10)) => (true, "Your account already has this right. Sign out of Windows and back in if Meridian still asks for administrator rights."),
             Ok(Some(CANCELLED)) => (false, "The Windows prompt was not accepted, so nothing was changed."),
             _ => (false, "Windows could not add your account to the \"Performance Log Users\" group. Nothing was changed."),
         };
@@ -1698,7 +1707,7 @@ async fn allow_without_admin() -> Value {
     }).await.unwrap_or_else(|err| json!({"ok": false, "message": err.to_string()}))
 }
 
-/// Adds Dora's default to the variables a kit passes on to the game, unless the user set it.
+/// Adds Meridian's default to the variables a kit passes on to the game, unless the user set it.
 fn kit_extra_env(own: &str) -> String {
     const HEAP_OFFER: &str = "DARNER_NV_HEAP_OFFER";
     let mut settings: Vec<&str> = own.split(';').map(str::trim).filter(|setting| !setting.is_empty()).collect();
@@ -2220,7 +2229,7 @@ struct ResultZip {
     run_info: Value,
     build_info: Value,
     pc_info: Value,
-    /// GPU power limits and system model recorded by Dora when the run's ZIP was finalized.
+    /// GPU power limits and system model recorded by Meridian when the run's ZIP was finalized.
     hw_meta: Value,
     metrics: Vec<Value>,
     has_png: bool,
@@ -2947,7 +2956,7 @@ fn results_data(project: &Value) -> Value {
         let crashed = summary.get("crashed").and_then(|v| v.as_bool()).unwrap_or(false);
         let gate_overall = data.gate.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let held = data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool());
-        // The file's own retry metadata wins; a Standard Kit heap retry Dora recorded in
+        // The file's own retry metadata wins; a Standard Kit heap retry Meridian recorded in
         // the project state fills the fields the results files never carry.
         let mut retry = data.retry_metadata();
         retry.merge(stored_heap_retry(project, &p));
@@ -2969,7 +2978,7 @@ fn results_data(project: &Value) -> Value {
         if seen_runs.insert(run_id.clone()) {
             let mut entry = result_run_entry(&run_id, &p, &data, &row);
             // result_run_entry recomputes retry metadata from the result files only; carry
-            // the merged view (a Dora-recorded Standard Kit heap retry included) into it.
+            // the merged view (a Meridian-recorded Standard Kit heap retry included) into it.
             entry["heap_retry_used"] = json!(retry.heap_retry_used.unwrap_or(false));
             entry["applied_nvidia_heap_mb"] = json!(retry.applied_nvidia_heap_mb);
             entry["initial_exit_code"] = json!(retry.initial_exit_code);
@@ -3012,7 +3021,7 @@ fn results_data(project: &Value) -> Value {
 }
 
 /// Failed runs of both save-game kits, newest first: the Alternate Kit keeps a folder for each, the Save-Game Kit's
-/// are the ones Dora recorded.
+/// are the ones Meridian recorded.
 fn failed_runs(project: &Value) -> Vec<Value> {
     let mut rows: Vec<Value> = project.get("failed_kit_runs").and_then(|v| v.as_array()).into_iter().flatten().rev().map(|run| json!({
         "name": format!("{} {}", json_text(run.get("build")), json_text(run.get("date"))),
@@ -3234,7 +3243,7 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
     }
     json!({
         "project": {
-            "name": project.get("name").and_then(|v| v.as_str()).unwrap_or("Bench Studio"),
+            "name": project.get("name").and_then(|v| v.as_str()).unwrap_or("Meridian"),
             "root": project.get("root").and_then(|v| v.as_str()).unwrap_or(""),
             "mode": project.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
             "testKit": test_kit,
@@ -3272,7 +3281,7 @@ fn presentmon_problem(project: &Value) -> Option<String> {
 }
 
 fn presentmon_file_problem(file: &Path) -> Option<String> {
-    let fix = "Antivirus software may have removed it. Unzip the Dora Bench download again to a new folder, then restart Dora.";
+    let fix = "Antivirus software may have removed it. Unzip the Meridian download again to a new folder, then restart Meridian.";
     if !file.is_file() {
         return Some(format!("PresentMon is missing: {}. {}", display_path(file), fix));
     }
@@ -3289,7 +3298,7 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
 fn capture_problem(project: &Value, may_record_frames: bool) -> Option<String> {
     if allow_no_etw(project) { return None; }
     if !may_record_frames {
-        return Some("Dora Bench cannot record frame times without administrator rights. Close Dora, right-click Dora-Bench.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.".to_string());
+        return Some("Meridian cannot record frame times without administrator rights. Close Meridian, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.".to_string());
     }
     presentmon_problem(project)
 }
@@ -3312,7 +3321,7 @@ fn live_elsewhere(run: &Value) -> Value {
         "elapsed": run["started_unix"].as_u64().map_or(0, |start| run_record::unix_now().saturating_sub(start)) as f64,
         "scene": run["scene"].as_str().unwrap_or("-"), "retry": "", "frametime": "-", "draws": "-",
         "fps": run["live_fps"].as_f64().map_or("-".to_string(), |fps| format!("{:.1}", fps)), "vram": "-",
-        "label": console.map_or("Another Dora window".to_string(), |console| format!("Freecam {}", console.label())),
+        "label": console.map_or("Another Meridian window".to_string(), |console| format!("Freecam {}", console.label())),
     })
 }
 
@@ -3723,7 +3732,7 @@ fn delete_build(slug: String) -> Result<Value, String> {
         return Ok(json!({"ok": false, "message": format!("There is no build named {slug} in this project.")}));
     }
     write_state(&st)?;
-    Ok(json!({"ok": true, "message": format!("Removed from Dora: {}. Its files stay on this PC.", name)}))
+    Ok(json!({"ok": true, "message": format!("Removed from Meridian: {}. Its files stay on this PC.", name)}))
 }
 
 /// Removes the builds `is_it` picks from a kit's catalog. Comments and all other lines stay as they are.
@@ -4480,7 +4489,7 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
 
 /// Refreshes an old kit's scripts\setup.ps1 and scripts\run_bench.ps1 from the bundled
 /// kit scripts. Linked kit folders are not synced like the Alternate Kit tree, so a kit
-/// set up with an older Dora keeps its original scripts forever: a victory-only scanner
+/// set up with an older Meridian keeps its original scripts forever: a victory-only scanner
 /// then skips builds the current kit runs fine (for example Dagorhir or funk-larp). The
 /// refresh only replaces a script that predates the current one, judged by a marker the
 /// current script carries, backs the old copy up first and logs what it did. A missing
@@ -4539,15 +4548,15 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &
 
 fn standard_setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: &[String]) -> String {
     if root.as_os_str().is_empty() {
-        return "Save-Game Kit (kit4) folder not found. Unzip the whole Dora Bench release and keep the kit4 folder next to the Dora Bench exe".to_string();
+        return "Save-Game Kit (kit4) folder not found. Unzip the whole Meridian release and keep the kit4 folder next to the Meridian exe".to_string();
     }
     let mut message = format!("Save-Game Kit (kit4) setup.ps1 was not found in {}", root.display());
     if !write_errors.is_empty() {
         message.push_str(&format!(". {}", write_errors.join(". ")));
     } else if assets_root.is_none() {
-        message.push_str(". The bundled kit assets were not found, so the kit could not be restored. Check the [assets] lines in the Dora log");
+        message.push_str(". The bundled kit assets were not found, so the kit could not be restored. Check the [assets] lines in the Meridian log");
     } else if !root.is_dir() {
-        message.push_str(". The folder does not exist and is not under the Dora kits folder, so it was not recreated");
+        message.push_str(". The folder does not exist and is not under the Meridian kits folder, so it was not recreated");
     } else if !assets_root.map(|a| a.join(STANDARD_KIT_DIR).join("scripts").join("setup.ps1").is_file()).unwrap_or(false) {
         message.push_str(". The bundled kit 4 has no scripts\\setup.ps1 to restore it from");
     }
@@ -4747,7 +4756,7 @@ fn probe_folder_writable(path: &Path, what: &str) -> Result<PathBuf, String> {
 
 /// Pre-flight write-permission checks before the first write of a Standard Kit run or
 /// before runner.json writes. The Alternate Kit checks these folders inside its
-/// run_bench.ps1; the Standard Kit's runner is user-supplied, so Dora checks them here.
+/// run_bench.ps1; the Standard Kit's runner is user-supplied, so Meridian checks them here.
 /// `wants` pairs each probed path with what it is needed for, for the error message.
 fn check_folders_writable(wants: &[(&'static str, PathBuf)]) -> Result<(), String> {
     check_folders_writable_detailed(wants).map_err(|blocked| blocked_stop_message(&blocked))
@@ -4779,7 +4788,7 @@ fn blocked_stop_message(blocked: &[BlockedFolder]) -> String {
         listed.join("; ")
     );
     if blocked.iter().any(|blocked| blocked.permission_denied) {
-        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: Dora runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it. You do not need to run Dora itself as administrator.");
+        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: Meridian runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it. You do not need to run Meridian itself as administrator.");
     }
     text
 }
@@ -4848,7 +4857,7 @@ fn record_heap_retry_metadata(zip_path: Option<&Path>, initial_exit_code: i32) {
     let _ = write_state(&st);
 }
 
-/// Retry metadata Dora recorded for this import path in the project state, for results
+/// Retry metadata Meridian recorded for this import path in the project state, for results
 /// whose own files do not carry heap retry fields. Empty when no retry was recorded.
 fn stored_heap_retry(project: &Value, path: &Path) -> RunRetryMetadata {
     let key = display_path(path).to_ascii_lowercase();
@@ -4874,7 +4883,7 @@ fn hide_powershell_console(cmd: &mut tokio::process::Command) {
 #[cfg(not(windows))]
 fn hide_powershell_console(_cmd: &mut tokio::process::Command) {}
 
-// Dora is a windowed program, so every console program it starts (tasklist, taskkill, powershell, cmd, curl,
+// Meridian is a windowed program, so every console program it starts (tasklist, taskkill, powershell, cmd, curl,
 // nvidia-smi) opens a console window of its own unless it is started with CREATE_NO_WINDOW. The UI polls
 // get_live_status once a second during a run, and its tasklist check flashed a window each time.
 #[cfg(windows)]
@@ -5091,7 +5100,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     } else {
         let root = standard_root.clone();
         reset_kit_permissions(&kit_permission_reset_paths(false, &root));
-        // Pre-flight write checks, before the runner or Dora's runner.json update writes
+        // Pre-flight write checks, before the runner or Meridian's runner.json update writes
         // anything: this build's folder in the kit (runner.json and the play scripts are
         // read and rewritten around the run). The results folder is handled below so an
         // Access is denied (os error 5) results folder falls back instead of blocking.
@@ -5185,8 +5194,8 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     })
 }
 
-/// Why the kit would stop at once with "Game not found", in words that say where to fix it in Dora.
-/// Without a path from Dora the kit uses the one in its own config.ps1. Kits that name no game there are left alone.
+/// Why the kit would stop at once with "Game not found", in words that say where to fix it in Meridian.
+/// Without a path from Meridian the kit uses the one in its own config.ps1. Kits that name no game there are left alone.
 fn game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
     let config = fs::read(kit_root.join("config.ps1")).ok()?;
     let config = String::from_utf8_lossy(&config);
@@ -5224,7 +5233,7 @@ fn refuse_gui_launcher(exe_path: &str) -> Result<(), String> {
     Err(format!("{} is a GUI launcher, not the game engine. Set the build's exe to the engine executable.{}", file_name, hint))
 }
 
-/// Drops family variables inherited from Dora's own environment, then tells the kit
+/// Drops family variables inherited from Meridian's own environment, then tells the kit
 /// which family the build belongs to.
 fn apply_family_env(cmd: &mut tokio::process::Command, family: &str) {
     family::clear_family_env_tokio(cmd);
@@ -5432,7 +5441,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     let child_pid = child.id().map(|p| p.to_string()).unwrap_or_default();
     let memguard_reason = Arc::new(Mutex::new(None::<String>));
     // A kit with its own memory watchdog (scripts\memguard.ps1, limits in fair\memory.json) decides
-    // alone: its stop marks the console "ran out of memory" in the results, so Dora's guard stays off.
+    // alone: its stop marks the console "ran out of memory" in the results, so Meridian's guard stays off.
     let kit_has_watchdog = kit_has_memory_watchdog(&prepared.guard_stop_root);
     let memguard = child.id().filter(|_| !prepared.game_names.is_empty() && !kit_has_watchdog).map(|root_pid| {
         let app_mg = app_handle.clone();
@@ -6032,7 +6041,7 @@ fn may_start(job_pid: Option<u32>, build_active: bool) -> Result<(), &'static st
 
 /// Spawns a kit run while holding `build_active` through the check, spawn and pid store.
 fn spawn_run_under_lock(build_active: &Arc<Mutex<bool>>, job_pid: &Arc<Mutex<Option<u32>>>, command: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
-    let active = build_active.lock().map_err(|_| "Dora's run state is broken. Restart Dora.".to_string())?;
+    let active = build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
     let running = job_pid.lock().ok().and_then(|pid| *pid);
     may_start(running, *active).map_err(|message| message.to_string())?;
     let child = command.spawn().map_err(|err| format!("Failed to start run: {}", err))?;
@@ -6351,7 +6360,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
 
 
 /// Brings a Standard Kit setup.ps1's source-fetch step up to the Alternate Kit's clone
-/// safety before Dora ports it into `.dora-build-<slug>.ps1`: clone into
+/// safety before Meridian ports it into `.dora-build-<slug>.ps1`: clone into
 /// `<build>-src.tmp`, remove a stale temp clone, rename into place only after
 /// `git clone` exits 0, rename an invalid `<build>-src` to `<build>-src.broken-<stamp>`
 /// instead of failing, and warn when the kit path is under OneDrive. Anchor based and
@@ -6583,7 +6592,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     }
     let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
     // Clone safety comes from the Alternate Kit's setup.ps1; the Standard Kit's own
-    // setup.ps1 gets the same fixes applied while Dora ports it into the build script.
+    // setup.ps1 gets the same fixes applied while Meridian ports it into the build script.
     let effective_setup_source = patch_setup_source_safety(&effective_setup_source);
     let script_body = match setup_script::unattended(&effective_setup_source, has_viper) {
         Ok(text) => text,
@@ -6975,7 +6984,7 @@ pub fn run() {
             updater::install_app_update,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Bench Studio");
+        .expect("error while running Meridian");
 }
 
 #[cfg(test)]
@@ -7102,7 +7111,7 @@ mod tests {
         let read_line = &ported[at..at + ported[at..].find("\n}").unwrap()];
         assert!(read_line.contains("if ($p -match 'Press Enter to use .+, or type another folder') { return '' }"), "{}", read_line);
         assert!(read_line.contains("(Continue|Use it) anyway"), "a work folder with a space is the user's choice: {}", read_line);
-        assert!(read_line.contains("throw \"Setup asked something Dora Bench can't answer: $p"));
+        assert!(read_line.contains("throw \"Setup asked something Meridian can't answer: $p"));
     }
 
     #[test]
@@ -7163,7 +7172,7 @@ mod tests {
     #[test]
     fn kit4_next_to_the_exe_is_used_in_place() {
         let tmp = TestDir::new("kit4-in-place");
-        let release = tmp.path().join("Dora Bench");
+        let release = tmp.path().join("Meridian");
         assert!(standard_kit_in(&release).is_none());
         let kit = release.join("kit4");
         fs::create_dir_all(kit.join("scripts")).unwrap();
@@ -7176,7 +7185,7 @@ mod tests {
         assert_eq!(fs::read_to_string(kit.join("scripts").join("setup.ps1")).unwrap(), "# setup\n");
 
         let message = standard_setup_missing_message(Path::new(""), None, &[]);
-        assert!(message.contains("kit4 folder next to the Dora Bench exe"));
+        assert!(message.contains("kit4 folder next to the Meridian exe"));
     }
 
     #[test]
@@ -7193,7 +7202,7 @@ mod tests {
             fs::read(repo_assets().join(STANDARD_KIT_DIR).join("scripts/setup.ps1")).unwrap());
         // An existing folder is left to the normal sync.
         assert!(!ensure_standard_kit_root_in(&root, &repo_assets(), &kits_base).unwrap());
-        // A missing folder outside Dora's kits folder (a linked kit) is never created.
+        // A missing folder outside Meridian's kits folder (a linked kit) is never created.
         let linked = tmp.path().join("elsewhere").join("my-kit");
         assert!(!ensure_standard_kit_root_in(&linked, &repo_assets(), &kits_base).unwrap());
         assert!(!linked.exists());
@@ -7285,7 +7294,7 @@ mod tests {
         fs::write(kit.join("fair").join("memory.json"), "{}").unwrap();
         assert!(kit_has_memory_watchdog(&kit));
         assert!(kit_has_memory_watchdog(&repo_assets().join(STANDARD_KIT_DIR)), "kit 4 brings its own watchdog");
-        assert!(!kit_has_memory_watchdog(&repo_assets().join(ALTERNATE_KIT_DIR)), "kit 3 has none, so Dora's guard runs");
+        assert!(!kit_has_memory_watchdog(&repo_assets().join(ALTERNATE_KIT_DIR)), "kit 3 has none, so Meridian's guard runs");
     }
 
     #[test]
@@ -7547,8 +7556,8 @@ mod tests {
     fn an_old_stop_file_does_not_end_the_next_run() {
         let tmp = TestDir::new("old-stop");
         assert_eq!(clear_old_stop(tmp.path()), Ok(None));
-        fs::write(tmp.path().join("STOP"), "Run stopped by Dora Bench disk guard\n").unwrap();
-        assert!(clear_old_stop(tmp.path()).unwrap().unwrap().contains("(Run stopped by Dora Bench disk guard)"));
+        fs::write(tmp.path().join("STOP"), "Run stopped by Meridian disk guard\n").unwrap();
+        assert!(clear_old_stop(tmp.path()).unwrap().unwrap().contains("(Run stopped by Meridian disk guard)"));
         assert!(!tmp.path().join("STOP").exists());
         fs::create_dir(tmp.path().join("STOP")).unwrap();
         assert!(clear_old_stop(tmp.path()).unwrap_err().starts_with("STOP: cannot write to "));
@@ -7751,6 +7760,21 @@ mod tests {
     }
 
     #[test]
+    fn a_data_folder_from_before_the_new_name_stays_in_use() {
+        let tmp = TestDir::new("own-folder");
+        let (new, old) = (tmp.path().join("Meridian"), tmp.path().join("Benchmark Studio"));
+        let own = || own_folder(tmp.path(), "Benchmark Studio");
+        assert_eq!(own(), new, "a new user");
+        fs::create_dir_all(&old).unwrap();
+        assert_eq!(own(), old);
+        // The results or run folder alone does not count as Meridian's own settings.
+        fs::create_dir_all(new.join("results")).unwrap();
+        assert_eq!(own(), old);
+        fs::write(new.join("projects.json"), "{}").unwrap();
+        assert_eq!(own(), new);
+    }
+
+    #[test]
     fn results_fallback_root_is_stable_per_kit_and_user_owned() {
         let kits = std::env::temp_dir().join("bench-studio-fallback-test").join("kits");
         let a = results_fallback_root(&kits.join("kit3"));
@@ -7758,8 +7782,9 @@ mod tests {
         assert_eq!(results_fallback_root(&kits.join("kit3")), a,
             "the same kit root must always map to the same fallback folder");
         assert_ne!(a, b, "two kits must not share a fallback results folder");
-        assert!(a.to_string_lossy().to_ascii_lowercase().contains(r"dorabench\results"),
-            "the fallback must live under the user-owned DoraBench results root: {}", a.display());
+        let place = a.to_string_lossy().to_ascii_lowercase();
+        assert!(place.contains(r"dorabench\results") || place.contains(r"meridian\results"),
+            "the fallback must live under the user-owned results root: {}", a.display());
         assert!(a.to_string_lossy().contains("kit3") || a.to_string_lossy().contains("kit3-"),
             "the kit name should appear in the fallback folder: {}", a.display());
     }
@@ -7990,7 +8015,7 @@ mod tests {
         let zip_path = tmp.path().join("fairbench_style.zip");
         write_fairbench_style_zip(&zip_path, false);
         let zip_text = zip_path.to_string_lossy().to_string();
-        // Dora recorded the 2048 MB auto-retry for this run's ZIP; the results files
+        // Meridian recorded the 2048 MB auto-retry for this run's ZIP; the results files
         // themselves carry no heap retry fields.
         let project = json!({
             "imports": [zip_text],
