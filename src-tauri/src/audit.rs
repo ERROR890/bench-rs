@@ -297,8 +297,8 @@ fn parse_num(s: &str) -> Option<f64> {
 
 /// Does a readback value satisfy an expected value? Exact strings match; other
 /// values match numerically within 1e-4. frame_rate also accepts the launch
-/// cap plus 60 and 120, desired_fps accepts the cap plus 60, and sync_interval
-/// accepts 0 or 1.
+/// cap plus 60 and 120, and desired_fps accepts the cap plus 60. The kits check
+/// sync_interval the same way: exactly the profile's 1, so with vertical sync.
 fn value_ok(key: &str, expected: &str, actual: &str, fps_cap: u32) -> bool {
     if expected == actual {
         return true;
@@ -314,7 +314,6 @@ fn value_ok(key: &str, expected: &str, actual: &str, fps_cap: u32) -> bool {
     match key {
         "frame_rate" => a == cap || a == 60.0 || a == 120.0,
         "desired_fps" => a == cap || a == 60.0,
-        "sync_interval" => a == 0.0 || a == 1.0,
         _ => false,
     }
 }
@@ -2452,10 +2451,10 @@ structures_mb=800.5\n";
     #[test]
     fn parity_numeric_tolerance_and_special_keys() {
         // frame_rate accepts the launch cap, desired_fps the cap plus 60,
-        // and sync_interval 0 or 1, all within one readback.
+        // all within one readback. sync_interval has to be the profile's own.
         let m = MEASURED_OK.replace(
             "frame_rate=60",
-            "frame_rate=60 desired_fps=60 sync_interval=0",
+            "frame_rate=60 desired_fps=60 sync_interval=1",
         );
         let expect = BTreeMap::from([
             ("frame_rate".to_string(), "144".to_string()),
@@ -2465,6 +2464,11 @@ structures_mb=800.5\n";
         let a = audit(&expect_input(COLD_OK, &m, &expect));
         assert!(a.findings.is_empty(), "first finding was {:?}", a.findings.first());
         assert_eq!(a.parity.status, GateStatus::Pass);
+        for refused in ["0", "2"] {
+            let wrong = m.replace("sync_interval=1", &format!("sync_interval={refused}"));
+            let a = audit(&expect_input(COLD_OK, &wrong, &expect));
+            assert_eq!((a.parity.status, a.findings.len()), (GateStatus::Fail, 1), "sync_interval was {refused}");
+        }
     }
 
     #[test]

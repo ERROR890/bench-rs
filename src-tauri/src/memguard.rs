@@ -248,18 +248,37 @@ fn terminate_pid(_pid: u32) -> bool {
     false
 }
 
-/// Presenter process of ReVIve builds: victory.exe starts ReVIve.exe, which renders the frames and
-/// can be restarted with a new pid. Matching is by name below the run's root, so builds that never
-/// start one are unaffected, and a restarted one is found again on the next snapshot.
-pub const REVIVE_EXE: &str = "ReVIve.exe";
+/// The game a kit is benching, from its `memguard.pid` ("pid name", written by scripts\bench.ps1). It can have
+/// another name than the build's exe, which may only be its launcher. The name has to match too, so a pid that
+/// Windows gave out again is left alone. The same rule as kit 4's scripts\memguard.ps1.
+fn recorded_game(text: &str, snapshot: &[ProcInfo]) -> Option<u32> {
+    let (pid, name) = text.lines().next()?.trim().split_once(' ')?;
+    let pid: u32 = pid.parse().ok()?;
+    snapshot.iter().any(|proc_info| proc_info.pid == pid && normalize_exe_name(&proc_info.name) == normalize_exe_name(name))
+        .then_some(pid)
+}
 
-/// The run's game names plus `REVIVE_EXE`, without duplicates (names compare case-insensitively).
-pub fn with_presenter_names(mut game_names: Vec<String>) -> Vec<String> {
-    let revive = normalize_exe_name(REVIVE_EXE);
-    if !game_names.iter().any(|name| normalize_exe_name(name) == revive) {
-        game_names.push(REVIVE_EXE.to_string());
+/// What to stop: the run's named programs with everything they started, and the recorded game with everything
+/// it started, deepest first.
+fn game_targets(snapshot: &[ProcInfo], root_pid: u32, game_names: &[String], recorded: Option<u32>) -> Vec<u32> {
+    let mut targets = tree_targets(snapshot, root_pid, game_names);
+    let mut game: Vec<u32> = recorded.into_iter().collect();
+    let mut next = 0;
+    while next < game.len() {
+        let parent = game[next];
+        for proc_info in snapshot.iter().filter(|proc_info| proc_info.parent_pid == parent) {
+            if proc_info.pid != root_pid && !game.contains(&proc_info.pid) {
+                game.push(proc_info.pid);
+            }
+        }
+        next += 1;
     }
-    game_names
+    for pid in game {
+        if !targets.contains(&pid) {
+            targets.insert(0, pid);
+        }
+    }
+    targets
 }
 
 fn normalize_exe_name(name: &str) -> String {
@@ -436,6 +455,7 @@ impl MemGuardHandle {
 pub fn start(
     root_pid: u32,
     game_names: Vec<String>,
+    pid_file: Option<PathBuf>,
     report_dir: PathBuf,
     cfg: MemGuardConfig,
     on_trip: impl Fn(&MemGuardReport) + Send + 'static,
@@ -444,7 +464,6 @@ pub fn start(
         return MemGuardHandle::inert();
     }
 
-    let game_names = with_presenter_names(game_names);
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let join = thread::Builder::new()
         .name("memguard".to_string())
@@ -462,7 +481,9 @@ pub fn start(
                 if let Some((_, free_mb, commit_left_mb)) = memory_mb() {
                     let now_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     if let Some(reason) = decider.observe(free_mb, commit_left_mb, now_ms) {
-                        let targets = tree_targets(&snapshot, root_pid, &game_names);
+                        let recorded = pid_file.as_ref().and_then(|path| fs::read_to_string(path).ok())
+                            .and_then(|text| recorded_game(&text, &snapshot));
+                        let targets = game_targets(&snapshot, root_pid, &game_names, recorded);
                         if targets.is_empty() {
                             // No game process in the tree yet (for example still building):
                             // keep watching instead of reporting a trip with nothing to stop.
@@ -613,40 +634,38 @@ mod tests {
     }
 
     #[test]
-    fn presenter_name_is_added_once_case_insensitively() {
-        let names = with_presenter_names(vec!["victory.exe".to_string()]);
-        assert_eq!(names, vec!["victory.exe".to_string(), "ReVIve.exe".to_string()]);
-        let already = with_presenter_names(vec!["revive.EXE".to_string()]);
-        assert_eq!(already, vec!["revive.EXE".to_string()]);
+    fn whatever_a_launcher_starts_is_stopped_with_it() {
+        let names = vec!["launcher.exe".to_string()];
+        let mut snapshot = vec![
+            proc_info(100, 1, "powershell.exe"),
+            proc_info(200, 100, "launcher.exe"),
+            proc_info(300, 200, "any-name.exe"),
+            proc_info(310, 300, "shader-worker.exe"),
+        ];
+        assert_eq!(game_targets(&snapshot, 100, &names, None), vec![310, 300, 200]);
+        assert_eq!(game_targets(&snapshot, 100, &names, Some(300)), vec![310, 300, 200], "nothing twice");
+        // The launcher closed the game and started it again.
+        snapshot.truncate(2);
+        snapshot.push(proc_info(400, 200, "any-name.exe"));
+        assert_eq!(game_targets(&snapshot, 100, &names, None), vec![400, 200]);
     }
 
     #[test]
-    fn restarted_revive_is_targeted_by_its_new_pid() {
-        let names = with_presenter_names(vec!["dagorhir.exe".to_string()]);
-        // First ReVIve.exe (pid 300) under victory.exe, with a child of its own.
-        let first = vec![
+    fn the_recorded_game_is_stopped_by_pid_and_name() {
+        // Its launcher is gone, so it is no longer below the run.
+        let snapshot = vec![
             proc_info(100, 1, "powershell.exe"),
-            proc_info(200, 100, "victory.exe"),
-            proc_info(300, 200, "ReVIve.exe"),
+            proc_info(300, 250, "Any Name.exe"),
             proc_info(310, 300, "shader-worker.exe"),
+            proc_info(900, 1, "other.exe"),
         ];
-        assert_eq!(tree_targets(&first, 100, &names), vec![310, 300]);
-        // victory.exe closed it and started a new one (pid 400): only the new pid is targeted.
-        let restarted = vec![
-            proc_info(100, 1, "powershell.exe"),
-            proc_info(200, 100, "victory.exe"),
-            proc_info(400, 200, "revive.exe"),
-        ];
-        assert_eq!(tree_targets(&restarted, 100, &names), vec![400]);
-        // A build without ReVIve.exe keeps its old targets, and victory.exe itself is never a target here.
-        let plain = vec![
-            proc_info(100, 1, "powershell.exe"),
-            proc_info(200, 100, "dagorhir.exe"),
-        ];
-        assert_eq!(tree_targets(&plain, 100, &names), vec![200]);
-        // A ReVIve.exe outside the run's tree is left alone.
-        let outside = vec![proc_info(100, 1, "powershell.exe"), proc_info(900, 1, "ReVIve.exe")];
-        assert!(tree_targets(&outside, 100, &names).is_empty());
+        let names = vec!["launcher.exe".to_string()];
+        assert_eq!(recorded_game("300 Any Name\r\n", &snapshot), Some(300));
+        assert_eq!(game_targets(&snapshot, 100, &names, Some(300)), vec![310, 300]);
+        for text in ["", "300", "300 other", "900 Any Name", "x Any Name", "301 Any Name"] {
+            assert_eq!(recorded_game(text, &snapshot), None, "text was {text:?}");
+        }
+        assert!(game_targets(&snapshot, 100, &names, None).is_empty());
     }
 
     #[test]

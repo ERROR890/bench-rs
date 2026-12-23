@@ -23,6 +23,8 @@ has a new entry, `"rules": "2026-12-23-uniform"`. Don't rank them together with 
 - **Log check:** a line that only says the card has 16-bit operations is no shortcut. Harmless wording (`harmless` in
   `fair\cuts.json`) is skipped word for word; the rest of its line is still checked.
 - **Memory watchdog:** it also stops a game that has another name than the program in the queue.
+- **Run code:** the box is now on the game's own window, also when a launcher started the game.
+- **`sync_interval`:** Dora's own check now asks for exactly 1, as the kits do.
 
 ## Kit 4 (19 Dec 2026)
 

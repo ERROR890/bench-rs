@@ -354,14 +354,18 @@ if (-not $p) {
 }
 $null = $p.Handle
 Write-Output "$Tag : pid $($p.Id)"
-# The memory watchdog (memguard.ps1) may stop this one: its pid and name, so a pid Windows gave out again is left alone.
-function Set-WatchedPid($g) { Set-Content (Join-Path $Kit 'memguard.pid') "$($g.Id) $($g.ProcessName)" -Encoding ascii }
-Set-WatchedPid $p
-# The run code (Start-Bench.ps1 -Code) on top of the game window, so every screenshot carries it.
+# The process the bench follows, at the start and each time that changes from a launcher to its game or back.
+# memguard.pid is for the memory watchdog (memguard.ps1): pid and name, so a pid Windows gave out again is left alone.
+# The run code (Start-Bench.ps1 -Code) is on top of that process's window, so every screenshot carries it.
 $ov = $null
-if ($env:BENCH_RUN_CODE) {
-    $ov = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\code_overlay.ps1`"", '-Code', $env:BENCH_RUN_CODE, '-GamePid', $p.Id -WindowStyle Hidden -PassThru
+function Stop-CodeOverlay { if ($script:ov -and -not $script:ov.HasExited) { Stop-Process -Id $script:ov.Id -Force -ErrorAction SilentlyContinue } }
+function Set-WatchedGame($g) {
+    Set-Content (Join-Path $Kit 'memguard.pid') "$($g.Id) $($g.ProcessName)" -Encoding ascii
+    if (-not $env:BENCH_RUN_CODE) { return }
+    Stop-CodeOverlay
+    $script:ov = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\code_overlay.ps1`"", '-Code', $env:BENCH_RUN_CODE, '-GamePid', $g.Id -WindowStyle Hidden -PassThru
 }
+Set-WatchedGame $p
 $rows = New-Object Collections.Generic.List[string]; $rows.Add('t,fps,draws')
 $mrows = New-Object Collections.Generic.List[string]; $mrows.Add('t,game_ws_mb,game_private_mb,system_commit_mb,free_ram_mb')
 $vrows = New-Object Collections.Generic.List[string]; $vrows.Add('t,used_mb,total_mb')
@@ -381,7 +385,7 @@ while ($true) {
         $msg = "  $watched pid $($p.Id) closed before the world (exit code $($p.ExitCode)); following its launcher pid $($stub.Id) $($stub.ProcessName) again"
         Write-Output $msg; Write-Host $msg
         $p = $stub; $watched = $p.ProcessName; $adopted = $false; $fallbackDone = $false; $lastOk = Get-Date
-        Set-WatchedPid $p
+        Set-WatchedGame $p
     }
     $t = ((Get-Date) - $start).TotalSeconds
     $fps, $draws = Title $p
@@ -393,7 +397,7 @@ while ($true) {
             $np = Resolve-WindowedGameProc $p.Id
             if ($np -and $np.Id -ne $p.Id) {
                 $oldPid = $p.Id; $oldName = $p.ProcessName
-                $stub = $p; $p = $np; $watched = $p.ProcessName; $null = $p.Handle; $adopted = $true; Set-WatchedPid $p
+                $stub = $p; $p = $np; $watched = $p.ProcessName; $null = $p.Handle; $adopted = $true; Set-WatchedGame $p
                 $msg = "  adopted window-owning game process pid $($p.Id) $($p.ProcessName) (launcher stub was pid $oldPid $oldName)"
                 Write-Output $msg; Write-Host $msg
             }
@@ -415,7 +419,7 @@ while ($true) {
                 }
                 if ($hit -and $hit.Id -ne $p.Id) {
                     $oldPid = $p.Id; $oldName = $p.ProcessName
-                    $stub = $p; $p = $hit; $watched = $p.ProcessName; $null = $p.Handle; $adopted = $true; Set-WatchedPid $p
+                    $stub = $p; $p = $hit; $watched = $p.ProcessName; $null = $p.Handle; $adopted = $true; Set-WatchedGame $p
                     $msg = "  WARNING: adopted pid $($p.Id) $($p.ProcessName) by title scan under $bd (launcher stub was pid $oldPid $oldName)"
                     Write-Output $msg; Write-Host $msg
                 }
@@ -478,7 +482,7 @@ if ($wDown) { Key 0x57 $false }
 if ($stub -and -not $stub.HasExited) { $null = Invoke-HiddenProcess -FilePath 'taskkill' -Arguments @('/PID', [string]$stub.Id, '/T', '/F') -TimeoutMs 5000 }
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; [void]$p.WaitForExit(15000) }
 if (-not $launcher.HasExited) { Stop-Process -Id $launcher.Id -Force -ErrorAction SilentlyContinue }
-if ($ov -and -not $ov.HasExited) { Stop-Process -Id $ov.Id -Force -ErrorAction SilentlyContinue }
+Stop-CodeOverlay
 if ($pm) { if (-not $pm.WaitForExit(15000)) { Stop-Process -Id $pm.Id -Force -ErrorAction SilentlyContinue } }
 $rows | Set-Content "$Out\$Tag.csv" -Encoding ascii
 $vrows | Set-Content "$Out\$Tag.vram.csv" -Encoding ascii

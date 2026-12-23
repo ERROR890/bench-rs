@@ -21,6 +21,9 @@ entry, `"rules": "2026-12-23-uniform"`. Don't rank them together with older resu
   math) is now forced to 0, like `FP16` and `NATIVE_FP16`, and the log check counts any of the three that is on.
 - **Log check:** a line that only says the card has 16-bit operations is no shortcut. Harmless wording (`harmless` in
   `fair\cuts.json`) is skipped word for word; the rest of its line is still checked.
+- **Memory watchdog** (Dora's own, for this kit): the bench now writes down which process is the game, in `memguard.pid`.
+- **Run code:** the box is now on the game's own window, also when a launcher started the game.
+- **`sync_interval`:** Dora's own check now asks for exactly 1, as the kits do.
 
 This folder is a clean copy of the canonical kit source tree with five targeted fixes.
 The goal: a bench run can never silently produce **no frame times** (the FrameView 0-byte bug) and can never

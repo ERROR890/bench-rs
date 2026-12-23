@@ -2,6 +2,8 @@
 
   python tools/package.py kits                    rebuild the kit zips compiled into the exe
   python tools/package.py release <exe> <outdir>  build the release zip and print its SHA-256
+  python tools/package.py internal <exe> <commit>
+                                                  build a tester zip in artifacts/, not for publishing
   python tools/package.py manifest <zip> <sig> <outdir> [notes]
                                                   write latest.json for the in-app updater
 
@@ -69,20 +71,41 @@ def build_kits():
         write_zip(ASSETS / name, [(path, f"{prefix}/{rel}") for path, rel in kit_files(kit)])
 
 
-def build_release(exe, outdir):
+INTERNAL_NOTE = """INTERNAL TEST BUILD. NOT A RELEASE. Please do not share or publish it.
+
+Dora Bench {version} with later changes, commit {commit} of https://github.com/ERROR890/bench-rs
+The app still shows v{version}.
+Bench rules: {rules}. Don't rank its results together with results from other rules.
+
+Dora Bench: GPL-3.0-only, see LICENSE.
+virage/ holds Dora's modified fork of VIrage (GPL-3.0-or-later), see virage/CREDITS.md and virage/CHANGES-DORA.md.
+Its source code is in source/{source}.
+"""
+
+
+def build_release(exe, outdir, commit=None):
     if re.search(rb"[A-Za-z]:[\\/]Users[\\/]", exe.read_bytes(), re.I):
         sys.exit("The exe contains a home folder path. Build it with "
                  'RUSTFLAGS="--remap-path-prefix <home>\\.cargo=cargo".')
     version = json.loads((REPO / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"]
-    top = "Dora Bench"
+    top = "Dora Bench INTERNAL TEST" if commit else "Dora Bench"
     entries = [(exe, f"{top}/Dora-Bench.exe"), (REPO / "LICENSE", f"{top}/LICENSE")]
     for kit in KITS:
         entries += [(path, f"{top}/{kit}/{rel}") for path, rel in kit_files(kit)]
     entries += [(data, f"{top}/{rel}") for data, rel in virage_files()]
+    label = ""
+    if commit:
+        label = f"-INTERNAL-TEST-{commit}"
+        rules = json.loads((ASSETS / "kit4" / "fair" / "switches.json").read_text("utf-8"))["rules"]
+        note = INTERNAL_NOTE.format(version=version, commit=commit, rules=rules, source=VIRAGE_SOURCE)
+        entries += [(note.replace("\n", "\r\n").encode(), f"{top}/INTERNAL-TEST.txt"),
+                    (checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA), f"{top}/source/{VIRAGE_SOURCE}")]
     outdir.mkdir(parents=True, exist_ok=True)
-    target = outdir / f"Dora-Bench-{version}-win-x64.zip"
+    target = outdir / f"Dora-Bench-{version}{label}-win-x64.zip"
     write_zip(target, entries)
     print("sha256", hashlib.sha256(target.read_bytes()).hexdigest())
+    if commit:
+        return
     print("attach to the release too:", checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA))
 
 
@@ -110,6 +133,8 @@ if sys.argv[1:] == ["kits"]:
     build_kits()
 elif len(sys.argv) == 4 and sys.argv[1] == "release":
     build_release(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3]))
+elif len(sys.argv) == 4 and sys.argv[1] == "internal":
+    build_release(pathlib.Path(sys.argv[2]).resolve(), REPO / "artifacts", sys.argv[3])
 elif len(sys.argv) in (5, 6) and sys.argv[1] == "manifest":
     build_manifest(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3]).resolve(),
                    pathlib.Path(sys.argv[4]).resolve(), sys.argv[5] if len(sys.argv) == 6 else "")

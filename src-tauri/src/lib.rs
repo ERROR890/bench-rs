@@ -5418,6 +5418,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         memguard::start(
             root_pid,
             prepared.game_names.clone(),
+            Some(prepared.guard_stop_root.join("memguard.pid")),
             prepared.guard_stop_root.join("logs"),
             memguard::MemGuardConfig::default(),
             move |report| {

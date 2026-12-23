@@ -81,7 +81,8 @@ def _windows_window(pid: int):
         rect = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         if buffer.value.strip():
-            found.append({"title": buffer.value, "rect": (rect.left, rect.top, rect.right, rect.bottom), "hwnd": hwnd})
+            found.append({"title": buffer.value, "rect": (rect.left, rect.top, rect.right, rect.bottom), "hwnd": hwnd,
+                          "pid": pid})
         return True
 
     user32.EnumWindows(callback, 0)
@@ -669,6 +670,20 @@ def start_code_overlay(root: Path, code: str, game_pid: int):
         return None
 
 
+def stop_code_overlay(overlay_proc):
+    if overlay_proc is None:
+        return
+    try:
+        if overlay_proc.poll() is None:
+            overlay_proc.terminate()
+            overlay_proc.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            overlay_proc.kill()
+        except (OSError, ProcessLookupError):
+            pass
+
+
 def parse_queue_file(path: Path):
     rows = []
     try:
@@ -904,6 +919,7 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     tracked_ps = None
     tracked_resolved = not track_name
     overlay_proc = None
+    overlay_pid = None
 
     rows = ["t,fps,draws"]
     vrows = ["t,used_mb,total_mb"]
@@ -930,8 +946,6 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                     tracked_ps = found
                     ps = found
                     tracked_resolved = True
-                    if overlay_enabled:
-                        overlay_proc = start_code_overlay(root, code, found.pid)
                 elif elapsed >= start_timeout:
                     end = f"{track_name} never started"
                     break
@@ -949,6 +963,11 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                 end = f"exited code {process.returncode}"
                 break
             window = window_for_process(ps)
+            # The run code goes on the process that owns the window: the game, not the launcher that started it.
+            if overlay_enabled and window and window.get("pid") and window["pid"] != overlay_pid:
+                stop_code_overlay(overlay_proc)
+                overlay_pid = window["pid"]
+                overlay_proc = start_code_overlay(root, code, overlay_pid)
             fps, draws = parse_title(window["title"] if window else "")
             if world_start is None:
                 start_now = draws >= world_draws or (draws < 0 and elapsed >= no_title_start)
@@ -1090,16 +1109,7 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                     controller.release(key_object(name))
             except Exception:
                 pass
-        if overlay_proc is not None:
-            try:
-                if overlay_proc.poll() is None:
-                    overlay_proc.terminate()
-                    overlay_proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    overlay_proc.kill()
-                except (OSError, ProcessLookupError):
-                    pass
+        stop_code_overlay(overlay_proc)
         for target in (tracked_ps, launcher_ps):
             if target is None:
                 continue

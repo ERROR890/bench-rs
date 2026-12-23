@@ -312,7 +312,7 @@ impl Flight {
         let guard_stop = Arc::new(Mutex::new(None::<String>));
         let guard_said = guard_stop.clone();
         let guard = child.id().map(|pid| memguard::start(pid, bench_game_names(&self.build_exe.to_string_lossy(), &self.game_exe.to_string_lossy()),
-            runs_dir.clone(), memguard::MemGuardConfig::default(), move |report| {
+            None, runs_dir.clone(), memguard::MemGuardConfig::default(), move |report| {
                 let message = memguard_message(report);
                 if !report.killed.is_empty() { if let Ok(mut said) = guard_said.lock() { *said = Some(message.clone()); } }
                 log(&guard_log, "stderr", message);
