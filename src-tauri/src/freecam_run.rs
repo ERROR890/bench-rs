@@ -60,6 +60,7 @@ fn readable_fair_dir(folders: [Option<PathBuf>; 2]) -> Option<PathBuf> {
 #[derive(Clone)]
 struct Flight {
     app: AppHandle,
+    project: Value,
     job_pid: Arc<Mutex<Option<u32>>>,
     job_status: Arc<Mutex<Value>>,
     queue_running: Arc<Mutex<bool>>,
@@ -93,6 +94,8 @@ struct Flown {
     exit_note: Option<&'static str>,
     /// What the memory watchdog said when it stopped the game.
     guard_stop: Option<String>,
+    /// Console values this build does not offer, so it flew with the closest ones.
+    closest: Vec<freecam::Closest>,
 }
 
 impl Flight {
@@ -155,7 +158,8 @@ impl Flight {
         let result = self.fly_console(console, &flight, &started_utc).await;
         // Without a flight there are no results.
         if !flight.join("freecam.json").is_file() { return (result, None); }
-        let packed = tokio::task::spawn_blocking(move || flight_zip::write(&flight)).await.unwrap_or_else(|err| Err(err.to_string()));
+        let project = self.project.clone();
+        let packed = tokio::task::spawn_blocking(move || flight_zip::write(&flight, &project)).await.unwrap_or_else(|err| Err(err.to_string()));
         let zip = match packed {
             Ok((zip, unread)) => {
                 if !unread.is_empty() { log(&self.app, "stderr", format!("Freecam: not in the results ZIP, because they could not be read: {}", unread.join(", "))); }
@@ -210,8 +214,22 @@ impl Flight {
             warmup = Some(flown);
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        // The warm-up shows which console values this build does not offer.
+        let closest = match &warmup {
+            Some(flown) => freecam::closest_values(&flown.log),
+            None => freecam::earlier_warmup_log(&self.root, &self.slug, &console, &self.build_exe)
+                .and_then(|log| audit::read_log_tail(&log, LOG_TAIL_BYTES).ok())
+                .map(|log| freecam::closest_values(&log)).unwrap_or_default(),
+        };
+        if !closest.is_empty() {
+            freecam::write_title_settings(&freecam::with_closest(&ini, &closest), self.fps_cap, &flight.join("settings"))
+                .map_err(|err| format!("Could not write the console settings: {}", err))?;
+            for value in &closest {
+                log(&self.app, "stdout", format!("Freecam: this build does not offer {} {}, so the measured flight uses {}, the closest available.", value.key, value.want, value.used));
+            }
+        }
         let measured = match self.fly(&console, false, flight, &cache, &settings).await {
-            Ok(measured) => measured,
+            Ok(measured) => Flown { closest, ..measured },
             Err(message) => {
                 // The warm-up flight is a result too.
                 if warmup.is_some() { self.save(&console, flight, started_utc, warmup.as_ref(), None, wiped); }
@@ -323,12 +341,12 @@ impl Flight {
                     exit_note = Some(freecam::NEVER_COUNTED);
                     report.reason = Some(freecam::NEVER_COUNTED.to_string());
                 }
-                Flown { report: Some(report), log, exit_note, guard_stop: None }
+                Flown { report: Some(report), log, exit_note, guard_stop: None, closest: Vec::new() }
             })
         }).await.map_err(|err| err.to_string())?;
         let mut flown = read.unwrap_or_else(|err| {
             if !self.aborted() { log(&self.app, "stderr", format!("Freecam: {}", err)); }
-            Flown { report: None, log: String::new(), exit_note, guard_stop: None }
+            Flown { report: None, log: String::new(), exit_note, guard_stop: None, closest: Vec::new() }
         });
         flown.guard_stop = guard_stop.lock().ok().and_then(|mut said| said.take());
         Ok(flown)
@@ -359,10 +377,13 @@ impl Flight {
             let expect = fs::read_to_string(self.fair_dir.join("profiles").join(format!("{}.expect", console.id()))).unwrap_or_default();
             let cuts: Value = fs::read_to_string(self.fair_dir.join("cuts.json")).ok()
                 .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null);
+            let mut expect = audit::parse_expect(&expect);
+            for value in &measured.closest { expect.insert(value.key.clone(), value.used.clone()); }
+            summary["closest_values"] = json!(measured.closest);
             let checked = audit::audit(&audit::Input {
                 cold_log: warmup.map(|flown| flown.log.as_str()).unwrap_or(""),
                 measured_log: &measured.log,
-                expect: &audit::parse_expect(&expect),
+                expect: &expect,
                 cuts: &audit::parse_cuts(&cuts),
                 fps_cap: self.fps_cap,
                 frames: report.map(|r| r.frames).unwrap_or(0),
@@ -372,7 +393,8 @@ impl Flight {
             });
             let run_status = if report.is_some_and(|r| r.complete()) { "COMPLETED" } else { "FAILED" };
             let run_dir = flight.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let receipt = checked.to_json(&run_dir, &memguard::utc_now_rfc3339(), run_status);
+            let mut receipt = checked.to_json(&run_dir, &memguard::utc_now_rfc3339(), run_status);
+            receipt["closest_values"] = json!(measured.closest);
             summary["check"] = json!({"overall": receipt["overall"], "gates": receipt["gates"], "parity": receipt["parity"],
                 "findings": checked.findings.iter().map(|f| json!({"what": f.what, "evidence": f.evidence})).collect::<Vec<_>>()});
             self.write_json(&flight.join("gate_receipt.json"), &receipt);
@@ -467,15 +489,16 @@ pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
 /// Packs the results of a flight that has no ZIP, such as one an older Dora flew.
 #[tauri::command]
 pub(crate) async fn zip_flight(dir: String) -> Value {
+    let project = active_project(&read_state()).clone();
+    let root = flights_root(&project);
     let packed = tokio::task::spawn_blocking(move || {
         let flight = PathBuf::from(dir.trim());
         let real = |path: &Path| fs::canonicalize(path).ok();
-        let root = flights_root(active_project(&read_state()));
         // Only a flight of Dora's own, so the page cannot pack another folder.
         if real(&root).is_none() || flight.parent().and_then(real) != real(&root) || !flight.join("freecam.json").is_file() {
             return Err(format!("Not a freecam flight: {}", display_path(&flight)));
         }
-        flight_zip::write(&flight)
+        flight_zip::write(&flight, &project)
     }).await.unwrap_or_else(|err| Err(err.to_string()));
     match packed {
         Ok((zip, _)) => json!({"ok": true, "zip": display_path(&zip)}),
@@ -612,7 +635,7 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
     // Last, so a flight that is refused changes nothing in the driver.
     let nvidia_heap = ensure_nvidia_heap(resolve_build_config(project, &item, &slug).nvidia_heap_mb, &build_exe);
     if let Some(heap) = &nvidia_heap { log(&app, if heap["state"] == "active" { "stdout" } else { "stderr" }, nv_heap::log_line(heap)); }
-    Ok(Flight { app, nvidia_heap, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
+    Ok(Flight { app, project: project.clone(), nvidia_heap, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
         abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active,
         queue_mode, queue_item_id, tool, slug, name, build_exe, game_exe, prefixes, shader_replace, root, fair_dir, switches,
         fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup })

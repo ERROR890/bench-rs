@@ -37,7 +37,7 @@ Dora Bench is an offline-first desktop benchmarking tool built with Rust and Tau
 
 ## Freecam
 
-Freecam uses [VIrage](https://github.com/VIrage-bench/VIrage), a separate tool. The release zip contains a version of VIrage 0.7.3 modified for Dora, `0.7.3+dora.2`, in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). It is not an official VIrage release. Dora never downloads it.
+Freecam uses [VIrage](https://github.com/ERROR890/vIrager), a modified fork of upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later) and not an official VIrage release. The release zip contains version `0.1.0+dora.1` (tag `v0.1.0-dora.1`) in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). Dora never downloads it.
 
 1. Keep the `virage` folder beside `Dora-Bench.exe` and open **Freecam**. To use another copy of VIrage, enter its folder there and press **Save**.
 2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
@@ -50,7 +50,7 @@ Flights go on through hitches:
 
 Every flight records its VIrage version. Dora compares only flights with the same console settings, frame rate cap and VIrage version. With your own copy of the official VIrage 0.7.3, its rules apply: about a second of freeze or lost camera can end the flight.
 
-Every flight also gets a results ZIP in `freecam\zips` in your build destination, whether it finished, failed or was cancelled. It holds `freecam.json`, and `run.json`, `victory.log` and the measurements of each part. The Live Console and **Results** show its path. Names of accounts and home folders are taken out of the copies in the ZIP as far as Dora recognizes them, so check it before you share it.
+Every flight also gets a results ZIP in `freecam\zips` in your build destination, whether it finished, failed or was cancelled. It holds `freecam.json`, and `run.json`, `victory.log` and the measurements of each part, flat at the ZIP root. It also has `build-info.json` and `pc-info.json` at the root, like Save-Game Kit results, so upload bots can identify the build and PC. The Live Console and **Results** show its path. Names of accounts and home folders are taken out of the copies in the ZIP as far as Dora recognizes them, so check it before you share it.
 
 Freecam can only measure builds that show their frames through DirectX. For a Vulkan build, such as qfv, Dora says so and does not start the flight. Use Save-Game Kit (kit4) for it.
 
@@ -83,7 +83,24 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 `0.1.0-beta -> 0.1.0-rc1 -> 0.1.0-rc2 -> 0.1.0`
 
-The upcoming pre-release target is `0.2.0-rc2`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
+The upcoming pre-release target is `0.2.0-rc3`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
+
+## In-app updates
+
+**Settings > App Updates** has a manual **Check for updates** button. Dora Bench makes no update request on startup or in the background. Pressing the button downloads `latest.json` from the `updater` branch of the repository, checks the signed portable release archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the Dora Bench folder, and restarts `Dora-Bench.exe`.
+
+Signing key setup (the private key stays out of the repository and outside release zips):
+
+```powershell
+# One time: create a key pair and put its public key in src-tauri/tauri.conf.json
+npx --yes @tauri-apps/cli@2 signer generate -w <private-key-path>
+
+# After building a release ZIP
+npx --yes @tauri-apps/cli@2 signer sign --private-key-path <private-key-path> --app-version <version> Dora-Bench-<version>-win-x64.zip
+python tools/package.py manifest Dora-Bench-<version>-win-x64.zip Dora-Bench-<version>-win-x64.zip.sig out
+```
+
+Attach `latest.json` to the `updater` branch so `https://raw.githubusercontent.com/ERROR890/bench-rs/updater/latest.json` points at the new release asset and signature. Keep the release ZIP itself attached to its tagged GitHub release.
 
 ## Troubleshooting & Notes
 
@@ -103,6 +120,6 @@ Dora Bench is free software: you can redistribute it and/or modify it under the 
 
 **ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Dora Bench grew out of that app; its code here is our own.
 
-The release zip also holds a modified version of [VIrage](https://github.com/VIrage-bench/VIrage) by The VIrage Team (GPL-3.0-or-later), a separate program that Dora starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
+The release zip also holds Dora's modified fork of [VIrage](https://github.com/ERROR890/vIrager) (version `0.1.0+dora.1`, tag `v0.1.0-dora.1`), based on upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later), a separate program that Dora starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
 
 Bundled third-party files keep their own licenses: the Alternate Kit files under `assets/kit3` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/kit3/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).

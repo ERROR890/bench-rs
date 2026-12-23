@@ -171,7 +171,7 @@ pub fn parse_computer_system_json(json: &str) -> (Option<String>, Option<String>
     (manufacturer, model)
 }
 
-fn hidden_command(program: &Path) -> Command {
+pub(crate) fn hidden_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .stdin(Stdio::null())
@@ -185,9 +185,13 @@ fn hidden_command(program: &Path) -> Command {
     command
 }
 
-fn run_with_timeout(mut command: Command) -> Option<String> {
+pub(crate) fn run_with_timeout(command: Command) -> Option<String> {
+    run_with_timeout_for(command, COMMAND_TIMEOUT)
+}
+
+pub(crate) fn run_with_timeout_for(mut command: Command, timeout: Duration) -> Option<String> {
     let mut child = command.spawn().ok()?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
