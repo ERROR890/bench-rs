@@ -418,7 +418,7 @@ pub fn classify_crash(log: &str, exit_code: Option<i64>) -> Option<Crash> {
 /// fails to build the whole set is None and every gate holds, so a broken
 /// pattern can never turn into a silent pass.
 struct Res {
-    harmless: [Regex; 3],
+    harmless: [Regex; 4],
     asked_true: Regex,
     console: Regex,
     readback: Regex,
@@ -492,6 +492,8 @@ impl Res {
             harmless: [
                 re(r"(?i)\d+ records of textures the host writes left out of the queue")?,
                 re(r"(?i)\d+(?:\.\d+)?\s+MB more left out of refreshes that copied")?,
+                // larp-rtx writes this when VIrage starts it. It is about its Safe Mode, not about the picture.
+                re(r"(?i)crash marker left out of this run")?,
                 // What the card can do, not what the shaders use. The console has these operations too.
                 re(r"(?i)host device:[^\n]*?(native 16-bit)[^\n]*?(?:asked=false|native_16=(?:true|false))")?,
             ],
@@ -2572,6 +2574,21 @@ host device: native 16-bit asked=false\n"
         assert!(a.findings.is_empty(), "first finding was {:?}", a.findings.first());
         assert_eq!(a.parity.status, GateStatus::Pass);
         assert_eq!(a.parity.counts["cut_matches"], 0.0);
+    }
+
+    #[test]
+    fn a_left_out_crash_marker_is_no_shortcut_but_left_out_draws_and_shaders_are() {
+        let cuts = kit_cuts();
+        let marker = "virage: benchmark run; launcher defaults put in: LARP_NO_MODS=1; crash marker left out of this run";
+        let a = audit(&cuts_input(COLD_OK, &format!("{MEASURED_OK}{marker}\n"), &cuts));
+        assert!(a.findings.is_empty(), "first finding was {:?}", a.findings.first());
+        assert_eq!(a.parity.status, GateStatus::Pass);
+        for line in ["42 draws left out of the pass".to_string(), "3 shaders left out of this run".to_string(), format!("{marker}, 42 draws left out of the pass")] {
+            let a = audit(&cuts_input(COLD_OK, &format!("{MEASURED_OK}{marker}\n{line}\n"), &cuts));
+            assert_eq!(a.findings.len(), 1, "line was {line:?}");
+            assert_eq!((a.findings[0].what.as_str(), a.findings[0].evidence.as_str()), ("shortcut_or_override: shaders or draws left out", line.as_str()));
+            assert_eq!(a.parity.status, GateStatus::Fail);
+        }
     }
 
     #[test]
