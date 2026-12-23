@@ -167,18 +167,21 @@ fn resolve_theme_background(value: &str, theme_dir: &Path) -> String {
 fn default_extra_vars(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
     match id {
         "nova-blue" => Some(vec![
+            ("--accent-bright", "#22D3EE"),
             ("--accent-2", "#2563EB"),
             ("--accent-3", "#38BDF8"),
             ("--cta-gradient", "linear-gradient(135deg, var(--accent), var(--accent-2))"),
             ("--cta-text", "#04141B"),
         ]),
         "blue-pink" => Some(vec![
+            ("--accent-bright", "#F472B6"),
             ("--accent-2", "#38BDF8"),
             ("--accent-3", "#8B5CF6"),
             ("--cta-gradient", "linear-gradient(135deg, var(--accent-2), var(--accent))"),
             ("--cta-text", "#FFFFFF"),
         ]),
         "amber-vibe" => Some(vec![
+            ("--accent-bright", "#FFA873"),
             ("--accent-2", "#FF2E93"),
             ("--accent-3", "#00D4FF"),
             ("--cta-gradient", "linear-gradient(135deg, var(--accent-2), var(--accent))"),
@@ -210,6 +213,7 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
                 "--accent-soft": "rgba(14, 165, 233, 0.16)",
                 "--glow-1": "rgba(6, 182, 212, 0.22)",
                 "--glow-2": "rgba(37, 99, 235, 0.20)",
+                "--accent-bright": "#22D3EE",
                 "--accent-2": "#2563EB",
                 "--accent-3": "#38BDF8",
                 "--cta-gradient": "linear-gradient(135deg, var(--accent), var(--accent-2))",
@@ -229,6 +233,7 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
                 "--accent-soft": "rgba(236, 72, 153, 0.16)",
                 "--glow-1": "rgba(56, 189, 248, 0.22)",
                 "--glow-2": "rgba(236, 72, 153, 0.20)",
+                "--accent-bright": "#F472B6",
                 "--accent-2": "#38BDF8",
                 "--accent-3": "#8B5CF6",
                 "--cta-gradient": "linear-gradient(135deg, var(--accent-2), var(--accent))",
@@ -248,6 +253,7 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
                 "--accent-soft": "rgba(255, 138, 76, 0.16)",
                 "--glow-1": "rgba(255, 138, 76, 0.22)",
                 "--glow-2": "rgba(255, 46, 147, 0.20)",
+                "--accent-bright": "#FFA873",
                 "--accent-2": "#FF2E93",
                 "--accent-3": "#00D4FF",
                 "--cta-gradient": "linear-gradient(135deg, var(--accent-2), var(--accent))",

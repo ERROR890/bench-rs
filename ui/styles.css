@@ -22,7 +22,7 @@
   --text: #E8EEF9;
   --muted: #8795AD;
   --dim: #5F6C83;
-  --accent-bright: #22D3EE;
+  --accent-bright: color-mix(in srgb, var(--accent) 75%, white); /* for themes that do not set it */
   --accent-2: #2563EB;
   --accent-3: #38BDF8;
   --cta-gradient: var(--accent);
