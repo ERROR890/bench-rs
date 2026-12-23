@@ -45,6 +45,13 @@ fn settings_prefixes(work: &Path, slug: &str, exe: &Path, family: &str) -> Vec<S
     names
 }
 
+/// True for a build the kits start with victory-env.ps1, and for one that Setup did not install but whose
+/// name or exe is a VIctory fork's.
+fn is_victory(work: &Path, slug: &str, name: &str, source: &str, family: &str) -> bool {
+    family == "victory"
+        || build_files::BuildFiles::open(work, slug).family_or_guess(name, source) == build_files::Family::Victory
+}
+
 /// The console profile and switches of the Standard Kit, so freecam uses the same rules as its runs.
 fn kit_fair_dir(project: &Value) -> Option<PathBuf> {
     let bundled = find_bundled_assets_root(project).map(|assets| assets.join(STANDARD_KIT_DIR).join("fair"));
@@ -77,6 +84,8 @@ struct Flight {
     prefixes: Vec<String>,
     /// The shader-replace folder of a CNF build, which does not find it on its own.
     shader_replace: Option<PathBuf>,
+    /// What the kits set for VIctory-family builds; empty for others.
+    victory_env: Vec<(String, std::ffi::OsString)>,
     root: PathBuf,
     fair_dir: PathBuf,
     switches: Value,
@@ -278,6 +287,7 @@ impl Flight {
         for (name, value) in freecam::environment(&self.switches, &self.prefixes, console, self.fps_cap) {
             match value { Some(value) => command.env(name, value), None => command.env_remove(name) };
         }
+        for (name, value) in &self.victory_env { command.env(name, value); }
         if let Some(dir) = &self.shader_replace { command.env("LARP_SHADER_REPLACE", dir); }
         let which = if warmup { "Warm-up" } else { "Measured" };
         self.set_live(console.label(), warmup, "Starting");
@@ -632,12 +642,19 @@ fn prepare(app: AppHandle, state: AppStateParts, slug: String, fps_cap: u32, ski
         log(&app, "stderr", "Note: Dora could not find the settings names of this build, so the console settings may not reach it.".into());
     }
     let shader_replace = if family == "cnf" { build_exe.parent().and_then(|dir| preflight::resolve_shader_replace(dir, None)) } else { None };
+    let victory_env = if is_victory(&work, &slug, &name, &source, family) {
+        let fsr = freecam::fsr_folder(&work);
+        if fsr.is_none() {
+            log(&app, "stderr", "Note: AMD's FSR files are not in the build destination (runtimes\\fsr). Setup downloads them. A build that needs them for the Series S picture, such as ReVIve, can't fly as a Series S without them.".into());
+        }
+        freecam::victory_environment(&prefixes, fsr.as_deref())
+    } else { Vec::new() };
     // Last, so a flight that is refused changes nothing in the driver.
     let nvidia_heap = ensure_nvidia_heap(resolve_build_config(project, &item, &slug).nvidia_heap_mb, &build_exe);
     if let Some(heap) = &nvidia_heap { log(&app, if heap["state"] == "active" { "stdout" } else { "stderr" }, nv_heap::log_line(heap)); }
     Ok(Flight { app, project: project.clone(), nvidia_heap, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
         abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active,
-        queue_mode, queue_item_id, tool, slug, name, build_exe, game_exe, prefixes, shader_replace, root, fair_dir, switches,
+        queue_mode, queue_item_id, tool, slug, name, build_exe, game_exe, prefixes, shader_replace, victory_env, root, fair_dir, switches,
         fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup })
 }
 
@@ -707,6 +724,19 @@ mod tests {
         assert_eq!(last_fps("99999 fps\n no number fps"), None);
         assert_eq!(last_fps("é 30 FPS"), Some("30.0".into()));
         assert_eq!(last_fps(""), None);
+    }
+
+    #[test]
+    fn victory_builds_are_known_by_record_or_name() {
+        let dir = build_repairs::ScratchFolder::new("victoryenv").unwrap();
+        fs::create_dir_all(dir.0.join("build-info")).unwrap();
+        for (id, family) in [("own-fork", "victory"), ("other", "larp")] {
+            fs::write(dir.0.join(format!("build-info/{id}.json")), format!("{{\"family\":\"{family}\"}}")).unwrap();
+        }
+        assert!(is_victory(&dir.0, "own-fork", "Own fork", "", "unknown"));
+        assert!(!is_victory(&dir.0, "other", "Other", "", "larp"));
+        assert!(is_victory(&dir.0, "added", "ReVIve", "", "victory"));
+        assert!(!is_victory(&dir.0, "added", "JAXE", "", "jaxe"));
     }
 
     #[test]
