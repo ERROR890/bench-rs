@@ -970,6 +970,11 @@ fn telemetry_enabled(state: &Value) -> bool {
     state.get("telemetry_enabled").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
+/// If meridian-mcp may start flights. Off until the user turns it on.
+fn mcp_flights_allowed(state: &Value) -> bool {
+    state["mcp_flights"] == true
+}
+
 /// The size of all files below `folder`. Does not follow links, so nothing outside is counted.
 fn folder_bytes(folder: &Path) -> u64 {
     let mut total = 0;
@@ -3134,6 +3139,7 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         "diskGuardGb": project_disk_guard_gb(project),
         "diskGuardMinFreeGb": RUN_MIN_FREE_GB,
         "telemetry_enabled": telemetry_enabled(state),
+        "mcp_flights": mcp_flights_allowed(state),
         "animate_launcher": true,
         "update_channel": "stable",
         "statePath": state_path().to_string_lossy(),
@@ -3455,6 +3461,17 @@ fn set_telemetry_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Va
     write_state(&st)?;
     let project = active_project(&st);
     let message = if enabled { "Telemetry enabled" } else { "Telemetry disabled" };
+    let state_data = full_state(project, &st, live_status(&state, project), message);
+    Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
+}
+
+#[tauri::command]
+fn set_mcp_flights(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
+    let mut st = read_state();
+    st["mcp_flights"] = json!(enabled);
+    write_state(&st)?;
+    let project = active_project(&st);
+    let message = if enabled { "AI assistants may start flights" } else { "AI assistants may not start flights" };
     let state_data = full_state(project, &st, live_status(&state, project), message);
     Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
 }
@@ -6949,6 +6966,7 @@ pub fn run() {
             reuse_saved_paths,
             get_telemetry_enabled,
             set_telemetry_enabled,
+            set_mcp_flights,
             list_builds,
             add_builds_batch,
             import_local_build,

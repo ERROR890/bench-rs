@@ -10,11 +10,12 @@ use std::pin::Pin;
 use std::sync::LazyLock;
 
 const USAGE: &str = "Usage:
-  meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--json]
+  meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--mcp] [--json]
   meridian-cli status [--run-id <id>] [--json]
   meridian-cli parity --run-id <id> [--json]
 
 Prints one line of JSON. `flight run` prints it when the flight starts and ends with the flight.
+--mcp says that meridian-mcp asks. Meridian then only flies when its setting for that is on.
 Exit codes: 0 done, 1 flight failed or cancelled, 2 wrong arguments, 3 another run is active,
 4 unknown build or run, 5 cannot start, or no report, 6 internal error.";
 
@@ -32,9 +33,13 @@ fn refusal(exit: i32, code: &str, message: &str) -> Refusal {
     Refusal(exit, json!({"schema": 1, "error": {"code": code, "message": without_paths(message)}}))
 }
 
+fn mcp_disabled() -> Refusal {
+    refusal(REFUSED, "mcp_disabled", "Meridian does not let AI assistants start flights. The user can allow it in Meridian under Settings.")
+}
+
 #[derive(Debug, PartialEq)]
 enum Request {
-    Flight { build: String, console: Console },
+    Flight { build: String, console: Console, mcp: bool },
     Status { run_id: Option<String> },
     Parity { run_id: String },
 }
@@ -47,11 +52,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
         ["parity", rest @ ..] => ("parity", rest),
         _ => return Err("Unknown command.".into()),
     };
-    let (mut build, mut console, mut run_id) = (None, None, None);
+    let (mut build, mut console, mut run_id, mut mcp) = (None, None, None, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
         // The output is always JSON. The option says so in scripts.
         if *option == "--json" { continue; }
+        if (command, *option) == ("flight", "--mcp") { mcp = true; continue; }
         let slot = match (command, *option) {
             ("flight", "--build") => &mut build,
             ("flight", "--console") => &mut console,
@@ -65,6 +71,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         "flight" => Ok(Request::Flight {
             build: build.ok_or("--build is missing.")?,
             console: console.map_or(Ok(Console::DEFAULT), |id| Console::parse(&id))?,
+            mcp,
         }),
         "status" => Ok(Request::Status { run_id }),
         _ => Ok(Request::Parity { run_id: run_id.ok_or("--run-id is missing.")? }),
@@ -86,7 +93,8 @@ pub fn cli_main(args: Vec<String>) -> i32 {
     }
     let roots = flight_roots(&state);
     match request {
-        Request::Flight { build, console } => fly(active_project(&state), &build, console),
+        Request::Flight { mcp: true, .. } if !mcp_flights_allowed(&state) => answer(Err(mcp_disabled())),
+        Request::Flight { build, console, .. } => fly(active_project(&state), &build, console),
         Request::Status { run_id } => answer(status(run_record::runs(), &roots, run_id.as_deref())),
         Request::Parity { run_id } => answer(parity(run_record::runs(), &roots, &run_id)),
     }
@@ -271,14 +279,24 @@ mod tests {
 
     #[test]
     fn arguments_are_read_or_refused() {
-        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S }));
-        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Flight { build: "larp".into(), console: Console::X }));
+        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, mcp: false }));
+        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Flight { build: "larp".into(), console: Console::X, mcp: false }));
+        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, mcp: true }));
         assert_eq!(parse(&args("status --json")), Ok(Request::Status { run_id: None }));
         assert_eq!(parse(&args("parity --run-id a --json")), Ok(Request::Parity { run_id: "a".into() }));
         for wrong in ["", "flight", "flight run", "flight run --build", "flight run --build a --build b", "flight run --build a --console ps5",
-            "parity", "status --build a", "status --run-id", "flight run --build a --exe x"] {
+            "parity", "status --build a", "status --run-id", "status --mcp", "flight run --build a --exe x"] {
             assert!(parse(&args(wrong)).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn mcp_flights_are_off_until_the_user_allows_them() {
+        for state in [json!({}), json!({"mcp_flights": false}), json!({"mcp_flights": "yes"}), json!({"projects": [{"mcp_flights": true}]})] {
+            assert!(!mcp_flights_allowed(&state), "{state}");
+        }
+        assert!(mcp_flights_allowed(&json!({"mcp_flights": true})));
+        assert_eq!(code(Err(mcp_disabled())), (5, "mcp_disabled".into()));
     }
 
     #[test]
