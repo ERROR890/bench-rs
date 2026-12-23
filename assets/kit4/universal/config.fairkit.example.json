@@ -2,7 +2,7 @@
   "output_profile": "fairkit",
   "results_dir": "results",
   "zips_dir": "zips",
-  "kit": "2026-12-23-fair-universal-kit4",
+  "kit": "2026-12-23b-fair-universal-kit4",
   "fair_test": true,
   "fair_kit_root": "..",
   "kitDate": "2026-12-23",

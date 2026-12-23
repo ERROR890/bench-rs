@@ -1,5 +1,16 @@
 # What changed
 
+## 23 Dec 2026: Python kit, keys and start of the measurement
+
+The Python kit now says `2026-12-23b-fair-universal-kit4` in `run-info.json` (before: `2026-12-23-fair-universal-kit4`). The PowerShell kit and the
+rules have not changed.
+
+- **Keys on Linux:** the kit said the game was in front even when it was not, so its keys could go to another window, such
+  as a chat. It now checks, like `bench.ps1`, and presses nothing while another window is in front. `xdotool` is needed.
+- **Held keys:** a release is always sent, and W is let go when the game loses the focus.
+- **Start of the measurement:** the fair test waits for the draws in the window title, as `bench.ps1` does. It used to start
+  after 5 s when there was no title yet, which measured the title screen of a game under Proton.
+
 ## 23 Dec 2026: the same rules for every build
 
 Results say `2026-12-23-fair-kit4` in `run-info.json` (Python kit: `2026-12-23-fair-universal-kit4`), and `fair.json`

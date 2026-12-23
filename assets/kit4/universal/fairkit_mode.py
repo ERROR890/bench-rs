@@ -314,7 +314,12 @@ def frame_summary(path: Path, presentmon: str | None):
 
 # ---------------------------------------------------------------- screenshots
 
-def focus_game(window):
+def _linux_active_window() -> str:
+    return (command_output(["xdotool", "getactivewindow"], timeout=3) or "").strip()
+
+
+def focus_game(window) -> bool:
+    """Bring the game to the front. True only when its window really is the active one: keys go to whatever is in front."""
     if sys.platform == "win32":
         if window and window.get("hwnd"):
             user32 = ctypes.windll.user32
@@ -337,19 +342,24 @@ def focus_game(window):
             except Exception:
                 return False
         return False
-    if window and window.get("window_id") and shutil.which("xdotool"):
-        try:
-            subprocess.run(["xdotool", "windowactivate", "--sync", str(window["window_id"])],
-                           timeout=3, capture_output=True, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    return True
+    window_id = str(window.get("window_id") or "") if window else ""
+    if not window_id:
+        return False
+    if _linux_active_window() == window_id:
+        return True
+    try:
+        subprocess.run(["xdotool", "windowactivate", "--sync", window_id],
+                       timeout=3, capture_output=True, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return _linux_active_window() == window_id
 
 
 def send_key(backend, controller, window, name, action):
     if backend not in {"pynput", "ydotool"}:
         return controller
-    if not focus_game(window):
+    # A release is always sent, as in bench.ps1: without it the key would stay down when the game loses the focus.
+    if action != "up" and not focus_game(window):
         return controller
     if backend == "pynput" and controller is None:
         from universal_fairkit import keyboard
@@ -825,7 +835,12 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     duration = int(entry.get("duration_seconds", 300))
     world_timeout = int(entry.get("world_timeout_seconds", 420))
     world_draws = int(entry.get("world_draws_threshold", 200))
-    no_title_start = float(entry.get("no_title_world_start_seconds", 5))
+    # The fair test starts at the draws in the window title only, as bench.ps1 does. Under Proton a game has no title for
+    # its first seconds, so a start without one would measure the title screen.
+    no_title_start = entry.get("no_title_world_start_seconds")
+    no_title_start = float(no_title_start) if no_title_start is not None else (
+        math.inf if entry.get("fair_kit_root") else 5.0)
+    draws_seen = False
     shot_interval = max(0.0, float(entry.get("screenshot_interval_seconds", 10)))
     memory_interval = max(1.0, float(config.get("memory_interval_seconds", 5)))
     gpu_vendor = str(entry.get("gpu_vendor", config.get("gpu_vendor", "auto"))).lower()
@@ -895,6 +910,8 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     if code:
         env["BENCH_RUN_CODE"] = code
 
+    if key == "linux" and not shutil.which("xdotool"):
+        print("xdotool not found: the game's window title can't be read and no keys are sent", file=sys.stderr)
     started = dt.datetime.now()
     input_backend = select_input_backend(str(entry.get("input_backend", "auto")).lower())
     events = sorted(entry.get("input_events", []), key=lambda e: float(e.get("at_seconds", 0)))
@@ -977,8 +994,9 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                 overlay_pid = window["pid"]
                 overlay_proc = start_code_overlay(root, code, overlay_pid)
             fps, draws = parse_title(window["title"] if window else "")
+            draws_seen = draws_seen or draws >= 0
             if world_start is None:
-                start_now = draws >= world_draws or (draws < 0 and elapsed >= no_title_start)
+                start_now = draws >= world_draws or (not draws_seen and elapsed >= no_title_start)
                 if start_now:
                     world_start = now
                     if presentmon and not pm_started:
@@ -1075,6 +1093,10 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                                 controller = send_key(input_backend, controller, window, "l", "down")
                                 time.sleep(0.25)
                                 controller = send_key(input_backend, controller, window, "l", "up")
+                        elif w_down:         # another window is in front: don't leave W held down in it
+                            controller = send_key(input_backend, controller, window, "w", "up")
+                            pad_down.discard("w")
+                            w_down = False
                     except Exception as exc:
                         input_error = str(exc)
                         print(f"stand-in pad disabled: {input_error}", file=sys.stderr)
@@ -1087,7 +1109,9 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                             if input_backend == "pynput" and controller is None:
                                 from universal_fairkit import keyboard
                                 controller = keyboard.Controller()
-                            focus_game(window)
+                            if str(event.get("action", "tap")).lower() != "up" and not focus_game(window):
+                                print(f"input skipped, the game is not in front: {event.get('key')}", file=sys.stderr)
+                                continue
                             held, action = send_input_event(input_backend, controller, event)
                             if action == "down":
                                 held_keys.add(held)
@@ -1559,7 +1583,7 @@ def run_suite(config: dict, config_path: Path, code: str, only: str | None) -> i
                 print(f"NOTE: {tag} has no save_target: the console settings file can't be written for it")
         log_dir = _resolve_from(root, config.get("fair_game_log_dir", str(kit_root / "gamelogs" / _build)))
         fair_run = fair_mode.FairRun(kit_root, console, prefixes, rt_kind, log_dir, run_pass=None, log=print)
-        config = {**config, "kit": config.get("kit") or "2026-12-23-fair-universal-kit4"}
+        config = {**config, "kit": config.get("kit") or "2026-12-23b-fair-universal-kit4"}
     _write_suite_info(config, root, results_root, code, started)
     if fair_run is not None:
         info_path = results_root / "run-info.json"
@@ -1615,7 +1639,7 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
         raise SystemExit(f"no queue entry named {only!r}")
     fair = bool(config.get("fair_test", True))
     _write_suite_info(config, kit_root, results_root, code, dt.datetime.now(),
-                      kit=config.get("kit") or ("2026-12-23-fair-universal-kit4" if fair else "2026-12-09c"),
+                      kit=config.get("kit") or ("2026-12-23b-fair-universal-kit4" if fair else "2026-12-09c"),
                       kit_date=config.get("kitDate") or "2026-12-23")
     if fair:
         info_path = results_root / "run-info.json"

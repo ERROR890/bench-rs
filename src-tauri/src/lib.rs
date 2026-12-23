@@ -7073,6 +7073,19 @@ mod tests {
         }
     }
 
+    /// On Linux the Python kit must see the game in front before it presses a key, and the fair test
+    /// starts at the draws in the title, as bench.ps1 does.
+    #[test]
+    fn python_kit_checks_the_front_window_and_waits_for_the_draws() {
+        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
+            let source = fs::read_to_string(repo_assets().join(kit).join("universal/fairkit_mode.py")).unwrap().replace("\r\n", "\n");
+            let focus = source.split("def focus_game(").nth(1).unwrap().split("\ndef ").next().unwrap();
+            assert!(focus.contains("return _linux_active_window() == window_id"), "{kit}");
+            assert!(!focus.contains("return True\n\n"), "{kit}: focus_game must not end in an unchecked yes");
+            assert!(source.contains("math.inf if entry.get(\"fair_kit_root\") else 5.0"), "{kit}");
+        }
+    }
+
     #[test]
     fn bundled_zips_match_their_kit_folders() {
         for (zip_name, prefix, kit) in [("activity-bench-kit.zip", "activity-bench-kit/", STANDARD_KIT_DIR), ("kit3.zip", "kit3/", ALTERNATE_KIT_DIR)] {
