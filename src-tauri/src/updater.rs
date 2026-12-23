@@ -273,6 +273,16 @@ mod tests {
         assert!(validate_portable_release_zip(b"not a zip").is_err());
     }
 
+    /// Older copies cannot install any update, so new versions must stay out of the manifest that those copies read.
+    #[test]
+    fn new_versions_have_their_own_manifest() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let endpoints = config["plugins"]["updater"]["endpoints"].as_array().unwrap();
+        assert!(!endpoints.is_empty());
+        for url in endpoints { assert!(url.as_str().unwrap().ends_with("/updater/meridian-latest.json"), "{url}"); }
+        assert!(include_str!("../../tools/package.py").contains("MANIFEST = \"meridian-latest.json\""), "package.py writes another file");
+    }
+
     /// Runs the helper on a folder. It writes down what it would start.
     #[cfg(windows)]
     fn update(archive: &[(&str, &str)], installed: &[(&str, &str)]) -> crate::build_repairs::ScratchFolder {
