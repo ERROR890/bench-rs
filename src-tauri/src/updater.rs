@@ -117,7 +117,7 @@ fn app_is_busy(state: &crate::AppState) -> bool {
     let job = state.job_pid.lock().ok().map(|pid| pid.is_some()).unwrap_or(false);
     let build = state.build_active.lock().map(|active| *active).unwrap_or(false);
     let build_pid = state.build_pid.lock().ok().map(|pid| pid.is_some()).unwrap_or(false);
-    job || build || build_pid
+    job || build || build_pid || crate::run_record::runs().elsewhere().is_some()
 }
 
 #[tauri::command]

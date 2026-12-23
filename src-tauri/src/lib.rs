@@ -13,7 +13,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 mod audit;
 mod build_files;
 mod build_repairs;
+mod cli;
 mod family;
+mod flight_backend;
 mod freecam;
 mod flight_zip;
 mod freecam_run;
@@ -26,10 +28,14 @@ mod outcome;
 mod pc_info;
 mod preflight;
 mod receipt;
+mod run_record;
 mod saved_paths;
 mod session_user;
 mod setup_script;
 mod updater;
+
+pub use cli::cli_main;
+use run_record::{RunLock, RunRecord, Runs};
 
 #[derive(Default)]
 struct AppState {
@@ -51,6 +57,8 @@ struct RunContext {
     abort_flag: Arc<Mutex<bool>>,
     started_at: Arc<Mutex<Option<Instant>>>,
     build_active: Arc<Mutex<bool>>,
+    /// Keeps other processes from starting a run while the queue goes on.
+    _lock: Option<Arc<RunLock>>,
 }
 
 struct PreparedRun {
@@ -3295,6 +3303,19 @@ fn allow_no_etw(project: &Value) -> bool {
             .unwrap_or(false)
 }
 
+/// The live status of a run in another process, so the page shows it and Abort works.
+fn live_elsewhere(run: &Value) -> Value {
+    let console = run["console"].as_str().and_then(|id| freecam::Console::parse(id).ok());
+    json!({
+        "state": match run["phase"].as_str() { Some("warmup") => "WARM-UP", _ if run["kind"] == "freecam" => "FREECAM", _ => "RUNNING" },
+        "running": true,
+        "elapsed": run["started_unix"].as_u64().map_or(0, |start| run_record::unix_now().saturating_sub(start)) as f64,
+        "scene": run["scene"].as_str().unwrap_or("-"), "retry": "", "frametime": "-", "draws": "-",
+        "fps": run["live_fps"].as_f64().map_or("-".to_string(), |fps| format!("{:.1}", fps)), "vram": "-",
+        "label": console.map_or("Another Dora window".to_string(), |console| format!("Freecam {}", console.label())),
+    })
+}
+
 fn live_status(state: &State<'_, AppState>, project: &Value) -> Value {
     if let Ok(mut guard) = state.job_pid.lock() {
         if let Some(pid) = *guard {
@@ -3322,6 +3343,7 @@ fn live_status(state: &State<'_, AppState>, project: &Value) -> Value {
             return live;
         }
     }
+    if let Some(run) = run_record::runs().elsewhere() { return live_elsewhere(&run); }
     let mut live = json!({"state":"IDLE","running":false,"elapsed":0.0,"scene":"-","retry":"","frametime":"-","draws":"-","fps":"-","vram":"-","label":""});
     if let Some(sequence) = latest_run_summary_passes(project) {
         live["pass"] = json!(sequence);
@@ -5731,6 +5753,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
     let mut child = first_child;
     let mut prepared = first_prepared;
     loop {
+        let record = begin_record("kit", &prepared.target_slug, &prepared.name);
         let mut finished = monitor_child(&ctx, &mut child, &prepared).await;
         if let Ok(mut guard) = ctx.job_pid.lock() { *guard = None; }
         let aborted = ctx.abort_flag.lock().ok().map(|g| *g).unwrap_or(false);
@@ -5840,6 +5863,11 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             "error"
         };
         let kit_reason = finished.kit_reason.clone();
+        match final_status {
+            "completed" | "cancelled" => record.finish(final_status, ""),
+            "waiting" => record.finish("interrupted", "The run goes on in an elevated window."),
+            _ => record.finish("failed", guard_reason.as_deref().or(kit_reason.as_deref()).unwrap_or("The run failed.")),
+        }
         if final_status == "error" && !prepared.use_kit3 && !had_zip {
             let reason = guard_reason.clone().or_else(|| kit_reason.clone())
                 .unwrap_or_else(|| format!("The run failed with exit {}. The Live Console and the log folder show more.", finished.exit_code));
@@ -5984,6 +6012,13 @@ fn clear_old_stop(kit_root: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Writes down for other processes that a kit run or a build starts.
+fn begin_record(kind: &str, slug: &str, name: &str) -> RunRecord {
+    let started = memguard::utc_now_rfc3339();
+    let stamp: String = started.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    run_record::runs().begin(&format!("{kind}-{stamp}-{slug}"), kind, name, None, &started)
+}
+
 /// Decides whether a new run may start. Callers hold the `build_active` lock while checking and starting.
 fn may_start(job_pid: Option<u32>, build_active: bool) -> Result<(), &'static str> {
     if job_pid.is_some() {
@@ -6068,6 +6103,14 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     if let Err(message) = may_start(early_pid, early_active) {
         return Ok(json!({"ok": false, "message": message}));
     }
+    let lock = match run_record::lock_for_app() {
+        Ok(lock) => lock,
+        Err(message) => {
+            if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
+            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Run blocked: {}", message)}));
+            return Ok(json!({"ok": false, "message": message}));
+        }
+    };
     let st = read_state();
     let selected = {
         let project = active_project(&st);
@@ -6178,6 +6221,7 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
         abort_flag: state.abort_flag.clone(),
         started_at: state.started_at.clone(),
         build_active: state.build_active.clone(),
+        _lock: lock,
     };
     let name = prepared.name.clone();
     tokio::spawn(async move {
@@ -6214,16 +6258,29 @@ async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, 
     spawn_run(app, &state, None, true).await
 }
 
+/// Ends a process and everything it started.
+async fn kill_tree(pid: u32) {
+    let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .output().await;
+}
+
 #[tauri::command]
 async fn abort_active_run(state: State<'_, AppState>) -> Result<Value, String> {
+    if let Some(run) = run_record::runs().elsewhere() {
+        // Only a flight looks for the cancel file.
+        return Ok(match run["run_id"].as_str().filter(|_| run["kind"] == "freecam") {
+            Some(id) => match run_record::runs().request_cancel(id) {
+                Ok(()) => json!({"ok": true, "message": "Abort requested"}),
+                Err(err) => json!({"ok": false, "message": format!("Could not ask the other flight to stop: {}", err)}),
+            },
+            None => json!({"ok": false, "message": "This run was not started in this window. Stop it where it was started."}),
+        });
+    }
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = true; }
     if let Ok(mut q) = state.queue_running.lock() { *q = false; }
     let pids = [state.job_pid.lock().ok().and_then(|g| *g), state.build_pid.lock().ok().and_then(|g| *g)];
-    for pid in pids.into_iter().flatten() {
-        let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output().await;
-    }
+    for pid in pids.into_iter().flatten() { kill_tree(pid).await; }
     if let Ok(mut guard) = state.job_pid.lock() { *guard = None; }
     if let Ok(mut st) = state.job_status.lock() { *st = json!({}); }
     if let Ok(mut started) = state.started_at.lock() { *started = None; }
@@ -6421,6 +6478,10 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     if let Ok(pid) = state.job_pid.lock() {
         if pid.is_some() { return Ok(json!({"ok": false, "message": "A benchmark run is active. Wait for it to finish before building."})); }
     }
+    let lock = match run_record::lock_for_app() {
+        Ok(lock) => lock,
+        Err(message) => return Ok(json!({"ok": false, "message": message})),
+    };
     let st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
@@ -6583,7 +6644,9 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     let queue_path_task = queue_path.clone();
     let ref_task = ref_text.clone();
     let stage_task = stage_cleanup.clone();
+    let record = begin_record("build", &slug, &name);
     tokio::spawn(async move {
+        let _lock = lock;
         let aborted = || abort_flag.lock().map(|flag| *flag).unwrap_or(false);
         let (mut code, log_text) = monitor_setup_child(app_task.clone(), child).await;
         if code != 0 && !aborted() {
@@ -6662,6 +6725,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         } else {
             format!("Build failed (exit {}): {}", code, name_task)
         };
+        record.finish(if ok { "completed" } else if cancelled { "cancelled" } else { "failed" }, if ok { "" } else { &message });
         let _ = app_task.emit("run:log", json!({"stream": if ok { "stdout" } else { "stderr" }, "line": message}));
         let _ = app_task.emit("run:status", json!({
             "state":"BUILD_FINISHED","event":"BUILD_FINISHED","slug":slug_task,"name":name_task,

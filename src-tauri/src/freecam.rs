@@ -1397,8 +1397,20 @@ fn refresh_flight(dir: &Path, flight: &mut Value) {
     }
 }
 
-/// All past flights under `root`, newest first. Unreadable freecam.json files
-/// are skipped, and every returned object gets the flight folder under "dir".
+/// The saved flight in `dir`, up to date, with its folder under "dir" and its ZIP under "zip".
+/// `None` without a readable freecam.json.
+pub fn past_flight(dir: &Path) -> Option<Value> {
+    let mut value: Value = serde_json::from_str(&fs::read_to_string(dir.join("freecam.json")).ok()?).ok()?;
+    if !value.is_object() { return None; }
+    refresh_flight(dir, &mut value);
+    let object = value.as_object_mut()?;
+    object.insert("dir".to_string(), Value::String(dir.display().to_string()));
+    let zip = crate::flight_zip::path_for(dir).filter(|zip| zip.is_file());
+    object.insert("zip".to_string(), zip.map_or(Value::Null, |zip| Value::String(zip.display().to_string())));
+    Some(value)
+}
+
+/// All past flights under `root`, newest first. Unreadable freecam.json files are skipped.
 pub fn history(root: &Path) -> Vec<Value> {
     let mut items: Vec<(SystemTime, String, Value)> = Vec::new();
     let entries = match fs::read_dir(root) {
@@ -1410,19 +1422,11 @@ pub fn history(root: &Path) -> Vec<Value> {
         if !dir.is_dir() {
             continue;
         }
-        let file = dir.join("freecam.json");
-        let Ok(text) = fs::read_to_string(&file) else { continue };
-        let Ok(mut value) = serde_json::from_str::<Value>(&text) else { continue };
-        if !value.is_object() { continue; }
-        refresh_flight(&dir, &mut value);
-        let Some(object) = value.as_object_mut() else { continue };
+        let Some(value) = past_flight(&dir) else { continue };
         let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mtime = fs::metadata(&file)
+        let mtime = fs::metadata(dir.join("freecam.json"))
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        object.insert("dir".to_string(), Value::String(dir.display().to_string()));
-        let zip = crate::flight_zip::path_for(&dir).filter(|zip| zip.is_file());
-        object.insert("zip".to_string(), zip.map_or(Value::Null, |zip| Value::String(zip.display().to_string())));
         items.push((mtime, name, value));
     }
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
