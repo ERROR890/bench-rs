@@ -132,7 +132,7 @@ def build_release(exe, outdir, commit=None):
         print("attach to the release too:", checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA))
 
 
-# v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read latest.json and cannot install any update, so that file stays on v0.2.0-rc3a.
+# v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read latest.json and cannot install any update, so that file stays on v0.2.0-rc3.
 MANIFEST = "meridian-latest.json"
 
 

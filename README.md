@@ -196,7 +196,7 @@ python tools/package.py manifest Meridian-<version>-update-win-x64.zip Meridian-
 
 Attach both zips, the `.sig` and the VIrage source zip to the tagged GitHub release, then put `meridian-latest.json` on the `updater` branch.
 
-Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read it, and their updater closes the app without installing anything. The file stays on v0.2.0-rc3a, so v0.2.0-rc3a and v0.3.0-beta find no update there.
+Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read it, and their updater closes the app without installing anything. The file stays on v0.2.0-rc3, the first version with an updater, so none of them is offered an update.
 
 ## Troubleshooting & Notes
 
