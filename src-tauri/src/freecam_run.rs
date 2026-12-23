@@ -59,8 +59,8 @@ fn kit_fair_dir(project: &Value) -> Option<PathBuf> {
     readable_fair_dir([Some(project_root(project).join("fair")), bundled])
 }
 
-/// A kit folder that Dora wrote as administrator can be closed to a Dora without those rights. Then the kit
-/// that comes with Dora does.
+/// A kit folder that Meridian wrote as administrator can be closed to a Meridian without those rights. Then the kit
+/// that comes with Meridian does.
 fn readable_fair_dir(folders: [Option<PathBuf>; 2]) -> Option<PathBuf> {
     folders.into_iter().flatten().find(|dir| fs::read(dir.join("switches.json")).is_ok() && fs::read_dir(dir.join("profiles")).is_ok())
 }
@@ -268,7 +268,7 @@ impl Flight {
             Some(flown) => freecam::closest_values(&flown.log),
             None => freecam::earlier_warmup_log(&self.root, &self.slug, &console, &self.build_exe)
                 .and_then(|log| audit::read_log_tail(&log, LOG_TAIL_BYTES).ok())
-                // Flights from before Dora chose the console ran as a Series X.
+                // Flights from before Meridian chose the console ran as a Series X.
                 .filter(|log| audit::other_console(log, console.id()).is_none())
                 .map(|log| freecam::closest_values(&log)).unwrap_or_default(),
         };
@@ -385,7 +385,7 @@ impl Flight {
                         // Abort in this process ends the backend itself.
                         if !stopped && record.cancel_requested() {
                             stopped = true;
-                            log(&*self.sink, "stderr", "Freecam: stopped from another Dora window or program.".to_string());
+                            log(&*self.sink, "stderr", "Freecam: stopped from another Meridian window or program.".to_string());
                             if let Some(pid) = child.id() { kill_tree(pid).await; }
                         }
                     }
@@ -504,13 +504,13 @@ fn last_fps(log: &str) -> Option<String> {
     })
 }
 
-/// The VIrage that comes with Dora: the `virage` folder beside its program. `None` when it is not there.
+/// The VIrage that comes with Meridian: the `virage` folder beside its program. `None` when it is not there.
 fn bundled_tool(program: Option<&Path>) -> Option<PathBuf> {
     let folder = program?.parent()?.join("virage");
     folder.join("virage.exe").is_file().then_some(folder)
 }
 
-/// The VIrage to fly with: the folder the user chose, or else the one that comes with Dora.
+/// The VIrage to fly with: the folder the user chose, or else the one that comes with Meridian.
 fn tool_folder(project: &Value, program: Option<&Path>) -> Option<PathBuf> {
     let chosen = text(project, "freecam_tool").trim();
     if chosen.is_empty() { bundled_tool(program) } else { Some(PathBuf::from(chosen)) }
@@ -546,7 +546,7 @@ pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
     let path = path.trim().trim_matches('"').to_string();
     let back_to_bundled = path.is_empty() && bundled_tool(std::env::current_exe().ok().as_deref()).is_some();
     if back_to_bundled {
-        // An empty field means the VIrage that comes with Dora.
+        // An empty field means the VIrage that comes with Meridian.
     } else if let Err(message) = freecam::find_tool(Path::new(&path)) { return Ok(json!({"ok": false, "message": message})); }
     let mut st = read_state();
     let idx = active_index(&st);
@@ -555,7 +555,7 @@ pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
     Ok(json!({"ok": true, "message": "VIrage folder saved."}))
 }
 
-/// Packs the results of a flight that has no ZIP, such as one an older Dora flew.
+/// Packs the results of a flight that has no ZIP, such as one an older Meridian flew.
 #[tauri::command]
 pub(crate) async fn zip_flight(dir: String) -> Value {
     let project = active_project(&read_state()).clone();
@@ -563,7 +563,7 @@ pub(crate) async fn zip_flight(dir: String) -> Value {
     let packed = tokio::task::spawn_blocking(move || {
         let flight = PathBuf::from(dir.trim());
         let real = |path: &Path| fs::canonicalize(path).ok();
-        // Only a flight of Dora's own, so the page cannot pack another folder.
+        // Only a flight of Meridian's own, so the page cannot pack another folder.
         if real(&root).is_none() || flight.parent().and_then(real) != real(&root) || !flight.join("freecam.json").is_file() {
             return Err(format!("Not a freecam flight: {}", display_path(&flight)));
         }
@@ -630,7 +630,7 @@ async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, conso
         return refuse("Cancelled.".into());
     }
     {
-        let mut active = parts.build_active.lock().map_err(|_| "Dora's run state is broken. Restart Dora.".to_string())?;
+        let mut active = parts.build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
         let running = parts.job_pid.lock().ok().and_then(|pid| *pid);
         if let Err(message) = may_start(running, *active) {
             drop(active);
@@ -692,7 +692,7 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
     let tool = freecam::find_tool(&tool)?;
     log(&*sink, "stdout", match tool.version.as_deref() {
         Some(freecam::FORK_VERSION) => format!("Freecam: VIrage {}.", freecam::FORK_VERSION),
-        version => format!("Freecam: VIrage {}, not the version that comes with Dora. It flies by its own rules.", version.unwrap_or("of an unknown version")),
+        version => format!("Freecam: VIrage {}, not the version that comes with Meridian. It flies by its own rules.", version.unwrap_or("of an unknown version")),
     });
     let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
     if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
@@ -712,7 +712,7 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
         .ok_or("The Save-Game Kit (kit4) switches.json could not be read.")?;
     let prefixes = settings_prefixes(&work, &slug, &build_exe, family);
     if prefixes.is_empty() {
-        log(&*sink, "stderr", "Note: Dora could not find the settings names of this build, so the console settings may not reach it.".into());
+        log(&*sink, "stderr", "Note: Meridian could not find the settings names of this build, so the console settings may not reach it.".into());
     }
     let shader_replace = if family == "cnf" { build_exe.parent().and_then(|dir| preflight::resolve_shader_replace(dir, None)) } else { None };
     let victory_env = if is_victory(&work, &slug, &name, &source, family) {
@@ -873,7 +873,7 @@ mod tests {
     #[test]
     fn the_chosen_virage_goes_before_the_bundled_one() {
         let dir = build_repairs::ScratchFolder::new("virage").unwrap();
-        let dora = dir.0.join("Dora-Bench.exe");
+        let dora = dir.0.join("Meridian.exe");
         let folder = |project: Value| tool_folder(&project, Some(&dora));
         assert_eq!(folder(json!({})), None);
         fs::create_dir(dir.0.join("virage")).unwrap();

@@ -1,4 +1,4 @@
-# ---- Added by Dora Bench ----------------------------------------------------------------------------------------
+# ---- Added by Meridian ----------------------------------------------------------------------------------------
 # These wrap the kit's functions above. The kit's own versions stay in the two variables.
 $DoraKitCompile = ${function:Invoke-Cargo}
 $DoraKitDownload = ${function:Get-Verified}

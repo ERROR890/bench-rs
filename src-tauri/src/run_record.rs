@@ -1,4 +1,4 @@
-//! Tells other processes which run is active: Dora's window and `dora-bench-cli` never run at the same time,
+//! Tells other processes which run is active: Meridian's window and `meridian-cli` never run at the same time,
 //! and each can read what the other one flies. In `<app data>\runs`:
 //!
 //! - `run.lock`: empty. Whoever runs a flight, a kit or a build holds an exclusive lock on it. Windows frees the
@@ -41,7 +41,7 @@ pub(crate) fn lock_for_app() -> Result<Option<Arc<RunLock>>, String> {
     match runs().acquire() {
         Ok(lock) => Ok(Some(lock)),
         Err(LockError::Unavailable(_)) => Ok(None),
-        Err(LockError::Busy) => Err("A run outside this Dora window is active. Wait for it to finish. Abort can stop it if it is a freecam flight.".to_string()),
+        Err(LockError::Busy) => Err("A run outside this Meridian window is active. Wait for it to finish. Abort can stop it if it is a freecam flight.".to_string()),
     }
 }
 

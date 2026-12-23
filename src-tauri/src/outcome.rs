@@ -321,7 +321,7 @@ pub(crate) fn of_flight(row: &Value) -> Value {
     let part = last_part(row);
     let failure_code = nested_text(row, part, "failure_code").unwrap_or_default();
     let lowered = status.to_lowercase();
-    // In Dora's version of VIrage a zone that does not count no longer ends the flight. Its first build, in
+    // In Meridian's version of VIrage a zone that does not count no longer ends the flight. Its first build, in
     // v0.2.0-rc1, wrote down a profile instead of the version.
     let flies_on = row["virage_version"].is_string() || row["virage_profile"] == "relaxed";
     if status == "contaminated" && !crashed && failure_code.is_empty() && flies_on {

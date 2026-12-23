@@ -1,8 +1,11 @@
 //! Manual in-app updates for the portable Windows release.
 //!
 //! The Tauri updater plugin checks the signed update manifest and verifies the downloaded
-//! archive. Dora Bench then swaps its own folder (exe, kits and VIrage) after it exits, because
+//! archive. Meridian then swaps its own folder (exe, kits and VIrage) after it exits, because
 //! the release is a portable ZIP rather than an installer.
+//!
+//! Up to v0.2.0-rc3a the app was called Dora Bench, and its updater only takes an archive with `Dora Bench/Dora-Bench.exe`
+//! and starts that exe again. So the update archive has that layout, with Meridian.exe beside it.
 
 use std::fs;
 use std::io::Cursor;
@@ -14,8 +17,11 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
-const RELEASE_ROOT: &str = "Dora Bench";
-const RELEASE_EXE: &str = "Dora-Bench.exe";
+/// The folder in the archive: of the download, and of the update archive.
+const RELEASE_ROOTS: [&str; 2] = ["Meridian", "Dora Bench"];
+const RELEASE_EXE: &str = "Meridian.exe";
+/// The name of the exe up to v0.2.0-rc3a. A folder that was updated from there still has it.
+const OLD_EXE: &str = "Dora-Bench.exe";
 const MAX_UPDATE_BYTES: usize = 512 * 1024 * 1024;
 const UPDATE_HELPER: &str = r#"param(
     [Parameter(Mandatory=$true)][string]$Zip,
@@ -30,19 +36,23 @@ function Write-Log([string]$Message) {
         Add-Content -LiteralPath $Log -Value ("{0} {1}" -f (Get-Date -Format o), $Message)
     } catch { }
 }
-$stage = Join-Path ([IO.Path]::GetTempPath()) ("dorabench-update-" + [Guid]::NewGuid().ToString("N"))
+$stage = Join-Path ([IO.Path]::GetTempPath()) ("meridian-update-" + [Guid]::NewGuid().ToString("N"))
 try {
     Write-Log "waiting for process $WaitPid"
     try { Wait-Process -Id $WaitPid -Timeout 90 -ErrorAction Stop } catch { }
     Start-Sleep -Milliseconds 500
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Expand-Archive -LiteralPath $Zip -DestinationPath $stage -Force
-    $payload = Join-Path $stage "Dora Bench"
-    if (-not (Test-Path (Join-Path $payload "Dora-Bench.exe"))) { throw "Update archive has no Dora Bench/Dora-Bench.exe" }
+    $payload = @("Meridian", "Dora Bench") | ForEach-Object { Join-Path $stage $_ } | Where-Object { Test-Path (Join-Path $_ "Meridian.exe") } | Select-Object -First 1
+    if (-not $payload) { throw "Update archive has no Meridian.exe" }
     New-Item -ItemType Directory -Force -Path $Target | Out-Null
-    & robocopy.exe $payload $Target /E /IS /IT /R:2 /W:1 /NJH /NJS /NP | Out-Null
+    & robocopy.exe $payload $Target /E /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
     $code = $LASTEXITCODE
     if ($code -ge 8) { throw "robocopy failed with exit code $code" }
+    # Shortcuts to the old name must not start an old version.
+    $old = Join-Path $Target "Dora-Bench.exe"
+    if (Test-Path -LiteralPath $old) { Copy-Item -LiteralPath (Join-Path $Target "Meridian.exe") -Destination $old -Force }
+    $Exe = Join-Path $Target "Meridian.exe"
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Zip -Force -ErrorAction SilentlyContinue
     Write-Log "updated $Target; starting $Exe"
@@ -65,8 +75,8 @@ fn error_text(err: impl std::fmt::Display) -> String {
     }
 }
 
-/// A downloaded release ZIP must be the portable Dora Bench archive and may not contain paths
-/// that escape its `Dora Bench/` folder.
+/// A downloaded release ZIP must be the portable Meridian archive and may not contain paths
+/// that escape its one folder.
 fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > MAX_UPDATE_BYTES {
         return Err("The update package is larger than 512 MB.".into());
@@ -74,14 +84,16 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| format!("The update package is not a valid ZIP: {}", err))?;
     let mut has_exe = false;
-    let mut entries = 0usize;
+    let mut root = None;
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|err| format!("Could not read the update package: {}", err))?;
         let raw = file.name().replace('\\', "/");
         if raw.ends_with('/') { continue; }
-        entries += 1;
-        let rel = raw.strip_prefix(&format!("{}/", RELEASE_ROOT))
+        let (folder, rel) = raw.split_once('/').filter(|(folder, _)| RELEASE_ROOTS.contains(folder))
             .ok_or_else(|| format!("Unexpected file in the update package: {}", raw))?;
+        if root.get_or_insert_with(|| folder.to_string()) != folder {
+            return Err(format!("Unexpected file in the update package: {}", raw));
+        }
         if rel.is_empty()
             || rel.starts_with('/')
             || rel.contains(':')
@@ -91,21 +103,21 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
         }
         if rel == RELEASE_EXE { has_exe = true; }
     }
-    if entries == 0 || !has_exe {
-        return Err("The update package has no Dora Bench/Dora-Bench.exe.".into());
+    if !has_exe {
+        return Err("The update package has no Meridian.exe.".into());
     }
     Ok(())
 }
 
 fn ensure_writable_folder(dir: &Path) -> Result<(), String> {
-    let probe = dir.join(format!(".dora-update-probe-{}.tmp", std::process::id()));
+    let probe = dir.join(format!(".meridian-update-probe-{}.tmp", std::process::id()));
     let opened = fs::OpenOptions::new().write(true).create_new(true).open(&probe);
     match opened {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
             Ok(())
         }
-        Err(err) => Err(format!("The Dora Bench folder {} cannot be updated: {}", dir.display(), err)),
+        Err(err) => Err(format!("The Meridian folder {} cannot be updated: {}", dir.display(), err)),
     }
 }
 
@@ -151,12 +163,12 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
     let state = app.state::<crate::AppState>();
     if app_is_busy(&state) { return Err(busy_message().into()); }
 
-    let exe = std::env::current_exe().map_err(|err| format!("Could not find Dora Bench's exe: {}", err))?;
-    if exe.file_name().and_then(|name| name.to_str()) != Some(RELEASE_EXE) {
-        return Err("In-app updates are for the packaged Dora Bench release. Download the latest ZIP from GitHub Releases.".into());
+    let exe = std::env::current_exe().map_err(|err| format!("Could not find Meridian's exe: {}", err))?;
+    if !exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| [RELEASE_EXE, OLD_EXE].contains(&name)) {
+        return Err("In-app updates are for the packaged Meridian release. Download the latest ZIP from GitHub Releases.".into());
     }
     let target = exe.parent().map(Path::to_path_buf)
-        .ok_or("Could not find Dora Bench's folder.")?;
+        .ok_or("Could not find Meridian's folder.")?;
     ensure_writable_folder(&target)?;
 
     let update = app
@@ -165,7 +177,7 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         .check()
         .await
         .map_err(|err| error_text(err))?
-        .ok_or("Dora Bench is already up to date.")?;
+        .ok_or("Meridian is already up to date.")?;
 
     let bytes = update
         .download(|_chunk, _total| {}, || {})
@@ -177,7 +189,7 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
 
     let updates = crate::app_data_dir().join("updates");
     fs::create_dir_all(&updates).map_err(|err| format!("Could not create {}: {}", updates.display(), err))?;
-    let zip_path = updates.join(format!("Dora-Bench-{}-update.zip", update.version));
+    let zip_path = updates.join(format!("Meridian-{}-update.zip", update.version));
     let script_path = updates.join("apply-update.ps1");
     let log_path = updates.join("apply-update.log");
     fs::write(&zip_path, &bytes).map_err(|err| format!("Could not save the update: {}", err))?;
@@ -196,6 +208,8 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Started from PowerShell 7, the app has its module path, and Windows PowerShell cannot unpack the archive with those modules.
+    command.env_remove("PSModulePath");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -215,7 +229,7 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         "ok": true,
         "installing": true,
         "version": update.version,
-        "message": format!("Installing Dora Bench {}. It will close and restart to finish.", update.version),
+        "message": format!("Installing Meridian {}. It will close and restart to finish.", update.version),
     }))
 }
 
@@ -234,31 +248,57 @@ mod tests {
     }
 
     #[test]
-    fn accepts_a_portable_release_zip() {
-        let bytes = release_zip(&[
-            ("Dora Bench/Dora-Bench.exe", "MZ"),
-            ("Dora Bench/kit4/Start-Bench.ps1", "# kit"),
-            ("Dora Bench/virage/virage.exe", "MZ"),
-        ]);
-        assert!(validate_portable_release_zip(&bytes).is_ok());
+    fn accepts_the_download_and_the_update_archive() {
+        for root in RELEASE_ROOTS {
+            let names = ["Meridian.exe", "kit4/Start-Bench.ps1", "virage/virage.exe"].map(|name| format!("{root}/{name}"));
+            assert!(validate_portable_release_zip(&release_zip(&names.each_ref().map(|name| (name.as_str(), "MZ")))).is_ok(), "{root}");
+        }
     }
 
     #[test]
     fn rejects_unexpected_or_unsafe_entries() {
-        let flat = release_zip(&[("freecam.json", "{}"), ("Dora Bench/Dora-Bench.exe", "MZ")]);
-        assert!(validate_portable_release_zip(&flat).unwrap_err().contains("Unexpected file"));
-        let escape = release_zip(&[("Dora Bench/../evil.txt", "x"), ("Dora Bench/Dora-Bench.exe", "MZ")]);
-        assert!(validate_portable_release_zip(&escape).unwrap_err().contains("Unsafe path"));
-        let missing = release_zip(&[("Dora Bench/kit4/Start-Bench.ps1", "# kit")]);
-        assert!(validate_portable_release_zip(&missing).unwrap_err().contains("Dora-Bench.exe"));
+        let refused = |entries: &[(&str, &str)]| validate_portable_release_zip(&release_zip(entries)).unwrap_err();
+        assert!(refused(&[("freecam.json", "{}"), ("Meridian/Meridian.exe", "MZ")]).contains("Unexpected file"));
+        assert!(refused(&[("Other/Meridian.exe", "MZ")]).contains("Unexpected file"));
+        assert!(refused(&[("Meridian/Meridian.exe", "MZ"), ("Dora Bench/Dora-Bench.exe", "MZ")]).contains("Unexpected file"), "one folder only");
+        assert!(refused(&[("Meridian/../evil.txt", "x"), ("Meridian/Meridian.exe", "MZ")]).contains("Unsafe path"));
+        assert!(refused(&[("Meridian/kit4/Start-Bench.ps1", "# kit")]).contains("Meridian.exe"));
+        assert!(refused(&[("Dora Bench/Dora-Bench.exe", "MZ")]).contains("Meridian.exe"), "a release from before the new name");
         assert!(validate_portable_release_zip(b"not a zip").is_err());
     }
 
+    /// Runs the helper on a folder. It writes down what it would start.
+    #[cfg(windows)]
+    fn update(archive: &[(&str, &str)], installed: &[(&str, &str)]) -> crate::build_repairs::ScratchFolder {
+        let dir = crate::build_repairs::ScratchFolder::new("update").unwrap();
+        let target = dir.0.join("Dora Bench");
+        fs::create_dir_all(&target).unwrap();
+        for (name, body) in installed { fs::write(target.join(name), body).unwrap(); }
+        fs::write(dir.0.join("update.zip"), release_zip(archive)).unwrap();
+        let start = "Start-Process -FilePath $Exe -WorkingDirectory $Target";
+        assert_eq!(UPDATE_HELPER.matches("Start-Process").count(), UPDATE_HELPER.matches(start).count());
+        fs::write(dir.0.join("apply.ps1"), UPDATE_HELPER.replace(start, "Write-Log \"started $Exe\"")).unwrap();
+        let mut command = Command::new("powershell.exe");
+        command.env_remove("PSModulePath");
+        let _ = command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(dir.0.join("apply.ps1"))
+            .arg("-Zip").arg(dir.0.join("update.zip")).arg("-Target").arg(&target).arg("-Exe").arg(target.join("Dora-Bench.exe"))
+            // No process has this id.
+            .arg("-WaitPid").arg("999999999").arg("-Log").arg(dir.0.join("log.txt")).output().unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
     #[test]
-    fn update_helper_replaces_the_release_folder_and_restarts() {
-        assert!(UPDATE_HELPER.contains("Dora Bench"));
-        assert!(UPDATE_HELPER.contains("robocopy.exe"));
-        assert!(UPDATE_HELPER.contains("Expand-Archive"));
-        assert!(UPDATE_HELPER.contains("Start-Process -FilePath $Exe"));
+    fn the_helper_updates_folders_of_both_names() {
+        let archive = [("Dora Bench/Meridian.exe", "new"), ("Dora Bench/Dora-Bench.exe", "new"), ("Dora Bench/LICENSE", "text")];
+        let read = |dir: &crate::build_repairs::ScratchFolder, name: &str| fs::read_to_string(dir.0.join("Dora Bench").join(name)).ok();
+        let old = update(&archive, &[("Dora-Bench.exe", "old"), ("own.txt", "mine")]);
+        for name in ["Meridian.exe", "Dora-Bench.exe"] { assert_eq!(read(&old, name).as_deref(), Some("new"), "{name}"); }
+        assert_eq!(read(&old, "own.txt").as_deref(), Some("mine"));
+        let log = fs::read_to_string(old.0.join("log.txt")).unwrap();
+        assert!(log.trim_end().ends_with("Meridian.exe") && log.contains("started ") && !log.contains("FAILED"), "{log}");
+        let new = update(&archive, &[("Meridian.exe", "old")]);
+        assert_eq!(read(&new, "Meridian.exe").as_deref(), Some("new"));
+        assert_eq!(read(&new, "Dora-Bench.exe"), None, "a new install does not get the old name");
     }
 }
