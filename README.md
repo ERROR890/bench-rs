@@ -119,7 +119,7 @@ meridian-cli parity --run-id <id> --json
 | `live_fps` | number or null | |
 | `result` | object or null | For a flight that ended, only with `--run-id`: `outcome` (`code`, `label`, `reason`), `complete`, `comparable`, `fps`, `low_1pct_fps`, `frames`, `has_parity_report` |
 
-Flights from before v0.2.0-rc3a have no record, so some of these fields are missing.
+Flights from before v0.3.0-rc1 have no record, so some of these fields are missing.
 
 **`parity`** is the `gate_receipt.json` of the flight, with local paths replaced by `<path>`:
 
