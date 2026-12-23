@@ -185,7 +185,7 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 ## In-app updates
 
-**Settings > App Updates** has a manual **Check for updates** button. Meridian makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` from the `updater` branch of the repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the Meridian folder, and restarts Meridian.
+**Settings > App Updates** has a manual **Check for updates** button. Meridian makes no update request on startup or in the background. Pressing the button downloads `latest.json` from the `updater` branch of the repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the Meridian folder, and restarts Meridian.
 
 The signing key is the one of Dora Bench (ID `941DA758C5244BE8`), so installed copies accept Meridian. The private key stays out of the repository and outside release zips. After building a release:
 
@@ -194,9 +194,7 @@ npx --yes @tauri-apps/cli@2 signer sign --private-key-path <private-key-path> --
 python tools/package.py manifest Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
 ```
 
-Attach both zips, the `.sig` and the VIrage source zip to the tagged GitHub release, then put `meridian-latest.json` on the `updater` branch.
-
-Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read it, and their updater closes the app without installing anything. The file stays on v0.2.0-rc3a, so v0.2.0-rc3a and v0.3.0-beta find no update there.
+Attach both zips, the `.sig` and the VIrage source zip to the tagged GitHub release, then put `latest.json` on the `updater` branch. Copies up to v0.2.0-rc3a read `https://raw.githubusercontent.com/ERROR890/bench-rs/updater/latest.json`, so that address must keep answering after the repository is renamed.
 
 ## Troubleshooting & Notes
 

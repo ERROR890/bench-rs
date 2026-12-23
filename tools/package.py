@@ -5,7 +5,7 @@
   python tools/package.py internal <exe> <commit>
                                                   build a tester zip in artifacts/, not for publishing
   python tools/package.py manifest <update zip> <sig> <outdir> [notes]
-                                                  write meridian-latest.json for the in-app updater
+                                                  write latest.json for the in-app updater
 
 <exe> is target/release/meridian.exe. meridian-cli.exe must be beside it.
 
@@ -132,10 +132,6 @@ def build_release(exe, outdir, commit=None):
         print("attach to the release too:", checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA))
 
 
-# v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read latest.json and cannot install any update, so that file stays on v0.2.0-rc3a.
-MANIFEST = "meridian-latest.json"
-
-
 def build_manifest(zip_path, sig_path, outdir, notes=""):
     version = json.loads((REPO / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"]
     with zipfile.ZipFile(zip_path) as archive:
@@ -154,7 +150,7 @@ def build_manifest(zip_path, sig_path, outdir, notes=""):
         "platforms": {"windows-x86_64": {"signature": signature, "url": url}},
     }
     outdir.mkdir(parents=True, exist_ok=True)
-    target = outdir / MANIFEST
+    target = outdir / "latest.json"
     target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(target)
     print("sha256", hashlib.sha256(target.read_bytes()).hexdigest())
