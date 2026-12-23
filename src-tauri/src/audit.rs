@@ -305,6 +305,10 @@ fn value_ok(key: &str, expected: &str, actual: &str, fps_cap: u32) -> bool {
     if expected == actual {
         return true;
     }
+    // The game's quality level 4 is called Custom. Some builds print the name, some the number.
+    if matches!(key, "volumetrics_quality" | "water_quality") && expected == "4" && actual.eq_ignore_ascii_case("custom") {
+        return true;
+    }
     let (e, a) = match (parse_num(expected), parse_num(actual)) {
         (Some(e), Some(a)) => (e, a),
         _ => return false,
@@ -1793,7 +1797,7 @@ run complete\n";
 {"pattern":"(fast.?float|half precision)[^=\\n]*\\b(on|live|active)\\b","what":"shader precision lowered"},
 {"pattern":"dropped per frame: (0\\.[1-9]|[1-9][0-9.]*) without a host pipeline","what":"draws dropped while their pipeline is missing"},
 {"pattern":"stream loads refused [1-9][0-9]* for the title's budget","what":"texture streaming held back by a budget"},
-{"pattern":"native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_(NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
+{"pattern":"native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_(NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|\\b[A-Z0-9]+_FAST_MATH[ \\t]*=[ \\t]*([1-9]|(all|on|true|yes)\\b)|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
 ]}"#;
 
     fn empty_expect() -> &'static BTreeMap<String, String> {
@@ -2659,6 +2663,38 @@ host device: native 16-bit asked=false\n"
                 assert_eq!(pattern(&cuts), pattern(&kit_cuts()));
             }
         }
+    }
+
+    #[test]
+    fn fast_math_is_a_shortcut_wherever_it_stands_in_the_line() {
+        let cuts = kit_cuts();
+        for line in [
+            "launch: LARP_FAST_MATH=1",
+            "launch: MOTHERCORE_FAST_MATH=1 MOTHERCORE_FP16=0",
+            "settings in effect (5/16): LARP_FAST_MATH=1; LARP_FILM_GRAIN=on",
+            "launch: VICTORY_FAST_MATH = 1 VICTORY_DOF=on",
+            "launch: LARP_FAST_MATH=all LARP_DOF=on",
+        ] {
+            let a = audit(&cuts_input(COLD_OK, &format!("{MEASURED_OK}{line}\n"), &cuts));
+            assert_eq!(a.findings.len(), 1, "line was {line:?}");
+            assert_eq!(a.findings[0].what, "shortcut_or_override: shader math lowered (16-bit / fast options)");
+            assert_eq!(a.parity.status, GateStatus::Fail);
+        }
+        for line in ["launch: LARP_FAST_MATH=0 LARP_FILM_GRAIN=1", "launch: LARP_FAST_MATH= LARP_FILM_GRAIN=1", "launch: LARP_FAST_MATH=off"] {
+            let a = audit(&cuts_input(COLD_OK, &format!("{MEASURED_OK}{line}\n"), &cuts));
+            assert!(a.findings.is_empty(), "line was {line:?}, first finding was {:?}", a.findings.first());
+        }
+    }
+
+    #[test]
+    fn custom_is_level_4_for_volumetrics_and_water_only() {
+        for key in ["volumetrics_quality", "water_quality"] {
+            assert!(value_ok(key, "4", "custom", 60));
+            assert!(value_ok(key, "4", "4", 60));
+            assert!(!value_ok(key, "4", "ultra", 60));
+            assert!(!value_ok(key, "3", "custom", 60));
+        }
+        assert!(!value_ok("lighting_quality", "4", "custom", 60));
     }
 
     #[test]

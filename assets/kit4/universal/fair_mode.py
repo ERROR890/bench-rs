@@ -221,6 +221,10 @@ def read_log(path: Path) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+# The game's quality level 4 is called Custom. Some builds print the name, some the number.
+LEVEL_4_KEYS = ("volumetrics_quality", "water_quality")
+
+
 def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_settings: bool):
     out = Path(out)
     expect = {}
@@ -249,6 +253,9 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
                 k, _, v = kv.partition("=")
                 if k:
                     got[k] = v
+            for k in LEVEL_4_KEYS:
+                if got.get(k, "").lower() == "custom":
+                    got[k] = "4"
             wrong, missing = {}, []
             for k, want in expect.items():
                 if tag.endswith("-rtoff") and k in RT_KEYS:
