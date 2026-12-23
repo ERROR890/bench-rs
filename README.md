@@ -83,7 +83,7 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 `0.1.0-beta -> 0.1.0-rc1 -> 0.1.0-rc2 -> 0.1.0`
 
-The upcoming pre-release target is `0.2.0-rc3`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
+The upcoming pre-release target is `0.2.0-rc3a`. Beta and release candidate builds do not increment the minor or patch number. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `bench-studio` entry in `Cargo.lock`.
 
 ## In-app updates
 
