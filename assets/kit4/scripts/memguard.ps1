@@ -55,10 +55,12 @@ try { (Get-Process -Id $PID).PriorityClass = 'High' } catch {}
 function Say([string]$s) { for ($i = 0; $i -lt 5; $i++) { try { [IO.File]::AppendAllText($log, "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $s`r`n"); return } catch { Start-Sleep -Milliseconds 200 } } }
 function Get-BenchedBuilds {
     $names = @(Get-Content (Join-Path $Kit 'queue.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { ($_ -split '\|')[2] } | Where-Object { $_ } | Select-Object -Unique)
-    if (-not $names.Count) { return }
     $root = $BuildsDir.TrimEnd('\') + '\'
-    $game = [int]"0$(Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)"
-    Get-Process $names -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $game -or ($_.Path -and $_.Path.StartsWith($root, 'OrdinalIgnoreCase')) }
+    # The game itself can have another name than the program in the queue, which may only be its launcher.
+    $id, $name = "$(Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)" -split ' ', 2
+    $game = if ($id -match '^\d+$' -and $name) { Get-Process -Id $id -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq $name } }
+    $queued = if ($names.Count) { Get-Process $names -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root, 'OrdinalIgnoreCase') } }
+    @($game) + @($queued) | Where-Object { $_ } | Sort-Object Id -Unique
 }
 Say "watchdog started (pid $PID, bench pid $ParentPid)"
 $tick = 0

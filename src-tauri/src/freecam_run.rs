@@ -369,6 +369,8 @@ impl Flight {
         let report = measured.and_then(|flown| flown.report.as_ref());
         let mut summary = freecam::summary(&meta, warm_report, report);
         summary["slug"] = json!(self.slug);
+        // Which kit rules it flew with; flights without this are from before the rules had a version.
+        summary["rules"] = self.switches["rules"].clone();
         summary["nvidia_heap"] = json!(self.nvidia_heap);
         summary["cancelled"] = json!(self.aborted());
         summary["note"] = json!(measured.or(warmup).and_then(|flown| flown.exit_note));
@@ -390,7 +392,7 @@ impl Flight {
             let mut expect = audit::parse_expect(&expect);
             for value in &measured.closest { expect.insert(value.key.clone(), value.used.clone()); }
             summary["closest_values"] = json!(measured.closest);
-            let checked = audit::audit(&audit::Input {
+            let mut checked = audit::audit(&audit::Input {
                 cold_log: warmup.map(|flown| flown.log.as_str()).unwrap_or(""),
                 measured_log: &measured.log,
                 expect: &expect,
@@ -401,10 +403,16 @@ impl Flight {
                 frame_generation_off: None,
                 completed: report.is_some_and(|r| r.complete()),
             });
+            if let Some(reason) = freecam::substitute_reason(&summary) {
+                summary["comparable"] = json!(false);
+                checked.hold(&reason);
+            }
             let run_status = if report.is_some_and(|r| r.complete()) { "COMPLETED" } else { "FAILED" };
             let run_dir = flight.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let mut receipt = checked.to_json(&run_dir, &memguard::utc_now_rfc3339(), run_status);
             receipt["closest_values"] = json!(measured.closest);
+            receipt["comparable"] = summary["comparable"].clone();
+            receipt["rules"] = self.switches["rules"].clone();
             summary["check"] = json!({"overall": receipt["overall"], "gates": receipt["gates"], "parity": receipt["parity"],
                 "findings": checked.findings.iter().map(|f| json!({"what": f.what, "evidence": f.evidence})).collect::<Vec<_>>()});
             self.write_json(&flight.join("gate_receipt.json"), &receipt);

@@ -68,7 +68,7 @@ pub fn read_gate_receipt(path: &Path) -> Option<ReceiptSummary> {
 pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
     let obj = value.as_object()?;
 
-    let overall = obj
+    let mut overall = obj
         .get("overall")
         .and_then(|v| v.as_str())
         .and_then(Verdict::parse);
@@ -101,11 +101,35 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
         }
     }
 
+    // A kit from before 23 Dec 2026 can say PASS next to a shortcut or a wrong console value it found itself.
+    let problems = parity_problems(&value["parity"]);
+    if overall == Some(Verdict::Pass) && !problems.is_empty() {
+        overall = Some(Verdict::Reject);
+        reasons.extend(short_detail(&problems.join("; ")).map(|detail| format!("Parity: FAIL {detail}")));
+    }
+
     Some(ReceiptSummary {
         overall,
         reasons,
         run_status,
     })
+}
+
+/// What a kit's own fair check found that rules out publishing.
+fn parity_problems(parity: &serde_json::Value) -> Vec<String> {
+    let mut problems: Vec<String> = parity["findings"].as_array().into_iter().flatten()
+        .filter_map(|finding| {
+            let kind = finding["kind"].as_str()?;
+            ["shortcut active", "console values not held", "black picture"].contains(&kind).then(|| {
+                let what = finding["what"].as_str().map(|what| format!(": {what}")).unwrap_or_default();
+                format!("{kind} [{}]{what}", finding["pass"].as_str().unwrap_or("?"))
+            })
+        })
+        .collect();
+    if problems.is_empty() && parity["consoleValuesHeld"] == false {
+        problems.push("console values not held".to_string());
+    }
+    problems
 }
 
 /// Streaming SHA-256 of a file, lowercase hex.
@@ -443,6 +467,25 @@ mod tests {
         fs::write(&zip, b"changed-result-bytes").unwrap();
         assert_eq!(verify_ready_marker(&ready), Ok(false));
         assert!(verify_ready_marker(&dir.path.join("missing.ready")).is_err());
+    }
+
+    #[test]
+    fn a_pass_next_to_a_shortcut_or_a_wrong_console_value_is_not_publishable() {
+        let receipt = |parity: serde_json::Value| {
+            parse_gate_receipt(&serde_json::json!({"overall": "PASS", "gates": {"G1": {"status": "PASS"}}, "parity": parity})).unwrap()
+        };
+        let listed = serde_json::json!({"pass": "city", "kind": "not in read-back", "keys": ["x"]});
+        assert_eq!(receipt(serde_json::json!({"consoleValuesHeld": true, "findings": [listed]})).overall, Some(Verdict::Pass));
+        assert_eq!(receipt(serde_json::Value::Null).overall, Some(Verdict::Pass));
+        for parity in [
+            serde_json::json!({"consoleValuesHeld": true, "findings": [{"pass": "city", "kind": "shortcut active", "what": "texture levels capped"}]}),
+            serde_json::json!({"consoleValuesHeld": false, "findings": [{"pass": "city", "kind": "console values not held"}]}),
+            serde_json::json!({"consoleValuesHeld": false, "findings": []}),
+        ] {
+            let read = receipt(parity);
+            assert_eq!(read.overall, Some(Verdict::Reject));
+            assert_eq!(read.reasons.len(), 1, "{:?}", read.reasons);
+        }
     }
 
     #[test]

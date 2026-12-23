@@ -73,7 +73,8 @@ like Dora, the git page holds only a launcher and not the source. Those can't be
    launchers in `builds\_auto\`.
 
 VIcious, MiniXS and SHADDER have hand-made launchers (`builds\vicious`, `builds\minixs`, `builds\shadder`),
-because the site's runs of them used the authors' own settings.
+because the site's runs of them used the authors' own settings. Since 23 Dec 2026 SHADDER runs with the bench standard
+below, like every other build: its launcher's tuning for an 8 GB NVIDIA card is no longer set.
 
 **How the generic launchers run a build** (the bench standard, the same for every build):
 

@@ -515,6 +515,15 @@ pub fn closest_values(log: &str) -> Vec<Closest> {
     found
 }
 
+/// Why a flight with substitute values is not comparable: the build did other work than the console and than
+/// builds that offer the console's value. `None` for a flight that used the console's own values.
+pub fn substitute_reason(flight: &Value) -> Option<String> {
+    let part = |value: &Value, key: &str| value[key].as_str().unwrap_or("?").to_string();
+    let values: Vec<String> = flight["closest_values"].as_array()?.iter()
+        .map(|value| format!("{} {} instead of {}", part(value, "key"), part(value, "used"), part(value, "want"))).collect();
+    (!values.is_empty()).then(|| format!("Not comparable: this build does not offer the console's value, so the flight used {}.", values.join(", ")))
+}
+
 /// The console profile with the closest values in place of the refused ones.
 pub fn with_closest(profile_ini: &str, closest: &[Closest]) -> String {
     profile_ini.lines().map(|line| {
@@ -1319,6 +1328,9 @@ fn unread_guard_stop(dir: &Path, flight: &Value) -> Option<String> {
 /// Brings a flight that an older Dora saved up to date: zone names instead of the pass name all zones
 /// share, and the current text for a GPU error and for a flight without one counted frame.
 fn refresh_flight(dir: &Path, flight: &mut Value) {
+    if substitute_reason(flight).is_some() {
+        flight["comparable"] = json!(false);
+    }
     let crash = flight["crash"]["code"].as_str().unwrap_or("").to_string();
     if crash == "gpu_device_hung" {
         flight["crash"]["title"] = json!(crate::audit::device_hung().title);
@@ -1346,7 +1358,7 @@ fn refresh_flight(dir: &Path, flight: &mut Value) {
         if part == "measured" && report.complete() {
             flight["status"] = json!(report.status);
             flight["complete"] = json!(true);
-            flight["comparable"] = json!(flight["reference_track"] == true);
+            flight["comparable"] = json!(flight["reference_track"] == true && substitute_reason(flight).is_none());
             flight["note"] = Value::Null;
         }
     }
@@ -2474,6 +2486,15 @@ texture_level_bias = -1.5
         refresh_flight(&guard.path().join("old"), &mut flight);
         assert_eq!((&flight["complete"], &flight["comparable"], &flight["status"]), (&json!(true), &json!(true), &json!("complete")));
         assert!(flight["note"].is_null());
+
+        // The same with a substitute value: complete, but not comparable.
+        flight["measured"] = json!({"status": "contaminated", "passes": [{"status": "contaminated"}]});
+        flight["closest_values"] = json!([{"key": "grass_lod", "want": "0.8", "used": "0.75"}]);
+        refresh_flight(&guard.path().join("old"), &mut flight);
+        assert_eq!((&flight["complete"], &flight["comparable"]), (&json!(true), &json!(false)));
+        assert!(substitute_reason(&flight).unwrap().contains("grass_lod 0.75 instead of 0.8"));
+        flight["closest_values"] = json!([]);
+        assert!(substitute_reason(&flight).is_none());
 
         // One that failed in a later zone still gets its earlier zone back, and stays failed.
         run["status"] = json!("failed");

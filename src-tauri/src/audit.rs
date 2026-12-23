@@ -393,6 +393,7 @@ pub fn classify_crash(log: &str, exit_code: Option<i64>) -> Option<Crash> {
 /// pattern can never turn into a silent pass.
 struct Res {
     harmless: [Regex; 3],
+    asked_true: Regex,
     readback: Regex,
     lod: Regex,
     readings: Regex,
@@ -455,7 +456,6 @@ struct Res {
     post_rearm: Regex,
     sdk_frames: Regex,
     gpu_error: Regex,
-    exempt: Regex,
 }
 
 impl Res {
@@ -465,8 +465,10 @@ impl Res {
             harmless: [
                 re(r"(?i)\d+ records of textures the host writes left out of the queue")?,
                 re(r"(?i)\d+(?:\.\d+)?\s+MB more left out of refreshes that copied")?,
-                re(r"(?i)host device:.*native 16-bit.*asked=false")?,
+                // What the card can do, not what the shaders use. The console has these operations too.
+                re(r"(?i)host device:[^\n]*?(native 16-bit)[^\n]*?(?:asked=false|native_16=(?:true|false))")?,
             ],
+            asked_true: re(r"(?i)asked\W*true")?,
             readback: re(r"(?im)^\s*readback\s*#\d+\s*:")?,
             lod: re(r"(?im)object detail distance put back to\s*([0-9]*\.?[0-9]+)")?,
             readings: re(r"(?im)dropped per frame:\s*([0-9]*\.?[0-9]+)\s+without a host pipeline")?,
@@ -533,9 +535,6 @@ impl Res {
             post_rearm: re(r"(?i)POST_REARM_GRACE")?,
             sdk_frames: re(r"(?im)\bsdk_presented_frames\s*=\s*(\d+)(?:[^.\d]|$)")?,
             gpu_error: re(r"(?i)\b(?:DXGI_ERROR_(?:DEVICE_HUNG|DEVICE_REMOVED|DEVICE_RESET|DRIVER_INTERNAL_ERROR)|VK_ERROR_DEVICE_LOST)\b")?,
-            exempt: re(
-                r"(?i)cs_canon|shader[-_ ]replace|cardmem|card memory summary|canonical root signatures|pipeline::roots|pipeline::blobs",
-            )?,
         })
     }
 }
@@ -607,15 +606,10 @@ fn scan_marks(
     re: &Regex,
     text: &str,
     li: &LineIndex,
-    h: Option<&[bool]>,
     mut on: impl FnMut(usize, regex::Match<'_>),
 ) {
     for m in re.find_iter(text) {
-        let l = li.line_of(m.start());
-        if h.is_some_and(|f| f.get(l).copied().unwrap_or(false)) {
-            continue;
-        }
-        on(l, m);
+        on(li.line_of(m.start()), m);
     }
 }
 
@@ -623,16 +617,11 @@ fn scan_caps(
     re: &Regex,
     text: &str,
     li: &LineIndex,
-    h: Option<&[bool]>,
     mut on: impl FnMut(usize, &Captures<'_>),
 ) {
     for caps in re.captures_iter(text) {
         if let Some(m) = caps.get(0) {
-            let l = li.line_of(m.start());
-            if h.is_some_and(|f| f.get(l).copied().unwrap_or(false)) {
-                continue;
-            }
-            on(l, &caps);
+            on(li.line_of(m.start()), &caps);
         }
     }
 }
@@ -647,12 +636,6 @@ fn snip(line: &str) -> String {
     t.get(..end).unwrap_or("").to_string()
 }
 
-/// VRAM pool eviction telemetry is not a shortcut.
-fn cardmem(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
-    low.contains("cardmem") || low.contains("card memory summary")
-}
-
 fn cap_str<'c>(caps: &'c Captures<'_>, i: usize) -> Option<&'c str> {
     caps.get(i).map(|m| m.as_str())
 }
@@ -665,7 +648,7 @@ fn cap_f64(caps: &Captures<'_>, i: usize) -> Option<f64> {
 fn max_counter(re: &Regex, text: &str, li: &LineIndex) -> (f64, bool) {
     let mut max = 0.0f64;
     let mut seen = false;
-    scan_caps(re, text, li, None, |_, caps| {
+    scan_caps(re, text, li, |_, caps| {
         if let Some(v) = cap_f64(caps, 1) {
             seen = true;
             if v > max {
@@ -691,7 +674,7 @@ fn gate_g1(
     let mut since_max = 0.0f64;
     let mut since_seen = false;
     for re in [&r.not_ready_since_a, &r.not_ready_since_b] {
-        scan_caps(re, cold_text, cold_li, None, |_, caps| {
+        scan_caps(re, cold_text, cold_li, |_, caps| {
             if let Some(v) = cap_f64(caps, 1) {
                 since_seen = true;
                 if v > since_max {
@@ -703,7 +686,7 @@ fn gate_g1(
     let mut dnr_max = 0.0f64;
     let mut dnr_seen = false;
     for re in [&r.not_run, &r.not_run_words_a, &r.not_run_words_b] {
-        scan_caps(re, cold_text, cold_li, None, |_, caps| {
+        scan_caps(re, cold_text, cold_li, |_, caps| {
             if let Some(v) = cap_f64(caps, 1) {
                 dnr_seen = true;
                 if v > dnr_max {
@@ -715,7 +698,7 @@ fn gate_g1(
     let mut made_max = 0.0f64;
     let mut made_seen = false;
     for re in [&r.made_count, &r.made_paren] {
-        scan_caps(re, cold_text, cold_li, None, |_, caps| {
+        scan_caps(re, cold_text, cold_li, |_, caps| {
             if let Some(v) = cap_f64(caps, 1) {
                 made_seen = true;
                 if v > made_max {
@@ -725,11 +708,11 @@ fn gate_g1(
         });
     }
     let mut mwb = false;
-    scan_marks(&r.marker_made_without_blob, cold_text, cold_li, None, |_, _| mwb = true);
+    scan_marks(&r.marker_made_without_blob, cold_text, cold_li, |_, _| mwb = true);
     let mut cwb = false;
-    scan_marks(&r.marker_created_without_blob, cold_text, cold_li, None, |_, _| cwb = true);
+    scan_marks(&r.marker_created_without_blob, cold_text, cold_li, |_, _| cwb = true);
     let mut made_nz = false;
-    scan_marks(&r.marker_made_nonzero, cold_text, cold_li, None, |_, _| made_nz = true);
+    scan_marks(&r.marker_made_nonzero, cold_text, cold_li, |_, _| made_nz = true);
     let mut skip_warnings = 0usize;
     let mut warn_line = String::new();
     for re in [
@@ -740,21 +723,18 @@ fn gate_g1(
         &r.warn_leave_out,
         &r.warn_host_refused,
     ] {
-        scan_marks(re, cold_text, cold_li, None, |line, _| {
+        scan_marks(re, cold_text, cold_li, |line, _| {
             skip_warnings += 1;
             if warn_line.is_empty() {
                 warn_line = snip(cold_li.line(line));
             }
         });
     }
-    // Gate-count variant of the plain dropped counter: pool telemetry and
-    // "pipelines being made ... dropped" do not count here.
+    // Gate-count variant of the plain dropped counter: "pipelines being made
+    // ... dropped" does not count here.
     let mut dropped = 0.0f64;
-    scan_caps(&r.dropped_plain, cold_text, cold_li, None, |line, caps| {
+    scan_caps(&r.dropped_plain, cold_text, cold_li, |line, caps| {
         let ltext = cold_li.line(line);
-        if cardmem(ltext) {
-            return;
-        }
         if let Some(m) = caps.get(0) {
             let rel = m.start().saturating_sub(cold_li.starts.get(line).copied().unwrap_or(0));
             let before = &ltext[..rel.min(ltext.len())];
@@ -770,7 +750,7 @@ fn gate_g1(
     });
     let mut draws_skipped = 0usize;
     let mut last = usize::MAX;
-    scan_marks(&r.draws_skipped, cold_text, cold_li, None, |line, _| {
+    scan_marks(&r.draws_skipped, cold_text, cold_li, |line, _| {
         if line != last {
             draws_skipped += 1;
             last = line;
@@ -840,17 +820,12 @@ fn gate_g1(
     g
 }
 
-/// G2 ray tracing geometry on the combined logs. Pool and root-signature
-/// telemetry lines are exempt from the refused counter, and the mothercore
-/// equivalence rule can pass the gate with the five producer counters alone.
+/// G2 ray tracing geometry on the combined logs. Every build needs the same
+/// counters, and a refused counter counts whatever else its line says.
 fn gate_g2(r: &Res, combined: &str, li: &LineIndex, measured_from: usize) -> Gate {
     let mut refused_max = 0.0f64;
     let mut refused_seen = false;
-    scan_caps(&r.refused, combined, li, None, |line, caps| {
-        let ltext = li.line(line);
-        if !r.rt10s.is_match(ltext) && r.exempt.is_match(ltext) {
-            return;
-        }
+    scan_caps(&r.refused, combined, li, |_, caps| {
         refused_seen = true;
         // "refused=3)" is 3; words such as "none" are fine.
         let number = cap_str(caps, 1).map(|v| v.trim_end_matches(|c: char| !c.is_ascii_digit()));
@@ -865,7 +840,7 @@ fn gate_g2(r: &Res, combined: &str, li: &LineIndex, measured_from: usize) -> Gat
     let (ws_max, ws_seen) = max_counter(&r.why_sum, combined, li);
     let mut geom_max = 0.0f64;
     let mut geom_seen = false;
-    scan_caps(&r.geom, combined, li, None, |_, caps| {
+    scan_caps(&r.geom, combined, li, |_, caps| {
         if let Some(v) = cap_str(caps, 1) {
             for part in v.split('/') {
                 if let Ok(p) = part.parse::<f64>() {
@@ -879,13 +854,13 @@ fn gate_g2(r: &Res, combined: &str, li: &LineIndex, measured_from: usize) -> Gat
     });
     let (am_max, am_seen) = max_counter(&r.active_miss, combined, li);
     let (le_max, le_seen) = max_counter(&r.lru_evicted, combined, li);
-    let (dnr_max, dnr_seen) = max_counter(&r.ddnr, combined, li);
-    let (tfa_max, tfa_seen) = max_counter(&r.tfa, combined, li);
-    let (uws_max, uws_seen) = max_counter(&r.uws, combined, li);
-    let (cws_max, cws_seen) = max_counter(&r.cws, combined, li);
+    let (dnr_max, _) = max_counter(&r.ddnr, combined, li);
+    let (tfa_max, _) = max_counter(&r.tfa, combined, li);
+    let (uws_max, _) = max_counter(&r.uws, combined, li);
+    let (cws_max, _) = max_counter(&r.cws, combined, li);
     let mut rt10s_lines = 0usize;
     let mut last_line = usize::MAX;
-    scan_marks(&r.rt10s, combined, li, None, |line, _| {
+    scan_marks(&r.rt10s, combined, li, |line, _| {
         if line != last_line {
             rt10s_lines += 1;
             last_line = line;
@@ -897,7 +872,7 @@ fn gate_g2(r: &Res, combined: &str, li: &LineIndex, measured_from: usize) -> Gat
     let mut mem_any = false;
     let mut mem_any_measured = false;
     for re in [&r.structures_mb, &r.slab_mb, &r.arena_mb, &r.rt_mem] {
-        scan_caps(re, combined, li, None, |line, caps| {
+        scan_caps(re, combined, li, |line, caps| {
             if let Some(v) = cap_f64(caps, 1) {
                 mem_any = true;
                 if v > mem_all {
@@ -972,17 +947,8 @@ fn gate_g2(r: &Res, combined: &str, li: &LineIndex, measured_from: usize) -> Gat
     if !mem_any {
         missing.push("live_rt_memory");
     }
-    let mothercore = dnr_seen && tfa_seen && uws_seen && cws_seen && im_seen
-        && dnr_max == 0.0 && tfa_max == 0.0 && uws_max == 0.0 && cws_max == 0.0 && im_max == 0.0;
-    let mut equiv = false;
     let (status, detail) = if !viol.is_empty() {
         (GateStatus::Fail, format!("violations: {}", viol.join(", ")))
-    } else if mothercore && refused_max == 0.0 && mem_max > 0.0 {
-        equiv = true;
-        (
-            GateStatus::Pass,
-            format!("equivalence PASS (mothercore-rt-v1): max_rt_mem={mem_max:.2} MiB"),
-        )
     } else if rt10s_lines == 0 && !st_seen {
         (
             GateStatus::Hold,
@@ -1017,7 +983,6 @@ fn gate_g2(r: &Res, combined: &str, li: &LineIndex, measured_from: usize) -> Gat
     g.put("rt10sLines", rt10s_lines as f64);
     g.put("rtMemoryMaxMb", mem_max);
     g.put("missingCounters", missing.len() as f64);
-    g.put("equivalence_all_zero", if equiv { 1.0 } else { 0.0 });
     g
 }
 
@@ -1032,7 +997,7 @@ fn gate_g3(r: &Res, measured: &str, m_li: &LineIndex, frames: u64, completed: bo
     let mut bypass = 0usize;
     let mut bypass_line = String::new();
     for re in [&r.bypass_unmet, &r.bypass_runs, &r.bypass_forced] {
-        scan_marks(re, measured, m_li, None, |line, _| {
+        scan_marks(re, measured, m_li, |line, _| {
             bypass += 1;
             if bypass_line.is_empty() {
                 bypass_line = snip(m_li.line(line));
@@ -1041,7 +1006,7 @@ fn gate_g3(r: &Res, measured: &str, m_li: &LineIndex, frames: u64, completed: bo
     }
     let mut rate_warns = 0usize;
     let mut rate_txt = String::new();
-    scan_caps(&r.rate_line, measured, m_li, None, |line, caps| {
+    scan_caps(&r.rate_line, measured, m_li, |line, caps| {
         let ltext = m_li.line(line);
         let fence = cap_f64(caps, 1).unwrap_or(0.0);
         let memv = cap_f64(caps, 2).unwrap_or(0.0);
@@ -1124,7 +1089,7 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
     let (id_max, id_seen) = max_counter(&r.indirect_dropped, combined, li);
     let mut ipf_max = 0.0f64;
     let mut ipf_seen = false;
-    scan_caps(&r.indirect_adjacent, combined, li, None, |_, caps| {
+    scan_caps(&r.indirect_adjacent, combined, li, |_, caps| {
         if let Some(v) = cap_f64(caps, 1) {
             ipf_seen = true;
             if v > ipf_max {
@@ -1134,7 +1099,7 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
     });
     let mut dm_sum = 0.0f64;
     let mut dm_seen = false;
-    scan_caps(&r.dispatch_mesh, combined, li, None, |_, caps| {
+    scan_caps(&r.dispatch_mesh, combined, li, |_, caps| {
         if let Some(v) = cap_f64(caps, 1) {
             dm_seen = true;
             dm_sum += v;
@@ -1142,7 +1107,7 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
     });
     let mut ei_sum = 0.0f64;
     let mut ei_seen = false;
-    scan_caps(&r.execute_indirect, combined, li, None, |_, caps| {
+    scan_caps(&r.execute_indirect, combined, li, |_, caps| {
         if let Some(v) = cap_f64(caps, 1) {
             ei_seen = true;
             ei_sum += v;
@@ -1204,7 +1169,7 @@ fn gate_item5(r: &Res, combined: &str, li: &LineIndex, fg_off: Option<bool>, fra
     let mut fg = fg_off == Some(false);
     let mut marker_line = String::new();
     for re in [&r.fg_enabled, &r.fg_env_gen, &r.fg_env_gen2, &r.post_rearm] {
-        scan_marks(re, combined, li, None, |line, _| {
+        scan_marks(re, combined, li, |line, _| {
             fg = true;
             if marker_line.is_empty() {
                 marker_line = snip(li.line(line));
@@ -1212,7 +1177,7 @@ fn gate_item5(r: &Res, combined: &str, li: &LineIndex, fg_off: Option<bool>, fra
         });
     }
     let mut sdk: Option<u64> = None;
-    scan_caps(&r.sdk_frames, combined, li, None, |_, caps| {
+    scan_caps(&r.sdk_frames, combined, li, |_, caps| {
         if let Some(v) = cap_str(caps, 1) {
             sdk = v.parse::<u64>().ok();
         }
@@ -1305,11 +1270,11 @@ impl CutEval {
     }
 }
 
-fn fire_cut(re: &Regex, text: &str, li: &LineIndex, harmless: &[bool]) -> (bool, usize, Option<String>) {
+fn fire_cut(re: &Regex, text: &str, li: &LineIndex) -> (bool, usize, Option<String>) {
     let mut fired = false;
     let mut count = 0usize;
     let mut evidence = None;
-    scan_marks(re, text, li, Some(harmless), |line, _| {
+    scan_marks(re, text, li, |line, _| {
         count += 1;
         if !fired {
             fired = true;
@@ -1319,8 +1284,8 @@ fn fire_cut(re: &Regex, text: &str, li: &LineIndex, harmless: &[bool]) -> (bool,
     (fired, count, evidence)
 }
 
-/// Scan every cut over the combined logs. Benign host telemetry lines that
-/// share cut wording are skipped first. The known look-ahead LOD pattern is
+/// Scan every cut over the combined logs, with harmless wording blanked out
+/// (`mask_harmless`); evidence comes from the log itself. The known look-ahead LOD pattern is
 /// evaluated by hand (a cut only when the value is not 1), the dropped-per-
 /// frame cut fires only on the average of all readings, and any other pattern
 /// that does not compile is reported instead of dropped.
@@ -1329,7 +1294,6 @@ fn eval_cuts(
     user_cuts: &[Cut],
     combined: &str,
     li: &LineIndex,
-    harmless: &[bool],
     readings: &[(usize, f64)],
 ) -> CutEval {
     let mut out = CutEval::new();
@@ -1344,7 +1308,7 @@ fn eval_cuts(
         let what = cut.what.as_str();
         if pat.contains("object detail distance put back to") {
             let mut evidence = None;
-            scan_caps(&r.lod, combined, li, Some(harmless), |line, caps| {
+            scan_caps(&r.lod, combined, li, |line, caps| {
                 if evidence.is_some() {
                     return;
                 }
@@ -1390,7 +1354,7 @@ fn eval_cuts(
         }
         let full = format!("(?i){pat}");
         let result = match Regex::new(&full) {
-            Ok(re) => fire_cut(&re, combined, li, harmless),
+            Ok(re) => fire_cut(&re, combined, li),
             Err(_) => {
                 out.bad.push(format!("cut pattern did not compile: {pat}"));
                 continue;
@@ -1408,16 +1372,22 @@ fn eval_cuts(
     out
 }
 
-fn mark_harmless(r: &Res, combined: &str, li: &LineIndex) -> Vec<bool> {
-    let mut flags = vec![false; li.starts.len()];
+/// The logs with harmless wording that shares words with a shortcut replaced by
+/// spaces. Only those words go: whatever else the line says is still checked.
+/// Lines and offsets stay the same.
+fn mask_harmless(r: &Res, combined: &str, li: &LineIndex) -> String {
+    let mut out = combined.as_bytes().to_vec();
     for re in &r.harmless {
-        scan_marks(re, combined, li, None, |line, _| {
-            if let Some(f) = flags.get_mut(line) {
-                *f = true;
+        scan_caps(re, combined, li, |line, caps| {
+            if r.asked_true.is_match(li.line(line)) {
+                return;
+            }
+            if let Some(words) = caps.get(1).or_else(|| caps.get(0)) {
+                out[words.range()].fill(b' ');
             }
         });
     }
-    flags
+    String::from_utf8(out).unwrap_or_else(|_| combined.to_string())
 }
 
 /// Every gate holds when the scanner itself is broken. This must never look
@@ -1463,23 +1433,23 @@ pub fn audit(input: &Input) -> Audit {
     let cold_li = LineIndex::new(cold_text);
     let m_li = LineIndex::new(&measured);
 
-    let harmless = mark_harmless(r, &combined, &li);
+    let masked = mask_harmless(r, &combined, &li);
 
     let mut readbacks = 0usize;
     let mut last_body_start = None;
-    scan_marks(&r.readback, &combined, &li, None, |_, m| {
+    scan_marks(&r.readback, &combined, &li, |_, m| {
         readbacks += 1;
         last_body_start = Some(m.end());
     });
 
     let mut readings: Vec<(usize, f64)> = Vec::new();
-    scan_caps(&r.readings, &combined, &li, Some(&harmless), |line, caps| {
+    scan_caps(&r.readings, &masked, &li, |line, caps| {
         if let Some(v) = cap_f64(caps, 1) {
             readings.push((line, v));
         }
     });
     let mut cold_readings: Vec<(usize, f64)> = Vec::new();
-    scan_caps(&r.readings, cold_text, &cold_li, None, |line, caps| {
+    scan_caps(&r.readings, cold_text, &cold_li, |line, caps| {
         if let Some(v) = cap_f64(caps, 1) {
             cold_readings.push((line, v));
         }
@@ -1520,7 +1490,7 @@ pub fn audit(input: &Input) -> Audit {
         }
     }
 
-    let cuts = eval_cuts(r, input.cuts, &combined, &li, &harmless, &readings);
+    let cuts = eval_cuts(r, input.cuts, &masked, &li, &readings);
     findings.extend(cuts.findings);
 
     // Like the kits: an option the build does not have is listed, not held
@@ -1545,10 +1515,7 @@ pub fn audit(input: &Input) -> Audit {
         readings.iter().map(|&(_, v)| v).sum::<f64>() / readings.len() as f64
     };
     let mut dropped_shortcut = 0.0f64;
-    scan_caps(&r.dropped_plain, &combined, &li, None, |line, caps| {
-        if cardmem(li.line(line)) {
-            return;
-        }
+    scan_caps(&r.dropped_plain, &combined, &li, |_, caps| {
         if let Some(v) = cap_f64(caps, 1) {
             if v > dropped_shortcut {
                 dropped_shortcut = v;
@@ -1557,7 +1524,7 @@ pub fn audit(input: &Input) -> Audit {
     });
     let mut draws_skipped_all = 0usize;
     let mut lastl = usize::MAX;
-    scan_marks(&r.draws_skipped, &combined, &li, None, |line, _| {
+    scan_marks(&r.draws_skipped, &combined, &li, |line, _| {
         if line != lastl {
             draws_skipped_all += 1;
             lastl = line;
@@ -1698,6 +1665,17 @@ fn gate_json(g: &Gate) -> Value {
 }
 
 impl Audit {
+    /// The run can be looked at, but not compared or published: PASS becomes HOLD, with the reason.
+    pub fn hold(&mut self, reason: &str) {
+        if self.parity.status == GateStatus::Pass {
+            self.parity.status = GateStatus::Hold;
+        }
+        self.parity.detail = format!("{reason}; {}", self.parity.detail);
+        if self.overall == Verdict::Pass {
+            self.overall = Verdict::Hold;
+        }
+    }
+
     /// Render the `activity/gate-receipt` v1 shape. A run status other than
     /// COMPLETED (empty or UNKNOWN means "not reported") turns the overall
     /// verdict into REJECT.
@@ -1780,10 +1758,10 @@ run complete\n";
 {"pattern":"strips|vignette .*off|no (dof|lens flare)|vignette left out|screen effects left out.*=false","what":"post effects removed"},
 {"pattern":"object detail distance put back to (?!1\\b|1\\.0)","what":"distance (LOD) held below the game's"},
 {"pattern":"texture detail.*(1|2) levels? down","what":"texture detail lowered"},
-{"pattern":"(fast.?float|half precision|f16 native)[^=\\n]*\\b(on|live|active)\\b","what":"shader precision lowered"},
+{"pattern":"(fast.?float|half precision)[^=\\n]*\\b(on|live|active)\\b","what":"shader precision lowered"},
 {"pattern":"dropped per frame: (0\\.[1-9]|[1-9][0-9.]*) without a host pipeline","what":"draws dropped while their pipeline is missing"},
 {"pattern":"stream loads refused [1-9][0-9]* for the title's budget","what":"texture streaming held back by a budget"},
-{"pattern":"16-bit|native 16|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
+{"pattern":"native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_(NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
 ]}"#;
 
     fn empty_expect() -> &'static BTreeMap<String, String> {
@@ -2150,12 +2128,11 @@ run complete\n";
         assert_eq!(a.g1.status, GateStatus::Pass);
         assert_eq!(a.g1.counts["dropped"], 0.0);
         assert_eq!(a.parity.counts["dropped_max"], 7.0);
-        // Card memory pool telemetry is never shortcut evidence.
+        // Words such as "cardmem" on the line hide no counter.
         let cold = format!("{COLD_OK}cardmem: dropped = 9\n");
         let a = audit(&base(&cold, MEASURED_OK));
-        assert_eq!(a.g1.status, GateStatus::Pass);
-        assert_eq!(a.g1.counts["dropped"], 0.0);
-        assert_eq!(a.parity.counts["dropped_max"], 0.0);
+        assert_eq!(a.g1.counts["dropped"], 9.0);
+        assert_eq!(a.parity.counts["dropped_max"], 9.0);
     }
 
     #[test]
@@ -2190,11 +2167,14 @@ run complete\n";
     }
 
     #[test]
-    fn g2_exempt_telemetry_lines_do_not_violate() {
-        let m = format!("{MEASURED_OK}cardmem: refused=12\ncanonical root signatures: refused=3\nrefused=none\n");
-        let a = audit(&base(COLD_OK, &m));
-        assert_eq!(a.g2.status, GateStatus::Pass, "detail was {}", a.g2.detail);
-        assert_eq!(a.g2.counts["refused"], 0.0);
+    fn g2_counts_refused_whatever_else_the_line_says() {
+        for line in ["cardmem: refused=12", "canonical root signatures: refused=12", "card memory summary, shader replace, refused=12"] {
+            let a = audit(&base(COLD_OK, &format!("{MEASURED_OK}{line}\n")));
+            assert_eq!(a.g2.status, GateStatus::Fail, "line was {line:?}");
+            assert!(a.g2.detail.contains("refused=12"), "detail was {}", a.g2.detail);
+        }
+        let a = audit(&base(COLD_OK, &format!("{MEASURED_OK}refused=none\n")));
+        assert_eq!((a.g2.status, a.g2.counts["refused"]), (GateStatus::Pass, 0.0));
     }
 
     #[test]
@@ -2223,14 +2203,13 @@ run complete\n";
     }
 
     #[test]
-    fn g2_equivalence_pass_without_kit_counters() {
+    fn g2_asks_every_build_for_the_same_counters() {
         let m = "RT: 10s instance_misses=0\n\
 dispatches_dropped_not_ready=0 title_failed_allocations=0 updates_without_source=0 copies_without_source=0\n\
 structures_mb=800.5\n";
         let a = audit(&base(COLD_OK, m));
-        assert_eq!(a.g2.status, GateStatus::Pass, "detail was {}", a.g2.detail);
-        assert!(a.g2.detail.contains("equivalence PASS (mothercore-rt-v1)"));
-        assert_eq!(a.g2.counts["equivalence_all_zero"], 1.0);
+        assert_eq!(a.g2.status, GateStatus::Hold, "detail was {}", a.g2.detail);
+        assert!(a.g2.detail.contains("missing counters"), "detail was {}", a.g2.detail);
     }
 
     #[test]
@@ -2538,11 +2517,85 @@ host device: native 16-bit asked=false\n"
     }
 
     #[test]
+    fn what_the_card_can_do_in_16_bit_is_no_shortcut() {
+        let old = vec![Cut { pattern: "16-bit|native 16|SHADER_OPT=[1-9]".into(), what: "shader math lowered".into() }];
+        for line in ["host device: native 16-bit shader ops native_16=true\n", "host device: native 16-bit shader ops native_16=false\n"] {
+            let m = format!("{line}{MEASURED_OK}{line}");
+            // Also with the cuts file of a kit that was set up before.
+            for cuts in [kit_cuts(), old.clone()] {
+                let a = audit(&cuts_input(COLD_OK, &m, &cuts));
+                assert!(a.findings.is_empty(), "line was {line:?}, first finding was {:?}", a.findings.first());
+            }
+        }
+    }
+
+    /// Only the harmless words are skipped, never the rest of their line.
+    #[test]
+    fn harmless_words_do_not_hide_a_shortcut_on_the_same_line() {
+        let cuts = kit_cuts();
+        for line in [
+            "host device: native 16-bit ok asked=false SHADER_OPT=3",
+            "host device: SHADER_OPT=3 native 16-bit shader ops native_16=true",
+            "host device: native 16-bit asked=false, native 16-bit asked=true",
+            "12 records of textures the host writes left out of the queue, 40 draws left out of the pass",
+            "8.5 MB more left out of refreshes that copied, RT_FAST_BUILD active",
+        ] {
+            let a = audit(&cuts_input(COLD_OK, &format!("{MEASURED_OK}{line}\n"), &cuts));
+            assert_eq!(a.findings.len(), 1, "line was {line:?}");
+            assert_eq!(a.findings[0].evidence, line);
+            assert_eq!(a.parity.status, GateStatus::Fail);
+        }
+    }
+
+    /// F16_NATIVE gives the same bits as the longer 16-bit rounding code, so every build may use it.
+    #[test]
+    fn f16_native_is_no_shortcut() {
+        let cuts = kit_cuts();
+        for line in [
+            "f16 narrowing (LARP_F16_NATIVE=1, short exact form emitted): programs translated this run 12\n",
+            "f16 native is on\n",
+            "launch: MOTHERCORE_F16_NATIVE=1 MOTHERCORE_FAST_MATH=0 MOTHERCORE_FP16=0 MOTHERCORE_NATIVE_FP16=0 MOTHERCORE_NATIVE_F16=0\n",
+        ] {
+            let a = audit(&cuts_input(COLD_OK, &format!("{MEASURED_OK}{line}"), &cuts));
+            assert!(a.findings.is_empty(), "line was {line:?}, first finding was {:?}", a.findings.first());
+        }
+    }
+
+    #[test]
+    fn the_kits_leave_f16_native_alone_and_keep_fp16_off() {
+        for file in [include_str!("../../assets/kit4/fair/switches.json"), include_str!("../../assets/kit3/fair/switches.json")] {
+            let file: Value = serde_json::from_str(file).unwrap();
+            let value = |name: &str| file["switches"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["value"].clone();
+            assert_eq!(value("F16_NATIVE"), "");
+            assert_eq!(value("FP16"), "0");
+            assert_eq!(value("NATIVE_FP16"), "0");
+            assert_eq!(value("NATIVE_F16"), "0");
+            assert_eq!(file["rules"], "2026-12-23-uniform");
+        }
+    }
+
+    #[test]
+    fn the_kits_cuts_files_are_the_tested_ones() {
+        for file in [include_str!("../../assets/kit4/fair/cuts.json"), include_str!("../../assets/kit3/fair/cuts.json")] {
+            let cuts = parse_cuts(&serde_json::from_str(file).unwrap());
+            for what in ["shader math", "shader precision"] {
+                let pattern = |cuts: &[Cut]| cuts.iter().find(|cut| cut.what.starts_with(what)).map(|cut| cut.pattern.clone());
+                assert!(pattern(&cuts).is_some());
+                assert_eq!(pattern(&cuts), pattern(&kit_cuts()));
+            }
+        }
+    }
+
+    #[test]
     fn kit_cuts_still_fire_on_real_shortcuts() {
         let cases = [
             ("42 draws left out of pass\n", "shortcut_or_override: shaders or draws left out"),
             ("SHADER_OPT=2 for the main pass\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
             ("host device: native 16-bit asked=true\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("launch: LARP_FP16=1 LARP_DOF=on\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("launch: LARP_NATIVE_FP16=1\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("launch: LARP_NATIVE_F16=1\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("half precision for the lighting programs is on\n", "shortcut_or_override: shader precision lowered"),
             ("fast float active in the title shaders\n", "shortcut_or_override: shader precision lowered"),
             ("RT_FAST_BUILD active for the city pass\n", "shortcut_or_override: fast (lower quality) ray tracing builds"),
         ];

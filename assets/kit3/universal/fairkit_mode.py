@@ -1533,7 +1533,7 @@ def run_suite(config: dict, config_path: Path, code: str, only: str | None) -> i
                 print(f"NOTE: {tag} has no save_target: the console settings file can't be written for it")
         log_dir = _resolve_from(root, config.get("fair_game_log_dir", str(kit_root / "gamelogs" / _build)))
         fair_run = fair_mode.FairRun(kit_root, console, prefixes, rt_kind, log_dir, run_pass=None, log=print)
-        config = {**config, "kit": config.get("kit") or "2026-12-12-fair-universal"}
+        config = {**config, "kit": config.get("kit") or "2026-12-23-fair-universal"}
     _write_suite_info(config, root, results_root, code, started)
     if fair_run is not None:
         info_path = results_root / "run-info.json"
@@ -1589,8 +1589,8 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
         raise SystemExit(f"no queue entry named {only!r}")
     fair = bool(config.get("fair_test", True))
     _write_suite_info(config, kit_root, results_root, code, dt.datetime.now(),
-                      kit=config.get("kit") or ("2026-12-12-fair-universal" if fair else "2026-12-09c"),
-                      kit_date=config.get("kitDate") or "2026-12-12")
+                      kit=config.get("kit") or ("2026-12-23-fair-universal" if fair else "2026-12-09c"),
+                      kit_date=config.get("kitDate") or "2026-12-23")
     if fair:
         info_path = results_root / "run-info.json"
         run_info = json.loads(info_path.read_text(encoding="ascii"))

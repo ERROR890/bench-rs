@@ -1,8 +1,32 @@
 # What changed
 
+## 23 Dec 2026: the same rules for every build
+
+Results say `2026-12-23-fair-kit4` in `run-info.json` (Python kit: `2026-12-23-fair-universal-kit4`), and `fair.json`
+has a new entry, `"rules": "2026-12-23-uniform"`. Don't rank them together with older results, whose `fair.json` has no
+`rules`.
+
+- **Launcher and restarts:** the same for every build. When the started program has no game window of its own, the bench
+  follows the game that program started. A game that closes in the world has crashed, also when its launcher starts it
+  again (a build with a `ReVIve.exe` had 60 s to come back, and its measurement started over). Before the world a
+  launcher may still restart its game; `restarts_before_world` in the pass file counts that.
+- **SHADDER** runs with the same settings as every other build. Its launcher's tuning for an 8 GB NVIDIA card
+  (`LOW_VRAM`, `MEMORY_SAVER`, `REFLEX_SLEEP=skip` and 23 more) is no longer set.
+- **Overall verdict** (`gate_receipt.json`): a new gate, `Parity`. A shortcut, a wrong console value, a black picture or a
+  run on the build's own settings makes the run REJECT. A missing read-back or a switch given back after a crash makes
+  it HOLD. Only PASS can be published.
+- **Frame generation** is now looked for in each measured pass's game log. Before, that gate always passed. Without a
+  log it says HOLD.
+- **16-bit math:** `F16_NATIVE` is no longer forced to 0: every build uses its own default. In the sources checked
+  (Rafx, Tequila) it gives the same bits as the longer 16-bit rounding code, with fewer steps. `NATIVE_F16` (real 16-bit
+  math) is now forced to 0, like `FP16` and `NATIVE_FP16`, and the log check counts any of the three that is on.
+- **Log check:** a line that only says the card has 16-bit operations is no shortcut. Harmless wording (`harmless` in
+  `fair\cuts.json`) is skipped word for word; the rest of its line is still checked.
+- **Memory watchdog:** it also stops a game that has another name than the program in the queue.
+
 ## Kit 4 (19 Dec 2026)
 
-Built from the 12 Dec testers' kit plus the changes made to the actiVIty bench since. Results made with it say
+Built from the 12 Dec testers' kit plus the changes made to the actiVIty bench since. Results made with it said
 `2026-12-19-fair-kit4` in `run-info.json` (Python kit: `2026-12-19-fair-universal-kit4`).
 
 **Fair test** (`fair\switches.json`, `fair\cuts.json`)
@@ -36,6 +60,6 @@ Built from the 12 Dec testers' kit plus the changes made to the actiVIty bench s
 | `universal\fair_mode.py` | The same rules in Python |
 
 Keep the rules in the `fair\` files: both kits read them, so they can't drift apart. Change the `kit` label
-(`Start-Bench.ps1`, `universal\fairkit_mode.py`) whenever a change can move a result.
+(`Start-Bench.ps1`, `universal\fairkit_mode.py`) and `rules` in `fair\switches.json` whenever a change can move a result.
 
 **Not tried yet:** kit 4 has not run a whole bench on a real build. Run one before testers get it.

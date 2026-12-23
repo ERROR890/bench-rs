@@ -2144,14 +2144,14 @@
   }
 
   function renderFreecamCompare(history) {
-    // The newest full flight of each build, per console, frame rate cap and VIrage version: only those are comparable.
+    // The newest full flight of each build, per console, frame rate cap, VIrage version and kit rules: only those are comparable.
     const groups = new Map();
     for (const flight of history) {
       const fps = flight.measured?.fps;
       if (!flight.comparable || !Number.isFinite(fps)) continue;
       // The VIrage of Dora v0.2.0-rc1 had two profiles and wrote down which one flew.
       const early = flight.virage_profile ? `, ${flight.virage_profile} profile of v0.2.0-rc1` : "";
-      const key = `${flight.console_label}, cap ${flight.fps_cap}, VIrage ${flight.virage_version || flight.tool?.version || "unknown"}${early}`;
+      const key = `${flight.console_label}, cap ${flight.fps_cap}, VIrage ${flight.virage_version || flight.tool?.version || "unknown"}${early}, ${flight.rules ? `rules ${flight.rules}` : "rules before 23 Dec 2026"}`;
       if (!groups.has(key)) groups.set(key, new Map());
       if (!groups.get(key).has(flight.slug)) groups.get(key).set(flight.slug, flight);
     }
@@ -2184,7 +2184,7 @@
     const heapMb = flight.nvidia_heap?.active_mb;
     const heap = heapMb ? pill(`Shader heap: ${heapMb} MB`, flight.nvidia_heap.state === "active" ? "pass" : "hold", flight.nvidia_heap.text) : "";
     const closest = (Array.isArray(flight.closest_values) ? flight.closest_values : []).map((c) =>
-      pill(`Closest available: ${c.key} ${c.used}`, "hold", `The console uses ${c.want}. This build does not offer it, so the flight used the closest value it has.`)).join("");
+      pill(`Closest available: ${c.key} ${c.used}`, "hold", `The console uses ${c.want}. This build does not offer it, so the flight used the closest value it has. It is not comparable.`)).join("");
     const findings = Array.isArray(check.findings) ? check.findings : [];
     const disturbed = passes.filter((p) => p.disturbances?.length).map((p) => `${zoneLabel(p)}: ${p.disturbances.join(", ")}.`);
     // The Reason box says it already when the outcome has a reason.
@@ -2346,6 +2346,8 @@
     const defs = [
       ["G1", "Pipelines"], ["G2", "RT Geometry"], ["G3", "Present Sync"], ["G4", "Loops & Mesh"], ["Item5", "Item 5 - FG Counters"],
     ];
+    // Receipts from kits before 23 Dec 2026 have no such gate.
+    if (gates.Parity) defs.push(["Parity", "Console Values & Shortcuts"]);
     const anyManualGate = defs.some(([key]) => gateIsManual(key, (gates[key] || {}).status || "-"));
     const gateCards = defs.map(([key, caption]) => {
       const gate = gates[key] || {};

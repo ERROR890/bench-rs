@@ -38,9 +38,15 @@ def load_switches(kit_root: Path):
     return [(x["name"], str(x["value"])) for x in data["switches"]], dict(data["resolution"])
 
 
+def load_rules(kit_root: Path) -> str:
+    """Which rules a result was made with (switches.json, _rules)."""
+    data = json.loads((fair_dir(kit_root) / "switches.json").read_text(encoding="utf-8"))
+    return str(data.get("rules", ""))
+
+
 def load_cuts(kit_root: Path):
     data = json.loads((fair_dir(kit_root) / "cuts.json").read_text(encoding="utf-8"))
-    return [(x["pattern"], x["what"]) for x in data["cuts"]]
+    return [(x["pattern"], x["what"]) for x in data["cuts"]], data.get("harmless", [])
 
 
 def fair_env(kit_root: Path, prefixes, console: str, restore=()):
@@ -219,7 +225,7 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
         k, _, v = line.partition("=")
         if k:
             expect[k] = v
-    cuts = load_cuts(kit_root)
+    cuts, harmless = load_cuts(kit_root)
     findings = []
     held = not own_settings
     for log in sorted(out.glob("*.game.log")):
@@ -256,6 +262,8 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
                 findings.append({"pass": tag, "kind": "not in read-back",
                                  "detail": "no such option in this build: the game keeps its own value",
                                  "keys": missing})
+        for words in harmless:
+            everything = re.sub(words, " ", everything, flags=re.I)
         for pattern, what in cuts:
             m = re.search(pattern, everything, re.I)
             if not m:
@@ -280,7 +288,8 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
         except (OSError, ValueError, KeyError):
             continue
     (out / "fair.json").write_text(json.dumps({
-        "standard": "actiVIty fair test: console profile + shortcuts off", "console": console, "fps": 60,
+        "standard": "actiVIty fair test: console profile + shortcuts off", "rules": load_rules(kit_root),
+        "console": console, "fps": 60,
         "consoleValuesHeld": held, "ranOnOwnSettings": own_settings, "restored": list(restores),
         "findings": findings, "imageDetail": detail}, indent=2), encoding="ascii")
     print(f"fair check: console values held {held}, restored {len(restores)}, findings {len(findings)}")

@@ -14,6 +14,9 @@ $fairJson = Get-Content (Join-Path $FairDir 'switches.json') -Raw | ConvertFrom-
 $FairSwitches = [ordered]@{}; foreach ($x in $fairJson.switches) { $FairSwitches[$x.name] = [string]$x.value }
 $FairResolution = @{}; foreach ($x in $fairJson.resolution.PSObject.Properties) { $FairResolution[$x.Name] = [string]$x.Value }
 
+# Which rules a result was made with (switches.json, _rules).
+$FairRules = [string]$fairJson.rules
+
 # 'NAME=value' entries for bench.ps1 -ExtraEnv, under each of the build's prefixes. An empty value removes the
 # variable (the build's own default). -Restore: switches put back to the build's default after a crash.
 function Get-FairEnv([string[]]$Prefixes, [string]$Console, [string[]]$Restore = @()) {
@@ -96,7 +99,9 @@ function Add-FairReadback([string]$Src) {
 # After a run: did the console profile hold, which shortcuts were active, what was restored. Writes fair.json
 # (the actiVIty team proposes the point deductions from it; nothing here changes a score by itself).
 # The shortcuts looked for in the game logs: fair\cuts.json (shared with universal\fair_mode.py).
-$FairCuts = @((Get-Content (Join-Path $FairDir 'cuts.json') -Raw | ConvertFrom-Json).cuts | ForEach-Object { ,@($_.pattern, $_.what) })
+$cutsJson = Get-Content (Join-Path $FairDir 'cuts.json') -Raw | ConvertFrom-Json
+$FairCuts = @($cutsJson.cuts | ForEach-Object { ,@($_.pattern, $_.what) })
+$FairHarmless = @($cutsJson.harmless | Where-Object { $_ })
 # A pass whose picture is black (or nearly): most shots darker than 8 of 255 on average. Such a pass counts as failed,
 # as a crash does (run_bench.ps1), so the switch that causes it is found and given its default back.
 function Test-FairBlack([string]$Dir) {
@@ -139,6 +144,7 @@ function Write-FairCheck([string]$Out, [string]$Console, $Restores, [bool]$OwnSe
             if ($wrong.Count) { $held = $false; $findings.Add([ordered]@{ pass = $tag; kind = 'console values not held'; apply = [int]$m.Groups[1].Value; wrong = $wrong }) }
             if ($missing.Count) { $findings.Add([ordered]@{ pass = $tag; kind = 'not in read-back'; detail = 'no such option in this build: the game keeps its own value'; keys = $missing }) }
         }
+        foreach ($h in $FairHarmless) { $all = [regex]::Replace($all, $h, ' ', 'IgnoreCase') }
         foreach ($c in $FairCuts) {
             $m = [regex]::Match($all, $c[0], 'IgnoreCase')
             if (-not $m.Success) { continue }
@@ -159,7 +165,7 @@ function Write-FairCheck([string]$Out, [string]$Console, $Restores, [bool]$OwnSe
     $detail = [ordered]@{}
     foreach ($s in Get-ChildItem $Out -Filter *.shots.json -ErrorAction SilentlyContinue) { $detail[($s.Name -replace '\.shots\.json$', '')] = (Get-Content $s.FullName -Raw | ConvertFrom-Json).median_detail }
     [ordered]@{
-        standard = 'actiVIty fair test: console profile + shortcuts off'; console = $Console; fps = 60
+        standard = 'actiVIty fair test: console profile + shortcuts off'; rules = $FairRules; console = $Console; fps = 60
         consoleValuesHeld = $held; ranOnOwnSettings = $OwnSettings; restored = @($Restores); findings = @($findings); imageDetail = $detail
     } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $Out 'fair.json') -Encoding ascii
     "fair check: console values held $held, restored $(@($Restores).Count), findings $($findings.Count)"

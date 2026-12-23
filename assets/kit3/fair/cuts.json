@@ -1,5 +1,10 @@
 {
   "_about": "Shortcuts looked for in a run's game logs (regular expressions, case ignored). Read by fair.ps1 and universal/fair_mode.py.",
+  "_harmless": "Log wording that shares words with a shortcut below but is none. Only these words are skipped, never the rest of their line.",
+  "harmless": [
+    "\\d+ records of textures the host writes left out of the queue",
+    "\\d+(\\.\\d+)?\\s+MB more left out of refreshes that copied"
+  ],
   "cuts": [
     {
       "pattern": "kept mip levels: no more than",
@@ -30,7 +35,7 @@
       "what": "texture detail lowered"
     },
     {
-      "pattern": "(fast.?float|half precision|f16 native)[^=\\n]*\\b(on|live|active)\\b",
+      "pattern": "(fast.?float|half precision)[^=\\n]*\\b(on|live|active)\\b",
       "what": "shader precision lowered"
     },
     {
@@ -42,7 +47,7 @@
       "what": "texture streaming held back by a budget"
     },
     {
-      "pattern": "16-bit|native 16|SHADER_OPT=[1-9]",
+      "pattern": "native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_(NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|SHADER_OPT=[1-9]",
       "what": "shader math lowered (16-bit / fast options)"
     }
   ]

@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(kit_date_from_script("\n    kitDate = '2026-12-19'\n"), Some("2026-12-19".to_string()));
         assert_eq!(kit_date_from_script("kitDate = \"2027-01-02\""), Some("2027-01-02".to_string()));
         assert_eq!(kit_date_from_script("nope"), None);
-        assert_eq!(kit_date(), "2026-12-19");
+        assert_eq!(kit_date(), "2026-12-23");
     }
 
     #[test]

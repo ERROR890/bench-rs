@@ -327,8 +327,17 @@ function Pass([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]$
     }
 }
 
+# Was frame generation on in a pass? From the game's own log: $true, $false (nothing in the log says so), or $null
+# (no log to look in). The same marks as Dora's own check (audit.rs).
+function Test-FrameGeneration([string]$tag) {
+    $text = @(foreach ($f in "$out\$tag.game.log", "$out\$tag.game.err.log") { if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllText($f) } }) -join "`n"
+    if (-not $text.Trim()) { return $null }
+    $text -match '\bfg_enabled\s*=\s*true|\bframe[_ ]?generation\s*[:=]\s*(on|1|true)\b|POST_REARM_GRACE' -or
+        $text -cmatch '\b[A-Z0-9_]+_(FRAME_GENERATION|FRAMEGEN)\s*=\s*(?i:1|true|on)\b'
+}
 function Write-WarnOnlyAudit {
-    # Warn-only audit: gates/parity never abort the run, skip a pass, or block the zip.
+    # Warn-only audit: gates/parity never abort the run, skip a pass, or block the zip. They do decide the overall
+    # verdict, and only an overall PASS can be published.
     try {
         $fairPath = Join-Path $out 'fair.json'
         $fairObj = if (Test-Path -LiteralPath $fairPath) { Get-Content -LiteralPath $fairPath -Raw | ConvertFrom-Json } else { $null }
@@ -343,6 +352,7 @@ function Write-WarnOnlyAudit {
                     pass = $tag; reachedWorld = [bool]$pj.reached_world; crashed = [bool]$pj.crashed
                     avgFps = $pj.avg_fps; totalFrames = $pj.total_frames; frameTimeSource = $pj.frame_time_source
                     rayTracing = $pj.ray_tracing; started = $pj.started; finished = $pj.finished
+                    fg_enabled = Test-FrameGeneration $tag
                 }
             }
         }
@@ -372,16 +382,35 @@ function Write-WarnOnlyAudit {
         $g2Status = if ($rtRow) { 'PASS' } else { 'HOLD' }
         $g3Status = if ($framesOk) { 'PASS' } else { 'HOLD' }
         $g4Status = if ($cityRow -and [int]$cityRow.totalFrames -gt 0) { 'PASS' } elseif ($cityRow) { 'FAIL' } else { 'HOLD' }
-        $fgOn = @($measured | Where-Object { ($_.PSObject.Properties.Name -contains 'fg_enabled' -and $_.fg_enabled -eq $true) }).Count -gt 0
-        $item5Status = if ($fgOn) { 'FAIL' } else { 'PASS' }
+        # Frame generation: forced off for every build. A pass without a log, or a build that got its own value back, is not proven.
+        $fgOn = @($measured | Where-Object { $_.fg_enabled -eq $true } | ForEach-Object { $_.pass })
+        $fgUnknown = @($measured | Where-Object { $null -eq $_.fg_enabled } | ForEach-Object { $_.pass })
+        $fgRestored = @($restored | Where-Object { $_ -match '_(FRAME_GENERATION|FRAME_GENERATOR|FRAMEGEN)$' })
+        if ($fgOn.Count) { $item5Status = 'FAIL'; $item5Detail = "frame generation was on in: $($fgOn -join ', ')" }
+        elseif (-not $measured.Count) { $item5Status = 'HOLD'; $item5Detail = 'no measured pass to check for frame generation' }
+        elseif ($fgUnknown.Count) { $item5Status = 'HOLD'; $item5Detail = "no game log to check for frame generation in: $($fgUnknown -join ', ')" }
+        elseif ($fgRestored.Count) { $item5Status = 'HOLD'; $item5Detail = "the build got its own value back for $($fgRestored -join ', ')" }
+        else { $item5Status = 'PASS'; $item5Detail = 'frame generation forced off, and no measured pass logged it on' }
+        # The console's values and the shortcuts (fair.json). Options a build does not have are only listed.
+        $parityFails = @($findings | Where-Object { $_.kind -in 'shortcut active', 'console values not held', 'black picture' } |
+            ForEach-Object { "$($_.kind) [$($_.pass)]$(if ($_.what) { ": $($_.what)" })" })
+        $unread = @($findings | Where-Object { $_.kind -eq 'no read-back' } | ForEach-Object { $_.pass })
+        if ($fairObj -and $fairObj.ranOnOwnSettings) { $parityFails += "ran on the build's own settings" }
+        if ($parityFails.Count) { $parityStatus = 'FAIL'; $parityDetail = $parityFails -join '; ' }
+        elseif (-not $fairObj) { $parityStatus = 'HOLD'; $parityDetail = 'no fair.json: console values and shortcuts not checked' }
+        elseif ($unread.Count) { $parityStatus = 'HOLD'; $parityDetail = "no read-back, so console values not checked in: $($unread -join ', ')" }
+        elseif (-not $parityHeld) { $parityStatus = 'HOLD'; $parityDetail = 'console values not confirmed' }
+        elseif ($restored.Count) { $parityStatus = 'HOLD'; $parityDetail = "the build got its own value back for $($restored -join ', ')" }
+        else { $parityStatus = 'PASS'; $parityDetail = 'console values held, no shortcut found' }
         $gates = [ordered]@{
             G1 = [ordered]@{ status = $g1Status; detail = 'prologue pass outputs and completion evidence' }
             G2 = [ordered]@{ status = $g2Status; detail = 'openworld-rtoff ray tracing telemetry evidence' }
             G3 = [ordered]@{ status = $g3Status; detail = "measured passes with frame counts: $(@($measured).Count)" }
             G4 = [ordered]@{ status = $g4Status; detail = 'city pass loop/mesh evidence' }
-            Item5 = [ordered]@{ status = $item5Status; detail = 'frame generation off in measured passes' }
+            Item5 = [ordered]@{ status = $item5Status; detail = $item5Detail }
+            Parity = [ordered]@{ status = $parityStatus; detail = $parityDetail }
         }
-        foreach ($key in @('G1', 'G2', 'G3', 'G4', 'Item5')) {
+        foreach ($key in @($gates.Keys)) {
             if ($gates[$key].status -ne 'PASS') {
                 $warnLines.Add("GATE_WARN: $key $($gates[$key].status) - $($gates[$key].detail); continuing (warn-only)")
             }
@@ -417,7 +446,7 @@ function Write-WarnOnlyAudit {
         }
         $summary | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'run_summary.json') -Encoding utf8
         foreach ($line in $warnLines) { Write-Host $line }
-        Write-Host "Gate audit written (warn-only): overall=$overall G1=$g1Status G2=$g2Status G3=$g3Status G4=$g4Status Item5=$item5Status"
+        Write-Host "Gate audit written (warn-only): overall=$overall G1=$g1Status G2=$g2Status G3=$g3Status G4=$g4Status Item5=$item5Status Parity=$parityStatus"
     } catch {
         Write-Host ("GATE_WARN: audit could not complete: " + $_.Exception.Message + "; continuing (warn-only)")
     }

@@ -359,7 +359,11 @@ pub(crate) fn of_flight(row: &Value) -> Value {
     }
     let check = row.get("check");
     let overall = check.and_then(|value| value.get("overall")).and_then(Value::as_str);
-    if let Some(reason) = gate_warning(check.and_then(|value| value.get("gates")), overall) {
+    let warning = gate_warning(check.and_then(|value| value.get("gates")), overall);
+    if let Some(reason) = crate::freecam::substitute_reason(row).filter(|_| complete) {
+        return outcome("marked", format!("{reason} {}", warning.unwrap_or_default()).trim());
+    }
+    if let Some(reason) = warning {
         return outcome("warnings", &reason);
     }
     if complete && (nested_positive(row, "measured", "frames") || nested_positive(row, "measured", "fps")) {
@@ -593,6 +597,20 @@ mod tests {
         assert_eq!(out["code"], "failed");
         assert_eq!(out["label"], "Failed");
         assert_eq!(out["reason"], "Game exited. Close overlays.");
+    }
+
+    #[test]
+    fn a_flight_with_a_substitute_value_is_not_comparable() {
+        let mut row = json!({"kind": "freecam", "status": "complete", "complete": true, "measured": {"frames": 100, "fps": 60.0},
+            "check": {"overall": "HOLD", "gates": {"G1": {"status": "PASS"}}},
+            "closest_values": [{"key": "grass_lod", "want": "0.8", "used": "0"}]});
+        let out = of_flight(&row);
+        assert_eq!(out["code"], "marked");
+        assert!(out["reason"].as_str().unwrap().contains("grass_lod 0 instead of 0.8"));
+        row["check"]["gates"]["G1"] = json!({"status": "FAIL", "detail": "x"});
+        assert!(of_flight(&row)["reason"].as_str().unwrap().contains("Gate G1 says FAIL"));
+        row["closest_values"] = json!([]);
+        assert_eq!(of_flight(&row)["code"], "warnings");
     }
 
     #[test]
