@@ -375,6 +375,7 @@
       reuse_saved_paths: async () => await tauriInvoke("reuse_saved_paths"),
       get_telemetry_enabled: async () => await tauriInvoke("get_telemetry_enabled"),
       set_telemetry_enabled: async (enabled) => await tauriInvoke("set_telemetry_enabled", { enabled: !!enabled }),
+      set_mcp_flights: async (enabled) => await tauriInvoke("set_mcp_flights", { enabled: !!enabled }),
       run_build: async (slug) => {
         const res = await tauriInvoke("run_selected_build", { slug: slug || null });
         if (res && res.ok) {
@@ -2523,6 +2524,14 @@
                    style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex-shrink:0;" />
           </div>
           <div class="setting-row">
+            <div class="label-col">
+              <div class="label"><label for="settingsMcpFlights">Let AI assistants start flights</label></div>
+              <div class="desc">Off by default. For the separate program meridian-mcp. A flight starts the game on this PC. Reading the state and results of flights works without this.</div>
+            </div>
+            <input type="checkbox" id="settingsMcpFlights" ${s.mcp_flights === true ? "checked" : ""}
+                   style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex-shrink:0;" />
+          </div>
+          <div class="setting-row">
             <div class="label-col"><div class="label">Active Kit</div></div>
             <div class="value">${esc(s.testKit || "-")}</div>
           </div>
@@ -2619,6 +2628,11 @@
     if (telemetry) telemetry.onchange = async () => {
       const result = await call("set_telemetry_enabled", telemetry.checked);
       if (!(result && result.ok)) telemetry.checked = !telemetry.checked;
+    };
+    const mcpFlights = $("#settingsMcpFlights");
+    if (mcpFlights) mcpFlights.onchange = async () => {
+      const result = await call("set_mcp_flights", mcpFlights.checked);
+      if (!(result && result.ok)) mcpFlights.checked = !mcpFlights.checked;
     };
     const refresh = $("#settingsRefresh");
     if (refresh) refresh.onclick = () => refreshState();

@@ -83,7 +83,7 @@ meridian-cli status --run-id <id> --json
 meridian-cli parity --run-id <id> --json
 ```
 
-`flight run` prints its answer when the flight starts and ends when the flight ends. `--console` is `series-s` (default) or `series-x`. The app and the command line never fly at the same time, and **Abort** in the app also stops a flight from the command line.
+`flight run` prints its answer when the flight starts and ends when the flight ends. `--console` is `series-s` (default) or `series-x`. The app and the command line never fly at the same time, and **Abort** in the app also stops a flight from the command line. `--mcp` says that `meridian-mcp`, the server for AI assistants, asks for the flight: Meridian then refuses unless **Settings > Let AI assistants start flights** is on. It is off by default.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -134,7 +134,7 @@ Flights from before v0.3.0-beta have no record, so some of these fields are miss
 | `closest_values` | Settings the build refused: `key`, `want`, `used` |
 | `comparable`, `rules`, `runDir`, `generatedUtc`, `protocol`, `manualReviewRequired`, `readbackCount` | As saved with the flight |
 
-**Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.
+**Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `mcp_disabled`, `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.
 
 ## Features
 
