@@ -3489,7 +3489,7 @@ fn slug_from_url(url: &str, ref_part: &str) -> String {
 fn add_builds_batch(text: String) -> Result<Value, String> {
     let mut st = read_state();
     let entries: Vec<String> = text.split(|c| c == '\n' || c == '\r' || c == ',')
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty() && (s.starts_with("http://") || s.starts_with("https://") || s.starts_with("git@")))
         .collect();
     if entries.is_empty() {
@@ -6976,6 +6976,16 @@ mod tests {
         assert!(root.join("activity-bench-kit.zip").is_file());
         let again = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_KIT3_ZIP).expect("reuse");
         assert_eq!(root, again);
+    }
+
+    /// Setup makes the Git address by adding `.git` to the page address. GitLab hosts answer
+    /// `<page>/.git` with their sign-in page, so a slash at the end must not reach it.
+    #[test]
+    fn setup_drops_a_slash_at_the_end_of_a_build_address() {
+        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
+            let setup = fs::read_to_string(repo_assets().join(kit).join("scripts/setup.ps1")).unwrap();
+            assert!(setup.contains("Url = $f[2].Trim().TrimEnd('/');"), "{kit}");
+        }
     }
 
     #[test]
