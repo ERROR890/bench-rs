@@ -1,4 +1,4 @@
-<img src="docs/meridian-wordmark.svg" alt="Meridian" width="330">
+<p align="center"><img src="docs/meridian-banner.svg" alt="Meridian" width="100%"></p>
 
 **Uniform benchmarking & parity verification.**
 
