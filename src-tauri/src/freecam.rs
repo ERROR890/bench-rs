@@ -371,6 +371,20 @@ pub fn environment(
     out
 }
 
+/// AMD's FSR files that Setup downloads. `None` when the two the upscaler needs are not both there.
+pub fn fsr_folder(work: &Path) -> Option<PathBuf> {
+    let dir = work.join("runtimes").join("fsr");
+    ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll"]
+        .iter().all(|name| dir.join(name).is_file()).then_some(dir)
+}
+
+/// What the kits' victory-env.ps1 sets for a VIctory-family build and a flight needs too.
+/// On Series S the game's own upscaler is AMD FSR 4, which ReVIve runs through AMD's PC files.
+pub fn victory_environment(prefixes: &[String], fsr: Option<&Path>) -> Vec<(String, OsString)> {
+    let Some(fsr) = fsr else { return Vec::new() };
+    prefixes.iter().map(|prefix| (format!("{prefix}FIDELITYFX_DIR"), fsr.as_os_str().to_owned())).collect()
+}
+
 fn push_var(out: &mut Vec<(String, Option<String>)>, name: String, value: Option<String>) {
     if let Some(slot) = out.iter_mut().find(|(n, _)| *n == name) {
         slot.1 = value;
@@ -1747,6 +1761,28 @@ mod tests {
         assert_eq!(value_of(&env, "OTHER_FRAME_INTERVAL_MS"), Some(Some("0")));
         assert_eq!(value_of(&env, "OTHER_FRAME_INTERVAL_US"), Some(Some("1000")));
         assert_eq!(value_of(&env, "OTHER_TITLE_FPS"), Some(Some("60")));
+    }
+
+    #[test]
+    fn fsr_folder_needs_the_loader_and_the_upscaler() {
+        let guard = TempDir::new("fsrfolder");
+        let dir = guard.path().join("runtimes").join("fsr");
+        assert_eq!(fsr_folder(guard.path()), None);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("amd_fidelityfx_loader_dx12.dll"), "MZ").unwrap();
+        assert_eq!(fsr_folder(guard.path()), None);
+        fs::write(dir.join("amd_fidelityfx_upscaler_dx12.dll"), "MZ").unwrap();
+        assert_eq!(fsr_folder(guard.path()), Some(dir));
+    }
+
+    #[test]
+    fn victory_flights_get_the_fsr_folder_under_each_prefix() {
+        let prefixes = ["LARP_".to_string(), "VICTORY_".to_string()];
+        let env = victory_environment(&prefixes, Some(Path::new("runtimes/fsr")));
+        for name in ["LARP_FIDELITYFX_DIR", "VICTORY_FIDELITYFX_DIR"] {
+            assert!(env.contains(&(name.to_string(), OsString::from("runtimes/fsr"))), "{name}");
+        }
+        assert!(!victory_environment(&prefixes, None).iter().any(|(name, _)| name.ends_with("FIDELITYFX_DIR")));
     }
 
     #[test]
