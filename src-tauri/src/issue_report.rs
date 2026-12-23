@@ -1,6 +1,6 @@
 //! "Report Issue": builds a pre-filled GitHub "New issue" address from a failed run.
 //!
-//! Dora sends nothing itself. It opens the address in the user's browser, and the user reads the
+//! Meridian sends nothing itself. It opens the address in the user's browser, and the user reads the
 //! text there and decides whether to submit it. Names, secrets and the like are taken out first.
 
 use regex::{Captures, Regex};
@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::LazyLock;
 use tauri::Url;
 
-const NEW_ISSUE: &str = "https://github.com/ERROR890/bench-rs/issues/new";
+const NEW_ISSUE: &str = "https://github.com/ERROR890/meridian/issues/new";
 /// Longest address. GitHub refuses requests above about 8 KB.
 const MAX_URL: usize = 7000;
 const MAX_LOG_LINES: usize = 60;
@@ -186,7 +186,7 @@ fn body(report: &Report, reason: &str, system: &System, shown: &[String], total:
     let mut text = String::from("**What happened?**\n\n<!-- What did you do, and what did you expect? -->\n\n### Details\n\n");
     let error = if reason.trim().is_empty() { String::new() } else { format!("`{}`", clip(reason, 160).replace('`', "'")) };
     for (name, value) in [
-        ("Dora Bench", concat!("v", env!("CARGO_PKG_VERSION"))),
+        ("Meridian", concat!("v", env!("CARGO_PKG_VERSION"))),
         ("Kit", kit),
         ("Build", &report.build),
         ("Scene", &report.scene),
@@ -199,7 +199,7 @@ fn body(report: &Report, reason: &str, system: &System, shown: &[String], total:
     }
     if total == 0 { return text; }
     text += &if shown.len() < total {
-        format!("\n### Log (last {} of {} lines)\n\n<!-- Dora copied the full log. Paste it below if it helps. -->\n", shown.len(), total)
+        format!("\n### Log (last {} of {} lines)\n\n<!-- Meridian copied the full log. Paste it below if it helps. -->\n", shown.len(), total)
     } else {
         "\n### Log\n".to_string()
     };
@@ -291,7 +291,7 @@ fn is_issue_page(url: &str) -> bool {
 
 #[tauri::command]
 pub(crate) fn open_issue_page(url: String) -> Result<(), String> {
-    if !is_issue_page(&url) { return Err("Not a Dora Bench issue page.".to_string()); }
+    if !is_issue_page(&url) { return Err("Not a Meridian issue page.".to_string()); }
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|err| format!("Could not open the browser: {err}"))
 }
 
@@ -320,13 +320,13 @@ mod tests {
             "[12:00:03] [stderr] STOP: no frame times for pass 'prologue-warm': Windows lost 1103201 events before PresentMon could read them.",
             "[12:00:04] [run:status] {\"state\":\"FINISHED\",\"code\":1}",
         ]));
-        assert!(issue.url.starts_with("https://github.com/ERROR890/bench-rs/issues/new?title="));
+        assert!(issue.url.starts_with("https://github.com/ERROR890/meridian/issues/new?title="));
         assert!(issue.url.bytes().all(|byte| byte.is_ascii_graphic()), "{}", issue.url);
         assert_eq!(fields.len(), 3, "text from the log must not add fields");
         assert_eq!(fields["title"], "[Bug] prologue-warm failed: PresentMon ETW events lost");
         assert_eq!(fields["labels"], "bug,presentmon");
         for part in [
-            concat!("- Dora Bench: v", env!("CARGO_PKG_VERSION"), "\n"), "- Kit: kit4 (Save-Game Kit)\n", "- Build: funk-larp-06098d-ss\n",
+            concat!("- Meridian: v", env!("CARGO_PKG_VERSION"), "\n"), "- Kit: kit4 (Save-Game Kit)\n", "- Build: funk-larp-06098d-ss\n",
             "- Scene: prologue-warm\n", "- Error: `STOP: no frame times", "- Windows: Windows 11 (10.0.26200.1)\n", "- RAM: 31.8 GB", "- Rights: Standard\n",
             "a & b = 100% #1 + \u{e9} ?x=y\n",
         ] {
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn only_the_issue_page_can_be_opened() {
-        for url in ["https://example.com/", "https://github.com/ERROR890/bench-rs/issues/newer?x", "file:///C:/Windows/System32/cmd.exe", ""] {
+        for url in ["https://example.com/", "https://github.com/ERROR890/meridian/issues/newer?x", "file:///C:/Windows/System32/cmd.exe", ""] {
             assert!(!is_issue_page(url), "{url}");
         }
     }

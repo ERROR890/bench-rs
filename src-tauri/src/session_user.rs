@@ -1,7 +1,7 @@
-//! The person at the screen, when Dora runs elevated under another account.
+//! The person at the screen, when Meridian runs elevated under another account.
 //!
 //! "Run as administrator" keeps the account when that account is an administrator. A standard user has to enter
-//! someone else's password instead, and Windows 11's Administrator protection uses a hidden admin account. Dora then
+//! someone else's password instead, and Windows 11's Administrator protection uses a hidden admin account. Meridian then
 //! runs with the profile of that other account, so its own LOCALAPPDATA has none of the saved paths.
 
 use std::path::PathBuf;
@@ -14,13 +14,13 @@ pub struct SessionUser {
     pub local_app_data: PathBuf,
 }
 
-/// Who is signed in, only when Dora runs elevated under a different account. Else None: Dora's own environment is right.
+/// Who is signed in, only when Meridian runs elevated under a different account. Else None: Meridian's own environment is right.
 pub fn behind_elevation() -> Option<&'static SessionUser> {
     static FOUND: OnceLock<Option<SessionUser>> = OnceLock::new();
     FOUND.get_or_init(|| pick(win::is_elevated(), super::own_account().as_deref(), win::signed_in_account(), win::local_app_data_of)).as_ref()
 }
 
-/// Whether Dora runs with administrator rights.
+/// Whether Meridian runs with administrator rights.
 pub fn is_admin() -> bool { win::is_elevated() }
 
 /// Whether PresentMon may record frame times: that takes an administrator or a member of Performance Log Users.

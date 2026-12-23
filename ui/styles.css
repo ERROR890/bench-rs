@@ -1014,10 +1014,11 @@ code { font-size: 12px; }
   overflow: hidden;
 }
 
-/* Dora Bench mark beside the wordmark */
+/* Meridian mark beside the wordmark */
 .wordmark { display: flex; align-items: center; gap: 10px; }
-.wordmark .brand-logo { width: 32px; height: 32px; flex: 0 0 auto; display: block; object-fit: contain; }
+.wordmark .brand-logo { width: 26px; height: 26px; flex: 0 0 auto; display: block; }
 .wordmark span { line-height: 1.15; }
+.tagline { margin: -14px 8px 2px; font-size: 11px; line-height: 1.4; color: var(--muted); }
 
 /* Ray Tracing results: inline items wrap within the card instead of clipping */
 .kv-list.kv-list-wrap {

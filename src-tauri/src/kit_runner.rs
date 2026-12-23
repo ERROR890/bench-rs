@@ -33,7 +33,7 @@ fn catalog(root: &Path) -> Vec<CatalogRow> {
         .collect()
 }
 
-/// Some kits say in their setup script that they only handle the VIctory family. Dora then compiles larp
+/// Some kits say in their setup script that they only handle the VIctory family. Meridian then compiles larp
 /// builds with its own bundled setup and writes their launcher.
 pub fn setup_is_victory_only(setup: &str) -> bool {
     setup.to_ascii_lowercase().contains("it benches victory-family builds only")
@@ -92,7 +92,7 @@ pub fn installed_ids(project: &Value) -> Vec<String> {
     ids
 }
 
-/// Gets an installed build ready to start: refreshes its launcher when Dora wrote it, and adds it to the
+/// Gets an installed build ready to start: refreshes its launcher when Meridian wrote it, and adds it to the
 /// queue. Returns whether the queue changed.
 pub fn enqueue_installed(root: &Path, project: &Value, id: &str) -> Result<bool, String> {
     if !runnable_ids(project).iter().any(|known| known == id) {
@@ -127,14 +127,14 @@ fn template_path(root: &Path) -> PathBuf {
     root.join("builds").join("_template").join("runner.json")
 }
 
-/// Mark a launcher as made by Dora or by the kit, so a hand-made one is never overwritten.
-const WRITTEN_BY_DORA: &str = "_studioFamily";
+/// Mark a launcher as made by Meridian or by the kit, so a hand-made one is never overwritten.
+const WRITTEN_BY_APP: &str = "_studioFamily";
 const WRITTEN_BY_KIT: &str = "generatedFrom";
 
 /// Writes `builds/<id>/runner.json` from the kit's template. Returns false when a hand-made launcher is there.
 pub fn write_launcher(root: &Path, build: &BuildFiles, name: &str) -> Result<bool, String> {
     let target = root.join("builds").join(&build.id).join("runner.json");
-    let generated = |old: &Value| old.get(WRITTEN_BY_DORA).or(old.get(WRITTEN_BY_KIT)).is_some();
+    let generated = |old: &Value| old.get(WRITTEN_BY_APP).or(old.get(WRITTEN_BY_KIT)).is_some();
     if read_json(&target).is_some_and(|old| !generated(&old)) {
         return Ok(false);
     }
@@ -193,7 +193,7 @@ fn launcher_fields(build: &BuildFiles, name: &str) -> Value {
         "boot": "keys",
         "keepAlive": "keys",
         "requires": [],
-        WRITTEN_BY_DORA: family.name(),
+        WRITTEN_BY_APP: family.name(),
     });
     if family == Family::Larp {
         fields["args"] = json!(["run", "\"{gamePath}\"", "--execute", "--console", "{console}", "--", "-skipToIIS"]);
@@ -212,7 +212,7 @@ fn ray_tracing_variable(switch: &str) -> Option<(&str, &str)> {
     is_variable_name(name).then_some((name, on))
 }
 
-/// Copies Dora's bundled setup into `stage`, together with the kit's catalog and mod hook, so a kit that only
+/// Copies Meridian's bundled setup into `stage`, together with the kit's catalog and mod hook, so a kit that only
 /// handles the VIctory family can still get a larp build.
 pub fn stage_bundled_setup(assets: &Path, root: &Path, stage: &Path) -> Result<(), String> {
     let bundle = assets.join("activity-bench-kit.zip");

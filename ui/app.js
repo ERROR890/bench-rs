@@ -1,4 +1,4 @@
-/* Dora Bench - glassmorphism frontend. Bridges to bench_core.py through pywebview js_api. */
+/* Meridian frontend. Bridges to bench_core.py through pywebview js_api. */
 (() => {
   "use strict";
 
@@ -153,7 +153,7 @@
   // Opens a pre-filled GitHub issue in the browser and puts the full log on the clipboard.
   async function reportIssue(btn) {
     if (btn.disabled) return;
-    if (!isTauri()) { toast("Dora Bench bridge is not ready"); return; }
+    if (!isTauri()) { toast("Meridian bridge is not ready"); return; }
     btn.disabled = true;
     try {
       const { notice, ...report } = lastFailure || { kit: state?.project?.testKit || "", log: reportLog };
@@ -497,7 +497,7 @@
   async function call(method, ...args) {
     const bridge = api();
     if (!bridge || typeof bridge[method] !== "function") {
-      toast("Dora Bench bridge is not ready");
+      toast("Meridian bridge is not ready");
       return null;
     }
     try {
@@ -565,10 +565,10 @@
   }
 
   const ALLOW_BUTTON = '<button class="btn btn-sm" data-allow-no-admin="1">Allow without admin</button>';
-  let allowNotice = ""; // what the button did, until Dora is closed
+  let allowNotice = ""; // what the button did, until Meridian is closed
 
   async function allowWithoutAdmin(btn) {
-    if (!window.confirm("Dora adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights.\n\nWindows asks for administrator approval once. Sign out of Windows and back in afterwards.")) return;
+    if (!window.confirm("Meridian adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights.\n\nWindows asks for administrator approval once. Sign out of Windows and back in afterwards.")) return;
     btn.disabled = true;
     const result = await call("allow_without_admin");
     btn.disabled = false;
@@ -587,7 +587,7 @@
     try {
       const bridge = api();
       if (!bridge || typeof bridge.repair_results_permissions !== "function") {
-        toast("Dora Bench bridge is not ready");
+        toast("Meridian bridge is not ready");
         return;
       }
       let paths = [];
@@ -817,7 +817,7 @@
       <div class="bench-split">
         <section class="bench-main">
           <div class="glass-card console-card">
-            <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open %TEMP%\\DoraBench">Open Logs Folder</button></div></div>
+            <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open the folder with the logs">Open Logs Folder</button></div></div>
             <pre class="live-console" id="liveConsole">${esc(consoleText)}</pre>
           </div>
         </section>
@@ -926,7 +926,7 @@
           <button class="icon-btn" data-build-open="${slug}" ${card.folder ? `title="Open Folder: ${esc(card.folder)}" aria-label="Open Folder"` : `disabled title="Build folder not created yet" aria-label="Build folder not created yet" aria-disabled="true"`}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
           </button>
-          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${slug}" title="Removes the build from Dora's list. Its files stay on this PC.">Remove from Dora</button>
+          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${slug}" title="Removes the build from Meridian's list. Its files stay on this PC.">Remove from Meridian</button>
         </div></td>
       </tr>`;
     }).join("");
@@ -950,7 +950,7 @@
     return builds.find((card) => card && card.slug === selectedBuildSlug) || null;
   }
 
-  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. Dora sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
+  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. Meridian sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
 
   // What the driver holds now, not what the menu asks for.
   function heapPills(heap) {
@@ -960,7 +960,7 @@
     const active = known ? pill(`Active: ${heap.active_mb} MB`, heap.state === "active" ? "pass" : "hold", `${heap.text}.${from}`) : "";
     if (heap.state === "active") return active;
     if (heap.state === "needs_admin") return active + pill(`${heap.wanted_mb} MB: Needs Admin / UAC to apply`, "hold",
-      "Close Dora, right-click it and choose Run as administrator, then run this build once. The setting stays in the driver, so later runs do not need it.");
+      "Close Meridian, right-click it and choose Run as administrator, then run this build once. The setting stays in the driver, so later runs do not need it.");
     if (heap.state === "pending") return active + pill(`${heap.wanted_mb} MB: set when a run starts`, "hold", heap.text);
     if (heap.state === "failed") return active + pill(`${heap.wanted_mb} MB: not applied`, "hold", heap.text);
     return pill("Heap unknown", "hold", heap.text);
@@ -1121,7 +1121,7 @@
         const name = (card && card.name) || slug;
         const folder = card && card.path && card.path !== "not built yet" && card.path !== "not installed" ? card.path : "";
         const confirmLines = [
-          `Remove "${name}" from Dora?`,
+          `Remove "${name}" from Meridian?`,
           "",
           "Only the list entry goes away. The build's files stay on this PC",
         ];
@@ -2149,7 +2149,7 @@
     for (const flight of history) {
       const fps = flight.measured?.fps;
       if (!flight.comparable || !Number.isFinite(fps)) continue;
-      // The VIrage of Dora v0.2.0-rc1 had two profiles and wrote down which one flew.
+      // The VIrage of Meridian v0.2.0-rc1 had two profiles and wrote down which one flew.
       const early = flight.virage_profile ? `, ${flight.virage_profile} profile of v0.2.0-rc1` : "";
       const key = `${flight.console_label}, cap ${flight.fps_cap}, VIrage ${flight.virage_version || flight.tool?.version || "unknown"}${early}, ${flight.rules ? `rules ${flight.rules}` : "rules before 23 Dec 2026"}`;
       if (!groups.has(key)) groups.set(key, new Map());
@@ -2226,7 +2226,7 @@
     if (!builds.some((card) => card.slug === freecamForm.slug)) {
       freecamForm.slug = (builds.find((card) => card.slug === selectedBuildSlug) || builds[0] || {}).slug || "";
     }
-    const toolNote = tool.ok ? `VIrage ${tool.version || ""} ${tool.bundled ? "comes with Dora" : "found"}.${tool.verified ? "" : " Freecam was made for version 0.1.0+dora.1, so this copy may behave differently."}`
+    const toolNote = tool.ok ? `VIrage ${tool.version || ""} ${tool.bundled ? "comes with Meridian" : "found"}.${tool.verified ? "" : " Freecam was made for version 0.1.0+dora.1, so this copy may behave differently."}`
       : tool.message || "Freecam needs VIrage, a separate tool. Download it yourself, unpack it, then enter its folder here.";
     const running = Boolean(state.live?.running);
     const ready = tool.ok && freecamForm.slug && !running;
@@ -2241,7 +2241,7 @@
             <button class="btn btn-sm" id="freecamSave">Save</button>
           </div>
           <span></span><div class="hint ${tool.ok ? "" : "freecam-warn"}">${esc(freecam ? toolNote : "Loading...")}</div>
-          ${tool.ok && !tool.bundled && !/\+dora/.test(tool.version || "") ? `<span></span><div class="hint" id="freecamOtherTool">This copy is not Dora's version of VIrage: about a second of freeze or lost camera can end the flight. To use the version that comes with Dora, empty the VIrage folder above and press Save.</div>` : ""}
+          ${tool.ok && !tool.bundled && !/\+dora/.test(tool.version || "") ? `<span></span><div class="hint" id="freecamOtherTool">This copy is not Meridian's version of VIrage: about a second of freeze or lost camera can end the flight. To use the version that comes with Meridian, empty the VIrage folder above and press Save.</div>` : ""}
           <label class="field-label" for="freecamBuild">Build</label>
           ${builds.length ? selectHtml("freecamBuild", builds.map((card) => ({ value: card.slug, label: card.name || card.slug })), freecamForm.slug)
             : `<div class="hint">No build has an exe yet. Build one on the Benchmarks page first.</div>`}
@@ -2383,7 +2383,7 @@
               ${pill(`consoleValuesHeld: ${held === true ? "true" : held === false ? "false" : "-"}`, held === true ? "pass" : held === false ? "fail" : "")}
             </div>
             <div class="toolbar-group">
-              <button class="btn btn-sm" id="openElevatedLogs" title="Open %TEMP%\\DoraBench">Open Elevated Logs</button>
+              <button class="btn btn-sm" id="openElevatedLogs" title="Open the folder with the logs">Open Elevated Logs</button>
               <button class="btn btn-sm" id="openZipsFolder">Open Zips Folder</button>
             </div>
           </div>
@@ -2416,7 +2416,8 @@
     const noticeClass = updateState.error ? "" : "hidden";
     return `<div class="glass-card" style="grid-column:1/-1;">
       <h2 class="card-title">App Updates</h2>
-      <p class="card-sub">Dora Bench checks GitHub only when you click Check for updates. No background update request is made. The download is verified before it is installed.</p>
+      <p class="card-sub">Meridian was called Dora Bench until v0.2.0-rc3a. Settings, builds and results are the same.</p>
+      <p class="card-sub">Meridian checks GitHub only when you click Check for updates. No background update request is made. The download is verified before it is installed.</p>
       <div class="kv-list">
         <div class="kv"><span class="k">Installed version</span><span class="v">v${esc(state.version || "-")}</span></div>
         <div class="kv"><span class="k">Status</span><span class="v" id="updateStatus">${esc(updateState.status || "Not checked yet.")}</span></div>
@@ -2538,7 +2539,7 @@
             <div class="label-col">
               <div class="label">Benchmarks without administrator rights</div>
               <div class="desc" id="allowNote">${esc(state.runsWithoutAdmin ? "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
-                : allowNotice || "The Save-Game Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Dora normally. Freecam does not need this.")}</div>
+                : allowNotice || "The Save-Game Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally. Freecam does not need this.")}</div>
             </div>
             ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
           </div>
@@ -2640,13 +2641,13 @@
               notes: result.notes || "", status: `Version ${result.version} is available.`,
               busy: false, error: "",
             };
-            toast(`Dora Bench ${result.version} is available.`);
+            toast(`Meridian ${result.version} is available.`);
           } else {
             updateState = {
               checked: true, available: false, version: "", notes: "",
-              status: "Dora Bench is up to date.", busy: false, error: "",
+              status: "Meridian is up to date.", busy: false, error: "",
             };
-            toast("Dora Bench is up to date.");
+            toast("Meridian is up to date.");
           }
         } else {
           const message = (result && result.message) || "Update check returned no answer.";
@@ -2665,13 +2666,13 @@
       if (updateState.busy || !updateState.available) return;
       const bridge = api();
       if (!bridge || typeof bridge.install_app_update !== "function") return;
-      if (!window.confirm(`Install Dora Bench ${updateState.version}? Dora Bench will close and restart.`)) return;
-      updateState = { ...updateState, busy: true, status: `Downloading Dora Bench ${updateState.version}...`, error: "" };
+      if (!window.confirm(`Install Meridian ${updateState.version}? Meridian will close and restart.`)) return;
+      updateState = { ...updateState, busy: true, status: `Downloading Meridian ${updateState.version}...`, error: "" };
       syncUpdateCard();
       try {
         const result = await bridge.install_app_update();
         if (result && result.ok) {
-          updateState = { ...updateState, busy: false, status: result.message || "Installing update. Dora Bench will restart." };
+          updateState = { ...updateState, busy: false, status: result.message || "Installing update. Meridian will restart." };
           toast(updateState.status);
         } else {
           const message = (result && result.message) || "Could not install the update.";
@@ -2844,7 +2845,7 @@
     } else if (window.pywebview && window.pywebview.api) {
       window.dispatchEvent(new Event("pywebviewready"));
     } else {
-      setStatus("Waiting for Dora Bench bridge...");
+      setStatus("Waiting for Meridian bridge...");
     }
   });
 })();

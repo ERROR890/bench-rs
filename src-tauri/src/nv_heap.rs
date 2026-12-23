@@ -1,6 +1,6 @@
 //! The NVIDIA driver's shader heap size of one build: setting 0x001ABC0F of the driver profile its exe
 //! belongs to. The driver takes a profile by the exe's name, and such a profile goes before the global
-//! one, so Dora writes the build's own. Reading needs no special rights, writing needs administrator
+//! one, so Meridian writes the build's own. Reading needs no special rights, writing needs administrator
 //! rights. A written value stays in the driver until it is changed again.
 use serde_json::{json, Value};
 use std::path::Path;
@@ -23,7 +23,7 @@ pub fn status(exe: &Path, wanted_mb: u32) -> Value {
     report(&read(exe), wanted_mb, crate::session_user::is_admin(), None)
 }
 
-/// Sets the wanted heap when it is not active yet and Dora may do so, then reads it back.
+/// Sets the wanted heap when it is not active yet and Meridian may do so, then reads it back.
 pub fn ensure(exe: &Path, wanted_mb: u32) -> Value {
     let admin = crate::session_user::is_admin();
     let before = read(exe);
@@ -55,7 +55,7 @@ fn report(heap: &Result<Heap, String>, wanted_mb: u32, admin: bool, tried: Optio
 /// The line for the Live Console before a run.
 pub fn log_line(status: &Value) -> String {
     let from = status["profile"].as_str().map(|name| format!(" (driver profile \"{}\")", name)).unwrap_or_default();
-    let help = if status["state"] == "needs_admin" { ". Start Dora once with \"Run as administrator\" and run this build; the setting then stays" } else { "" };
+    let help = if status["state"] == "needs_admin" { ". Start Meridian once with \"Run as administrator\" and run this build; the setting then stays" } else { "" };
     format!("NVIDIA shader heap: {}{}{}", status["text"].as_str().unwrap_or("Unknown"), from, help)
 }
 
@@ -188,7 +188,7 @@ mod win {
         fn add_profile(&self, exe: &str) -> Result<Handle, String> {
             let file = std::path::Path::new(exe).file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
             if file.is_empty() { return Err("the build has no exe".to_string()); }
-            let name = wide(&format!("Dora Bench {}", file))?;
+            let name = wide(&format!("Meridian {}", file))?;
             unsafe {
                 let find: unsafe extern "C" fn(Handle, *const u16, *mut Handle) -> i32 = transmute(self.function(0x7E4A_9A0B, "FindProfileByName")?);
                 let mut profile = null_mut();

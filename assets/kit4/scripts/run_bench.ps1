@@ -250,7 +250,7 @@ function Assert-Frames([string]$tag, [string]$outDir) {
             throw ("STOP: no frame times for pass '$tag': Windows lost $($Matches[1]) events before PresentMon could read them. " +
                 'Likely causes: other programs that record frames at the same time (RTSS, MSI Afterburner, NVIDIA Overlay or OBS), ' +
                 'or missing rights (administrator or Performance Log Users). ' +
-                "Close those programs, start Dora Bench as administrator and run again. Details: $pmLog")
+                "Close those programs, start Meridian as administrator and run again. Details: $pmLog")
         }
         $msg = "STOP: no frame times for pass '$tag' ($rows frame row(s) in $csv). PresentMon recorded nothing."
         if ($said) { $msg += " PresentMon said: $($said.Trim())" }
