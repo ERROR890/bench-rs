@@ -1424,6 +1424,19 @@ fn mask_harmless(r: &Res, combined: &str, li: &LineIndex) -> String {
     String::from_utf8(out).unwrap_or_else(|_| combined.to_string())
 }
 
+/// What the shader math rule of the current kit says about a game log: `Some(true)` when shader math was lowered,
+/// `Some(false)` when the log only says what the card can do (`native_16=true` or `false`), `None` when it says neither.
+pub fn lowers_shader_math(log: &str) -> Option<bool> {
+    let cuts: Value = serde_json::from_str(include_str!("../../assets/activity-kit/fair/cuts.json")).ok()?;
+    let rule = parse_cuts(&cuts).into_iter().find(|cut| cut.what == "shader math lowered (16-bit / fast options)")?;
+    let rule = Regex::new(&format!("(?i){}", rule.pattern)).ok()?;
+    let log = strip_ansi(log);
+    if rule.is_match(&mask_harmless(res()?, &log, &LineIndex::new(&log))) {
+        return Some(true);
+    }
+    (log.contains("native_16=true") || log.contains("native_16=false")).then_some(false)
+}
+
 /// Every gate holds when the scanner itself is broken. This must never look
 /// like a pass.
 fn held_receipt() -> Audit {

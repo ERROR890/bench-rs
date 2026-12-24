@@ -116,6 +116,9 @@ pub fn console_values_held(receipt: &serde_json::Value, fair: &serde_json::Value
     said.iter().filter_map(|held| held.as_bool()).reduce(|a, b| a && b)
 }
 
+/// Findings of the kit's fair check that rule out publishing.
+pub const REJECTING_FINDINGS: [&str; 3] = ["shortcut active", "console values not held", "black picture"];
+
 /// Makes the verdict of a kit receipt agree with the fair check of its run. A kit from before 23 Dec 2026 has no
 /// `Parity` gate and can say PASS next to a shortcut or a wrong console value it found itself. The gate is added
 /// here by the rules of `run_bench.ps1`: a finding is a FAIL, values that are only not confirmed are a HOLD.
@@ -149,11 +152,11 @@ pub fn apply_parity(receipt: &mut serde_json::Value, fair: &serde_json::Value) {
 }
 
 /// What a kit's own fair check found that rules out publishing, each finding once with the passes it was in.
-fn parity_problems(parity: &serde_json::Value) -> Vec<String> {
+pub fn parity_problems(parity: &serde_json::Value) -> Vec<String> {
     let mut problems: Vec<(String, Vec<&str>)> = Vec::new();
     for finding in parity["findings"].as_array().into_iter().flatten() {
         let Some(kind) = finding["kind"].as_str() else { continue };
-        if !["shortcut active", "console values not held", "black picture"].contains(&kind) {
+        if !REJECTING_FINDINGS.contains(&kind) {
             continue;
         }
         let wrong = finding["wrong"].as_object().map(|wrong| {

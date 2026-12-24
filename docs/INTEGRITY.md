@@ -33,6 +33,18 @@ Every gate asks whether a build preserves the console's logical GPU workload, wa
 - G0: required hashes, versions, status and provenance fields are present and agree across the receipt set.
 - G1, G2, G4: reported as HOLD with `not checked by offline receipt verifier` unless the receipt set supplies a card class below the gate's scope (G2 below DXR 1.1 is N/A-CARD). The verifier never assumes PASS.
 - G3 and G5: PresentMon `frames.csv` must be present with the required counter columns and finite values, a single process and swap-chain capture, raw and generated frame accounting where applicable, and no missing or synthetic counter flags.
-- G6: `freecam.json` and `run.json` must agree on the console, resolution, upscaler and frame generation off, and the rendering GPU is selected and checked with the same fail-closed adapter matching as the app (`pc-info.json` evidence, ambiguous or mismatched adapters fail).
+- G6: `freecam.json` and `run.json` must agree on the console, resolution, upscaler and frame generation off, and the rendering GPU is selected and checked with the same fail-closed adapter matching as the app (`pc-info.json` evidence, ambiguous or mismatched adapters fail). A recorded mismatch is a FAIL. A resolution, upscaler, frame generation, `comparable`, track or GPU value that no file records is a HOLD: the default that should apply is no evidence.
+
+### Activity Kit runs
+
+`meridian-audit --receipt <gate_receipt.json> --fair <fair.json>` applies the parity rules of the app (`receipt.rs`) to a kit run, with one exception for old 16-bit findings (`warnings` below). The kit's own gates (G1 to G4 and Item5) are taken as recorded; their names match the rubric, their checks are narrower.
+
+- REJECT (exit code 1): the fair check found a wrong console value, an active shortcut or a black picture, the run used the build's own settings, a gate is FAIL, or the kit itself said REJECT. A recorded `overall` of PASS does not change that; it is shown as `recorded_overall`.
+- HOLD (exit code 2): a gate, `overall`, `runStatus`, the console, `consoleValuesHeld` or the list of findings is missing, or the console values are not confirmed.
+- FAIL (exit code 1): one of the two files is missing or not valid JSON.
+- `warnings`: `native_16=true` or `false` in a game log says what the card can do, not what the shaders use, so it has no say in the verdict. Older kits recorded it as lowered shader math (`"line": "native 16"`). The verifier checks the game logs beside `fair.json` again with the current rule: lowered shader math (for example `NATIVE_F16=1` or `SHADER_OPT=3`) is still a REJECT, and without a log that tells the two apart the run is a HOLD. The results view of the app does not read the logs again and still shows REJECT for such an old finding.
+- `native_16`: that value for each pass with such a finding, `null` when no log says it.
+
+### Verdict of a flight
 
 The summary verdict is PASS, FAIL, HOLD or N/A-CARD. Any FAIL gives FAIL; otherwise HOLD gates give HOLD unless the card is outside the gate scope. A clean receipt set therefore reports HOLD until the gates not checked offline are verified by their own evidence.

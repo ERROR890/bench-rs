@@ -62,7 +62,7 @@ VIrage is the default flight program. `meridian-runner` is optional, not publish
 
 The locked v2 gate rubric (G0-G6) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
 
-`meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
+`meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
 
 ```powershell
 # meridian-runner receipt set
@@ -70,9 +70,14 @@ meridian-audit --result <result.json> --frames <frames.csv>
 
 # VIrage receipt set
 meridian-audit --freecam <freecam.json> --run <run.json> --frames <frames.csv>
+
+# Activity Kit run
+meridian-audit --receipt <gate_receipt.json> --fair <fair.json>
 ```
 
-`--frames` defaults to a sibling `frames.csv` when omitted. G1, G2 and G4 are reported as `HOLD` (`not checked by offline receipt verifier`); the verifier never treats unchecked gates as `PASS`.
+`--frames` defaults to a sibling `frames.csv` when omitted. G1, G2 and G4 are reported as `HOLD` (`not checked by offline receipt verifier`); the verifier never treats unchecked gates as `PASS`. G6 is also `HOLD` when the resolution, upscaler, frame generation or rendering GPU is not recorded.
+
+An Activity Kit run is judged by the parity rules of the app: `PASS`, `HOLD` or `REJECT`, whatever `overall` its receipt holds. `--frames` does not go with it.
 
 ## The uniform rules
 

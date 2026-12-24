@@ -5,6 +5,7 @@
 
 use crate::freecam::Console;
 use crate::pc_info::{self, ReportedGpu};
+use crate::receipt::{self, Verdict};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,12 +15,17 @@ use std::path::{Path, PathBuf};
 const USAGE: &str = "Usage:
   meridian-audit --result <result.json> [--frames <frames.csv>]
   meridian-audit --freecam <freecam.json> --run <run.json> [--frames <frames.csv>]
+  meridian-audit --receipt <gate_receipt.json> --fair <fair.json>
 
 The first form verifies a meridian-runner flight (`result.json` + PresentMon `frames.csv`).
 The second verifies a VIrage flight (`freecam.json` + `run.json` + PresentMon `frames.csv`).
+The third verifies an Activity Kit run (`gate_receipt.json` + `fair.json`) by the app's parity rules.
 Without --frames, `frames.csv` is looked for beside the supplied receipt files.
 Prints structured JSON on stdout and a readable gate summary on stderr.
-Exit codes: 0 PASS, 1 FAIL, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.";
+Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.";
+
+/// The gates every Activity Kit writes into `gate_receipt.json`. `Parity` came later.
+const KIT_GATES: [&str; 5] = ["G1", "G2", "G3", "G4", "Item5"];
 
 const GATES: [(&str, &str); 7] = [
     ("G0", "Provenance & Compliance"),
@@ -86,6 +92,8 @@ pub struct ReceiptPaths {
     pub frames: Option<PathBuf>,
     pub freecam: Option<PathBuf>,
     pub run: Option<PathBuf>,
+    pub receipt: Option<PathBuf>,
+    pub fair: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +218,8 @@ fn parse_paths(args: &[String]) -> Result<Option<ReceiptPaths>, String> {
             "--frames" => &mut paths.frames,
             "--freecam" => &mut paths.freecam,
             "--run" => &mut paths.run,
+            "--receipt" => &mut paths.receipt,
+            "--fair" => &mut paths.fair,
             _ => return Err(format!("Unknown option: {arg}")),
         };
         let value = iter.next().map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or(format!("{arg} needs a value."))?;
@@ -217,13 +227,21 @@ fn parse_paths(args: &[String]) -> Result<Option<ReceiptPaths>, String> {
             return Err(format!("{arg} is there twice."));
         }
     }
-    if paths.result.is_none() && paths.frames.is_none() && paths.freecam.is_none() && paths.run.is_none() {
-        return Err("Provide --result/--frames or --freecam/--run.".to_string());
+    if paths == ReceiptPaths::default() {
+        return Err("Provide --result/--frames, --freecam/--run or --receipt/--fair.".to_string());
     }
-    let runner = paths.result.is_some() || paths.frames.is_some();
+    // --frames goes with a runner flight and with a VIrage flight, so it does not choose the set.
+    let runner = paths.result.is_some();
     let virage = paths.freecam.is_some() || paths.run.is_some();
-    if runner && virage {
-        return Err("Provide one receipt set: --result/--frames or --freecam/--run.".to_string());
+    let kit = paths.receipt.is_some() || paths.fair.is_some();
+    if [runner, virage, kit].into_iter().filter(|set| *set).count() > 1 {
+        return Err("Provide one receipt set: --result/--frames, --freecam/--run/--frames or --receipt/--fair.".to_string());
+    }
+    if kit && paths.frames.is_some() {
+        return Err("--frames does not go with --receipt/--fair: a kit run has one capture per pass.".to_string());
+    }
+    if kit && (paths.receipt.is_none() || paths.fair.is_none()) {
+        return Err("--receipt and --fair go together.".to_string());
     }
     Ok(Some(paths))
 }
@@ -243,12 +261,232 @@ pub fn audit_cli_main(args: Vec<String>) -> i32 {
             return 4;
         }
     };
-    let report = verify_receipts(&paths);
-    let json = serde_json::to_string_pretty(&report.to_json()).unwrap_or_else(|_| "{}".to_string());
+    let (json, summary, code) = if let (Some(receipt), Some(fair)) = (&paths.receipt, &paths.fair) {
+        let report = verify_kit_receipt(receipt, fair);
+        (report.to_json(), report.human_summary(), report.exit_code())
+    } else {
+        let report = verify_receipts(&paths);
+        (report.to_json(), report.human_summary(), report.exit_code())
+    };
+    let json = serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".to_string());
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{json}").and_then(|_| out.flush());
-    eprintln!("{}", report.human_summary());
-    report.exit_code()
+    eprintln!("{summary}");
+    code
+}
+
+/// What the parity rules of the app say about an Activity Kit run.
+#[derive(Debug, Clone, Default)]
+pub struct KitReport {
+    /// PASS, HOLD, REJECT, or FAIL when a file could not be read.
+    pub verdict: &'static str,
+    /// `overall` as the kit wrote it, before the parity rules.
+    pub recorded_overall: Option<String>,
+    pub console: Option<String>,
+    pub console_values_held: Option<bool>,
+    pub gates: Map<String, Value>,
+    pub reasons: Vec<String>,
+    pub holds: Vec<String>,
+    /// Worth knowing, without a say in the verdict.
+    pub warnings: Vec<String>,
+    /// For each pass with a native 16-bit finding: `native_16` from its game log, `None` when no log says it.
+    pub native_16: BTreeMap<String, Option<bool>>,
+}
+
+impl KitReport {
+    pub fn summary_line(&self) -> String {
+        match self.verdict {
+            "PASS" => "PASS: all gates passed".to_string(),
+            "HOLD" => format!("HOLD: {}", self.holds.join("; ")),
+            verdict => format!("{verdict}: {}", self.reasons.join("; ")),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "schema": 1,
+            "tool": "meridian-audit",
+            "receipt": "kit",
+            "verdict": self.verdict,
+            "summary": self.summary_line(),
+            "recorded_overall": self.recorded_overall,
+            "console": self.console,
+            "console_values_held": self.console_values_held,
+            "gates": self.gates,
+            "reasons": self.reasons,
+            "holds": self.holds,
+            "warnings": self.warnings,
+            "native_16": self.native_16,
+        })
+    }
+
+    pub fn human_summary(&self) -> String {
+        let mut out = format!("meridian-audit: {} (kit)\nsummary: {}\n", self.verdict, self.summary_line());
+        out.push_str(&format!("recorded overall: {}\n", self.recorded_overall.as_deref().unwrap_or("not recorded")));
+        for (id, gate) in &self.gates {
+            let text = |key: &str| gate[key].as_str().unwrap_or("not recorded").to_string();
+            out.push_str(&format!("  {id:<7} {:<8} {}\n", text("status"), text("detail")));
+        }
+        for (title, lines) in [("findings", &self.reasons), ("holds", &self.holds), ("warnings", &self.warnings)] {
+            if !lines.is_empty() {
+                out.push_str(&format!("{title}:\n"));
+                for line in lines {
+                    out.push_str(&format!("  - {line}\n"));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self.verdict {
+            "PASS" => 0,
+            "HOLD" => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Verifies the receipt of an Activity Kit run with the app's parity rules (`receipt::apply_parity`).
+/// Evidence that is not in the files is a HOLD, never a PASS.
+pub fn verify_kit_receipt(receipt_path: &Path, fair_path: &Path) -> KitReport {
+    let mut report = KitReport::default();
+    let (mut gate_receipt, mut fair) = match (load_json(Some(receipt_path), "gate_receipt.json"), load_json(Some(fair_path), "fair.json")) {
+        (Ok(gate_receipt), Ok(fair)) => (gate_receipt, fair),
+        (gate_receipt, fair) => {
+            report.verdict = "FAIL";
+            report.reasons = [gate_receipt.err(), fair.err()].into_iter().flatten().collect();
+            return report;
+        }
+    };
+    report.recorded_overall = text_at(&gate_receipt, &["overall"]).map(str::to_string);
+    report.console = text_at(&fair, &["console"]).map(str::to_string);
+    report.console_values_held = receipt::console_values_held(&gate_receipt, &fair);
+    report.native_16 = settle_native_16(&mut gate_receipt, &mut fair, fair_path);
+
+    // The kit writes the same findings into both files. One that is only in one of them counts too.
+    let mut findings = receipt::parity_problems(&fair);
+    for finding in receipt::parity_problems(&gate_receipt["parity"]) {
+        if !findings.contains(&finding) { findings.push(finding); }
+    }
+    if fair["ranOnOwnSettings"].as_bool() == Some(true) {
+        findings.push("ran on the build's own settings".to_string());
+    }
+    let parity_holds = kit_parity_holds(&gate_receipt, &fair, report.console_values_held, !findings.is_empty());
+
+    receipt::apply_parity(&mut gate_receipt, &fair);
+    report.gates = gate_receipt["gates"].as_object().cloned().unwrap_or_default();
+    let recorded = report.gates.get("Parity").and_then(|gate| text_at(gate, &["status"])).unwrap_or("").to_ascii_uppercase();
+    let parity = if !findings.is_empty() {
+        (recorded != "FAIL").then(|| ("FAIL", findings.join("; ")))
+    } else if !parity_holds.is_empty() {
+        matches!(recorded.as_str(), "" | "PASS").then(|| ("HOLD", parity_holds.join("; ")))
+    } else {
+        recorded.is_empty().then(|| ("PASS", "console values held, no shortcut found".to_string()))
+    };
+    if let Some((status, detail)) = parity {
+        report.gates.insert("Parity".to_string(), json!({"status": status, "detail": detail}));
+    }
+
+    for id in KIT_GATES {
+        if !report.gates.contains_key(id) { report.holds.push(format!("{id}: not recorded")); }
+    }
+    for (id, gate) in &report.gates {
+        let detail = text_at(gate, &["detail"]).unwrap_or("no detail recorded");
+        match text_at(gate, &["status"]).unwrap_or("").to_ascii_uppercase().as_str() {
+            "PASS" => {}
+            "FAIL" | "REJECT" if id == "Parity" && !findings.is_empty() => {
+                report.reasons.extend(findings.iter().map(|finding| format!("Parity: {finding}")));
+            }
+            "FAIL" | "REJECT" => report.reasons.push(format!("{id}: {detail}")),
+            _ => report.holds.push(format!("{id}: {detail}")),
+        }
+    }
+    for value in [true, false] {
+        let passes: Vec<&str> = report.native_16.iter().filter(|(_, found)| **found == Some(value)).map(|(pass, _)| pass.as_str()).collect();
+        if !passes.is_empty() {
+            report.warnings.push(format!("native_16={value} in the game log [{}]: what the card can do, not what the shaders use", passes.join(", ")));
+        }
+    }
+    match receipt::parse_gate_receipt(&gate_receipt).and_then(|summary| summary.overall) {
+        Some(Verdict::Pass) => {}
+        Some(Verdict::Reject) if report.reasons.is_empty() => report.reasons.push("the kit's own overall is REJECT".to_string()),
+        Some(Verdict::Reject) => {}
+        Some(Verdict::Hold) if report.holds.is_empty() => report.holds.push("the kit's own overall is HOLD".to_string()),
+        Some(Verdict::Hold) => {}
+        None => report.holds.push("overall is missing or not PASS, HOLD or REJECT".to_string()),
+    }
+    let run_status = text_at(&gate_receipt, &["runStatus"]);
+    if run_status != Some("COMPLETED") {
+        report.holds.push(format!("runStatus is not COMPLETED: {}", run_status.unwrap_or("<missing>")));
+    }
+    report.verdict = if !report.reasons.is_empty() { "REJECT" } else if !report.holds.is_empty() { "HOLD" } else { "PASS" };
+    report
+}
+
+/// What the fair check of a kit run leaves open. `found` is true when it already has a finding that rejects the run.
+fn kit_parity_holds(gate_receipt: &Value, fair: &Value, held: Option<bool>, found: bool) -> Vec<String> {
+    let mut holds = Vec::new();
+    if text_at(fair, &["console"]).and_then(|value| Console::parse(value).ok()).is_none() {
+        holds.push("fair.json does not say series-s or series-x".to_string());
+    }
+    if !fair["findings"].is_array() {
+        holds.push("fair.json has no list of findings".to_string());
+    }
+    match held {
+        Some(true) => {}
+        Some(false) if found => {}
+        Some(false) => holds.push("console values not confirmed".to_string()),
+        None => holds.push("consoleValuesHeld is not recorded".to_string()),
+    }
+    for finding in kit_findings(gate_receipt, fair) {
+        let kind = finding["kind"].as_str().unwrap_or("a finding without a kind");
+        // An option that the build does not have is only listed, as in the kit.
+        if receipt::REJECTING_FINDINGS.contains(&kind) || kind == "not in read-back" || kind == CARD_CAPABILITY { continue; }
+        let hold = format!("{kind} [{}]", finding["pass"].as_str().unwrap_or("?"));
+        if !holds.contains(&hold) { holds.push(hold); }
+    }
+    let restored: Vec<&str> = fair["restored"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !restored.is_empty() {
+        holds.push(format!("the build got its own value back for {}", restored.join(", ")));
+    }
+    holds
+}
+
+fn kit_findings<'a>(gate_receipt: &'a Value, fair: &'a Value) -> impl Iterator<Item = &'a Value> {
+    [&fair["findings"], &gate_receipt["parity"]["findings"]].into_iter().filter_map(Value::as_array).flatten()
+}
+
+const CARD_CAPABILITY: &str = "card capability";
+
+/// The log rule of older kits took every "native 16" for lowered shader math, also the line that only says what the
+/// card can do, and `fair.json` keeps no more than those words. The game logs beside it are checked again with the
+/// current rule. Lowered shader math stays a finding, the card's line becomes `CARD_CAPABILITY`, and without a log
+/// that tells them apart the finding is open (a HOLD). Only the values in memory change.
+fn settle_native_16(gate_receipt: &mut Value, fair: &mut Value, fair_path: &Path) -> BTreeMap<String, Option<bool>> {
+    let mut seen: BTreeMap<String, (Option<bool>, Option<bool>)> = BTreeMap::new();
+    let dir = fair_path.parent().unwrap_or(Path::new(""));
+    let lists = [fair.get_mut("findings"), gate_receipt.get_mut("parity").and_then(|parity| parity.get_mut("findings"))];
+    for finding in lists.into_iter().flatten().filter_map(Value::as_array_mut).flatten() {
+        let old_words = finding["line"].as_str().is_some_and(|line| line.trim().eq_ignore_ascii_case("native 16"));
+        if finding["kind"].as_str() != Some("shortcut active") || !old_words { continue; }
+        let pass = finding["pass"].as_str().unwrap_or("?").to_string();
+        let (_, lowered) = *seen.entry(pass).or_insert_with_key(|pass| {
+            // The name comes from a file: it must not lead out of the run's folder.
+            if !pass.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return (None, None); }
+            let log: String = ["game.err.log", "game.log"].iter()
+                .filter_map(|name| fs::read(dir.join(format!("{pass}.{name}"))).ok())
+                .map(|bytes| crate::audit::strip_ansi(&String::from_utf8_lossy(&bytes)) + "\n").collect();
+            let value = [true, false].into_iter().find(|value| log.contains(&format!("native_16={value}")));
+            (value, crate::audit::lowers_shader_math(&log))
+        });
+        match lowered {
+            Some(true) => {}
+            Some(false) => finding["kind"] = json!(CARD_CAPABILITY),
+            None => finding["kind"] = json!("native 16-bit finding, and no game log says if shader math was lowered"),
+        }
+    }
+    seen.into_iter().map(|(pass, (value, _))| (pass, value)).collect()
 }
 
 /// Verifies one receipt set without printing anything.
@@ -1090,7 +1328,8 @@ fn is_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "off" | "none" | "disabled" | "false" | "0" | "no")
 }
 
-fn check_parity_values(console: Console, values: &ParityValues, notes: &mut Vec<String>) -> Vec<String> {
+/// Returns the mismatches. What no file records goes to `holds`: a default that should apply is no evidence.
+fn check_parity_values(console: Console, values: &ParityValues, notes: &mut Vec<String>, holds: &mut Vec<String>) -> Vec<String> {
     let mut reasons = Vec::new();
     match single_value("resolution", &values.resolution) {
         Err(err) => reasons.push(err),
@@ -1101,18 +1340,20 @@ fn check_parity_values(console: Console, values: &ParityValues, notes: &mut Vec<
                 notes.push(format!("resolution {actual}"));
             }
         }
-        Ok(None) => notes.push(format!("resolution not recorded; locked {} expectation {} applies", console.id(), console.resolution())),
+        Ok(None) => holds.push(format!("resolution not recorded (console {} requires {})", console.id(), console.resolution())),
     }
     match single_value("upscaler", &values.upscaler) {
         Err(err) => reasons.push(err),
         Ok(Some(actual)) => {
-            if !is_off(&actual) && !actual.eq_ignore_ascii_case("default") {
+            if actual.eq_ignore_ascii_case("default") {
+                holds.push("upscaler recorded as 'default', which does not say that it was off".to_string());
+            } else if !is_off(&actual) {
                 reasons.push(format!("upscaler is not off: recorded '{actual}'"));
             } else {
                 notes.push(format!("upscaler {actual}"));
             }
         }
-        Ok(None) => notes.push("upscaler not recorded; locked default off applies".to_string()),
+        Ok(None) => holds.push("upscaler not recorded (must be off)".to_string()),
     }
     match single_value("frame generation", &values.frame_generation) {
         Err(err) => reasons.push(err),
@@ -1123,7 +1364,7 @@ fn check_parity_values(console: Console, values: &ParityValues, notes: &mut Vec<
                 notes.push(format!("frame generation {actual}"));
             }
         }
-        Ok(None) => notes.push("frame generation not recorded; locked default off applies".to_string()),
+        Ok(None) => holds.push("frame generation not recorded (must be off)".to_string()),
     }
     reasons
 }
@@ -1139,9 +1380,23 @@ fn console_from_launch(run: &Value) -> Option<String> {
     values.iter().find_map(|arg| arg.strip_prefix("--console=").map(|value| value.trim().to_string()))
 }
 
+fn g6_result(gpu: &GpuCheck, reasons: Vec<String>, mut holds: Vec<String>, notes: &[String]) -> GateResult {
+    if !reasons.is_empty() {
+        return GateResult::fail(reasons.join("; "));
+    }
+    if matches!(gpu, GpuCheck::Missing) {
+        holds.push("rendering GPU evidence not supplied (pc-info.json with gpus missing)".to_string());
+    }
+    if !holds.is_empty() {
+        return GateResult::hold(format!("{}; recorded: {}", holds.join("; "), notes.join(", ")));
+    }
+    GateResult::pass(notes.join(", "))
+}
+
 fn check_g6_virage(freecam: &Value, run: &Value, docs: &[&Value], dirs: &[PathBuf]) -> (GateResult, GpuCheck) {
     let mut reasons = Vec::new();
     let mut notes = Vec::new();
+    let mut holds = Vec::new();
     let freecam_console = text_at(freecam, &["console"]).and_then(|value| Console::parse(value).ok());
     let run_console_text = console_from_launch(run);
     let run_console = run_console_text.as_deref().and_then(|value| Console::parse(value).ok());
@@ -1163,45 +1418,42 @@ fn check_g6_virage(freecam: &Value, run: &Value, docs: &[&Value], dirs: &[PathBu
     if let Some(console) = console {
         notes.push(format!("console {}", console.id()));
         let values = collect_parity(Some(freecam), Some(run), dirs);
-        reasons.extend(check_parity_values(console, &values, &mut notes));
+        reasons.extend(check_parity_values(console, &values, &mut notes, &mut holds));
     }
     if freecam.get("closest_values").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
         reasons.push("freecam.json nearest-value substitutions (closest_values) are present".to_string());
     }
-    if freecam.get("comparable").and_then(Value::as_bool) == Some(false) {
-        reasons.push("freecam.json comparable is false".to_string());
+    match freecam.get("comparable").and_then(Value::as_bool) {
+        Some(true) => {}
+        Some(false) => reasons.push("freecam.json comparable is false".to_string()),
+        None => holds.push("freecam.json comparable is not recorded".to_string()),
     }
     if freecam.get("reference_track").and_then(Value::as_bool) == Some(false) && freecam.get("track").and_then(Value::as_str) == Some(crate::freecam::TRACK) {
         reasons.push("freecam.json reference_track is false for the reference track".to_string());
     }
-    if let (Some(ft), Some(rt)) = (text_at(freecam, &["track"]), text_at(run, &["track", "name"])) {
-        if ft != rt {
-            reasons.push(format!("track mismatch: freecam.json '{ft}' vs run.json '{rt}'"));
-        }
+    match (text_at(freecam, &["track"]), text_at(run, &["track", "name"])) {
+        (Some(ft), Some(rt)) if ft == rt => {}
+        (Some(ft), Some(rt)) => reasons.push(format!("track mismatch: freecam.json '{ft}' vs run.json '{rt}'")),
+        _ => holds.push("track name not recorded in both freecam.json and run.json".to_string()),
     }
     let evidence = gather_gpu_evidence(dirs, docs);
     let gpu = check_gpu(&evidence);
     let (gpu_ok, gpu_problem) = gpu_result_detail(&gpu);
     if let Some(ok) = &gpu_ok { notes.push(ok.clone()); }
     if let Some(problem) = &gpu_problem { reasons.push(problem.clone()); }
-    if !reasons.is_empty() {
-        return (GateResult::fail(reasons.join("; ")), gpu);
-    }
-    match gpu {
-        GpuCheck::Missing => (GateResult::hold(format!("{}; rendering GPU evidence not supplied (pc-info.json with gpus missing)", notes.join(", "))), gpu),
-        _ => (GateResult::pass(notes.join(", ")), gpu),
-    }
+    (g6_result(&gpu, reasons, holds, &notes), gpu)
 }
 
 fn check_g6_runner(result: &Value, docs: &[&Value], dirs: &[PathBuf]) -> (GateResult, GpuCheck) {
     let mut reasons = Vec::new();
     let mut notes = Vec::new();
+    let mut holds = Vec::new();
     let console_text = text_at(result, &["console"]);
     let console = console_text.and_then(|value| Console::parse(value).ok());
     if let Some(console) = console {
         notes.push(format!("console {}", console.id()));
         let values = collect_parity(Some(result), None, dirs);
-        reasons.extend(check_parity_values(console, &values, &mut notes));
+        reasons.extend(check_parity_values(console, &values, &mut notes, &mut holds));
     } else {
         reasons.push(format!("console is missing or not series-s/series-x: {}", console_text.unwrap_or("<missing>")));
     }
@@ -1210,13 +1462,7 @@ fn check_g6_runner(result: &Value, docs: &[&Value], dirs: &[PathBuf]) -> (GateRe
     let (gpu_ok, gpu_problem) = gpu_result_detail(&gpu);
     if let Some(ok) = &gpu_ok { notes.push(ok.clone()); }
     if let Some(problem) = &gpu_problem { reasons.push(problem.clone()); }
-    if !reasons.is_empty() {
-        return (GateResult::fail(reasons.join("; ")), gpu);
-    }
-    match gpu {
-        GpuCheck::Missing => (GateResult::hold(format!("{}; rendering GPU evidence not supplied (pc-info.json with gpus missing)", notes.join(", "))), gpu),
-        _ => (GateResult::pass(notes.join(", ")), gpu),
-    }
+    (g6_result(&gpu, reasons, holds, &notes), gpu)
 }
 
 #[cfg(test)]
@@ -1285,6 +1531,14 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         })
     }
 
+    fn picture_ini(resolution: &str) -> String {
+        format!("[picture]\nresolution = {resolution}\nupscaler = off\nframe_generation = off\n")
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
     fn virage_fixture(dir: &TestDir, settings_ini: Option<&str>, run_console: &str, freecam_console: &str) -> ReceiptPaths {
         dir.write("pc-info.json", pc_info_one_gpu());
         dir.write("frames.csv", &format!("{PRESENTMON_HEADER}\n{PRESENTMON_ROWS}"));
@@ -1330,7 +1584,7 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         });
         let fc_path = dir.write("freecam.json", &freecam.to_string());
         let run_path = dir.write("run.json", &run.to_string());
-        ReceiptPaths { result: None, frames: None, freecam: Some(fc_path), run: Some(run_path) }
+        ReceiptPaths { freecam: Some(fc_path), run: Some(run_path), ..ReceiptPaths::default() }
     }
 
     #[test]
@@ -1354,6 +1608,7 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         let result = dir.write("result.json", &runner_result().to_string());
         dir.write("frames.csv", &format!("{PRESENTMON_HEADER}\n{PRESENTMON_ROWS}"));
         dir.write("pc-info.json", pc_info_one_gpu());
+        dir.write("settings.ini", &picture_ini("1920x1080"));
         let report = verify_receipts(&ReceiptPaths { result: Some(result), ..ReceiptPaths::default() });
         assert_eq!(report.kind, "runner");
         assert_eq!(report.gates["G0"].status, GateStatus::Pass, "{:?}", report.gates["G0"]);
@@ -1437,5 +1692,250 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         assert_eq!(report.gates["G5"].status, GateStatus::Fail);
         assert!(report.gates["G5"].detail.to_ascii_lowercase().contains("synthetic"), "{}", report.gates["G5"].detail);
         assert_eq!(report.verdict, GateStatus::Fail);
+    }
+
+    #[test]
+    fn frames_go_with_a_runner_and_with_a_virage_receipt() {
+        for list in [
+            &["--freecam", "f.json", "--run", "r.json", "--frames", "x.csv"][..],
+            &["--frames", "x.csv", "--freecam", "f.json", "--run", "r.json"],
+            &["--result", "r.json", "--frames", "x.csv"],
+            &["--receipt", "g.json", "--fair", "f.json"],
+        ] {
+            assert!(matches!(parse_paths(&args(list)), Ok(Some(_))), "{list:?}");
+        }
+        for (list, word) in [
+            (&["--result", "r.json", "--freecam", "f.json"][..], "one receipt set"),
+            (&["--result", "r.json", "--run", "r.json", "--frames", "x.csv"], "one receipt set"),
+            (&["--receipt", "g.json", "--fair", "f.json", "--result", "r.json"], "one receipt set"),
+            (&["--receipt", "g.json", "--fair", "f.json", "--frames", "x.csv"], "one capture per pass"),
+            (&["--receipt", "g.json"], "go together"),
+            (&["--fair", "f.json"], "go together"),
+            (&["--fair"], "needs a value"),
+            (&[], "Provide"),
+        ] {
+            let error = parse_paths(&args(list)).unwrap_err();
+            assert!(error.contains(word), "{list:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn g6_never_passes_on_what_no_file_records() {
+        let g6 = |ini: Option<&str>| {
+            let dir = TestDir::new("g6-virage");
+            verify_receipts(&virage_fixture(&dir, ini, "series-s", "series-s")).gates["G6"].clone()
+        };
+        assert_eq!(g6(Some(&picture_ini("1920x1080"))).status, GateStatus::Pass);
+        for (ini, word) in [
+            (None, "resolution not recorded"),
+            (Some("[picture]\nupscaler = off\nframe_generation = off\n"), "resolution not recorded"),
+            (Some("[picture]\nresolution = native\nupscaler = off\nframe_generation = off\n"), "resolution not recorded"),
+            (Some("[picture]\nresolution = 1920x1080\nframe_generation = off\n"), "upscaler not recorded"),
+            (Some("[picture]\nresolution = 1920x1080\nupscaler = default\nframe_generation = off\n"), "upscaler recorded as 'default'"),
+            (Some("[picture]\nresolution = 1920x1080\nupscaler = off\n"), "frame generation not recorded"),
+        ] {
+            let gate = g6(ini);
+            assert_eq!(gate.status, GateStatus::Hold, "{ini:?}: {}", gate.detail);
+            assert!(gate.detail.contains(word), "{ini:?}: {}", gate.detail);
+        }
+        // A recorded mismatch is a FAIL, also when something else is not recorded.
+        assert_eq!(g6(Some("[picture]\nresolution = 1280x720\n")).status, GateStatus::Fail);
+
+        // The runner's result.json has no picture settings of its own.
+        let dir = TestDir::new("g6-runner");
+        let result = dir.write("result.json", &runner_result().to_string());
+        dir.write("pc-info.json", pc_info_one_gpu());
+        let gate = verify_receipts(&ReceiptPaths { result: Some(result), ..ReceiptPaths::default() }).gates["G6"].clone();
+        assert_eq!(gate.status, GateStatus::Hold, "{}", gate.detail);
+    }
+
+    #[test]
+    fn g6_holds_without_comparable_or_track() {
+        for (file, key) in [("freecam.json", "comparable"), ("freecam.json", "track"), ("run.json", "track")] {
+            let dir = TestDir::new("g6-missing-key");
+            let paths = virage_fixture(&dir, Some(&picture_ini("1920x1080")), "series-s", "series-s");
+            let path = dir.path().join(file);
+            let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            doc.as_object_mut().unwrap().remove(key);
+            fs::write(&path, doc.to_string()).unwrap();
+            let gate = verify_receipts(&paths).gates["G6"].clone();
+            assert_eq!(gate.status, GateStatus::Hold, "{file} {key}: {}", gate.detail);
+            assert!(gate.detail.contains(key), "{file} {key}: {}", gate.detail);
+        }
+    }
+
+    fn kit_receipt() -> Value {
+        let gate = json!({"status": "PASS", "detail": "ok"});
+        json!({"overall": "PASS", "runStatus": "COMPLETED", "gates": {"G1": gate, "G2": gate, "G3": gate, "G4": gate, "Item5": gate}})
+    }
+
+    fn kit_fair() -> Value {
+        json!({"console": "series-x", "consoleValuesHeld": true, "ranOnOwnSettings": false, "restored": [], "findings": [
+            {"pass": "city", "kind": "not in read-back", "keys": ["texture_level_bias"]}]})
+    }
+
+    fn kit_audit(dir: &TestDir, receipt: &Value, fair: &Value) -> KitReport {
+        let receipt = dir.write("gate_receipt.json", &receipt.to_string());
+        let fair = dir.write("fair.json", &fair.to_string());
+        verify_kit_receipt(&receipt, &fair)
+    }
+
+    #[test]
+    fn a_clean_kit_receipt_passes() {
+        let dir = TestDir::new("kit-pass");
+        let report = kit_audit(&dir, &kit_receipt(), &kit_fair());
+        assert_eq!((report.verdict, report.exit_code()), ("PASS", 0), "{}", report.human_summary());
+        assert_eq!(report.gates["Parity"]["status"], "PASS");
+    }
+
+    fn native_16(pass: &str) -> Value {
+        json!({"pass": pass, "kind": "shortcut active", "what": "shader math lowered (16-bit / fast options)", "line": "native 16"})
+    }
+
+    #[test]
+    fn a_kit_receipt_that_says_pass_is_rejected_for_what_its_fair_check_found() {
+        let dir = TestDir::new("kit-reject");
+        dir.write("city.game.err.log", "host device: native 16-bit shader ops \u{1b}[3mnative_16\u{1b}[0m\u{1b}[2m=\u{1b}[0mtrue\n");
+        let mut fair = kit_fair();
+        fair["consoleValuesHeld"] = json!(false);
+        fair["findings"] = json!([
+            {"pass": "city", "kind": "console values not held", "wrong": {"async_compute_enabled": "want on, got off"}}, native_16("city")]);
+        let report = kit_audit(&dir, &kit_receipt(), &fair);
+        assert_eq!((report.verdict, report.exit_code()), ("REJECT", 1));
+        assert_eq!(report.recorded_overall.as_deref(), Some("PASS"));
+        assert_eq!(report.gates["Parity"]["status"], "FAIL");
+        assert_eq!(report.reasons, ["Parity: console values not held: async_compute_enabled (want on, got off) [city]"]);
+        assert_eq!(report.warnings, ["native_16=true in the game log [city]: what the card can do, not what the shaders use"]);
+        assert!(report.holds.is_empty(), "{:?}", report.holds);
+    }
+
+    #[test]
+    fn what_the_card_can_do_in_16_bit_is_only_a_warning() {
+        let dir = TestDir::new("kit-native-16");
+        dir.write("city.game.err.log", "host device: native 16-bit shader ops native_16=true\n");
+        dir.write("prologue.game.log", "host device: native 16-bit shader ops native_16=false\n");
+        let mut fair = kit_fair();
+        fair["findings"] = json!([native_16("city"), native_16("prologue")]);
+        // The kit writes the findings into its receipt too.
+        let mut receipt = kit_receipt();
+        receipt["parity"] = fair.clone();
+        let report = kit_audit(&dir, &receipt, &fair);
+        assert_eq!((report.verdict, report.exit_code()), ("PASS", 0), "{}", report.human_summary());
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+        assert!(report.human_summary().contains("native_16=true in the game log [city]"));
+        assert_eq!(report.to_json()["native_16"], json!({"city": true, "prologue": false}));
+        assert_eq!(report.to_json()["warnings"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_native_16_finding_is_only_dropped_when_the_log_clears_it() {
+        let card = "host device: native 16-bit shader ops native_16=true\n";
+        for (log, verdict) in [
+            (Some(format!("{card}LARP_SHADER_OPT=3\n")), "REJECT"),
+            (Some(format!("{card}LARP_NATIVE_F16=1\n")), "REJECT"),
+            (Some("host device: native 16-bit asked=true\n".to_string()), "REJECT"),
+            (Some("nothing about it\n".to_string()), "HOLD"),
+            (None, "HOLD"),
+        ] {
+            let dir = TestDir::new("kit-native-16-real");
+            if let Some(log) = &log { dir.write("city.game.err.log", log); }
+            let mut fair = kit_fair();
+            fair["findings"] = json!([native_16("city")]);
+            let report = kit_audit(&dir, &kit_receipt(), &fair);
+            assert_eq!(report.verdict, verdict, "{log:?}: {}", report.human_summary());
+        }
+        // A finding that keeps more than the old words is the current rule's own: no second look.
+        let dir = TestDir::new("kit-native-16-new");
+        dir.write("city.game.err.log", card);
+        let mut fair = kit_fair();
+        fair["findings"] = json!([native_16("city")]);
+        fair["findings"][0]["line"] = json!("native 16-bit asked=true");
+        assert_eq!(kit_audit(&dir, &kit_receipt(), &fair).verdict, "REJECT");
+    }
+
+    #[test]
+    fn a_kit_receipt_without_evidence_holds() {
+        let dir = TestDir::new("kit-hold");
+        let mut cases: Vec<(&str, Value, Value)> = Vec::new();
+        for key in ["overall", "runStatus", "gates"] {
+            let mut receipt = kit_receipt();
+            receipt.as_object_mut().unwrap().remove(key);
+            cases.push((key, receipt, kit_fair()));
+        }
+        for key in ["console", "consoleValuesHeld", "findings"] {
+            let mut fair = kit_fair();
+            fair.as_object_mut().unwrap().remove(key);
+            cases.push((key, kit_receipt(), fair));
+        }
+        for (key, value) in [
+            ("consoleValuesHeld", json!(false)),
+            ("restored", json!(["LARP_X"])),
+            ("findings", json!([{"pass": "city", "kind": "no read-back"}])),
+            ("findings", json!([{"pass": "city", "kind": "a new kind"}])),
+        ] {
+            let mut fair = kit_fair();
+            fair[key] = value;
+            cases.push((key, kit_receipt(), fair));
+        }
+        let mut one_gate_less = kit_receipt();
+        one_gate_less["gates"].as_object_mut().unwrap().remove("Item5");
+        cases.push(("Item5", one_gate_less, kit_fair()));
+        cases.push(("empty", json!({}), json!({})));
+        for (name, receipt, fair) in cases {
+            let report = kit_audit(&dir, &receipt, &fair);
+            assert_eq!((report.verdict, report.exit_code()), ("HOLD", 2), "{name}: {}", report.human_summary());
+        }
+    }
+
+    #[test]
+    fn a_kit_receipt_rejects_a_failed_gate_own_settings_and_its_own_verdict() {
+        let dir = TestDir::new("kit-own");
+        let mut failed = kit_receipt();
+        failed["gates"]["Item5"] = json!({"status": "FAIL", "detail": "frame generation was on in: city"});
+        let mut own = kit_fair();
+        own["ranOnOwnSettings"] = json!(true);
+        let mut said = kit_receipt();
+        said["overall"] = json!("REJECT");
+        // The kit's own Parity gate can say PASS or HOLD next to a finding that is only in the receipt.
+        let mut inside = kit_receipt();
+        inside["parity"] = json!({"consoleValuesHeld": true, "findings": [{"pass": "city", "kind": "black picture"}]});
+        inside["gates"]["Parity"] = json!({"status": "HOLD", "detail": "x"});
+        for (receipt, fair, word) in [
+            (failed, kit_fair(), "Item5: frame generation was on"),
+            (kit_receipt(), own, "own settings"),
+            (said, kit_fair(), "overall is REJECT"),
+            (inside, kit_fair(), "black picture [city]"),
+        ] {
+            let report = kit_audit(&dir, &receipt, &fair);
+            assert_eq!((report.verdict, report.exit_code()), ("REJECT", 1), "{word}");
+            assert!(report.summary_line().contains(word), "{}", report.summary_line());
+        }
+    }
+
+    #[test]
+    fn a_kit_file_that_cannot_be_read_fails() {
+        let dir = TestDir::new("kit-unreadable");
+        let receipt = dir.write("gate_receipt.json", &format!("\u{feff}{}", kit_receipt()));
+        let fair = dir.write("fair.json", &format!("\u{feff}{}", kit_fair()));
+        assert_eq!(verify_kit_receipt(&receipt, &fair).verdict, "PASS", "a BOM is no problem");
+        for other in [dir.path().join("none.json"), dir.write("broken.json", "{")] {
+            for report in [verify_kit_receipt(&other, &fair), verify_kit_receipt(&receipt, &other)] {
+                assert_eq!((report.verdict, report.exit_code(), report.reasons.len()), ("FAIL", 1, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pass_name_never_leads_out_of_the_run_folder() {
+        let dir = TestDir::new("kit-names");
+        dir.write("city.game.log", "native_16=true\n");
+        dir.write("run/x", "");
+        let mut fair = kit_fair();
+        fair["findings"] = json!([{"pass": "../city", "kind": "shortcut active", "what": "x", "line": "native 16"}]);
+        let receipt = dir.write("run/gate_receipt.json", &kit_receipt().to_string());
+        let fair = dir.write("run/fair.json", &fair.to_string());
+        let report = verify_kit_receipt(&receipt, &fair);
+        assert_eq!(report.verdict, "HOLD");
+        assert_eq!(report.native_16["../city"], None);
     }
 }
