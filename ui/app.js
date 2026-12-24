@@ -67,7 +67,7 @@
         const prefix = payload.stream === "stderr" ? "[stderr] " : "";
         const line = String(payload.line ?? "");
         pushLiveLog(prefix + line);
-        // The Alternate Kit's own pre-flight prints its STOP block to the console before
+        // The kit's own pre-flight prints its STOP block to the console before
         // it exits, so the queue row never becomes a failed run. Surface the same yellow
         // banner with the Fix Permissions (Admin) button for those blocks too.
         if (/STOP:/i.test(line) && (PERM_BLOCK_RE.test(line) || /no frame times/i.test(line))) {
@@ -204,20 +204,13 @@
   }
 
   const KIT_FREECAM_LABEL = "Freecam (Default)";
-  const KIT_SAVEGAME_LABEL = "Save-Game Kit (kit4)";
-  const KIT_ALTERNATE_LABEL = "Alternate Kit";
-  const KIT_DEFAULT_OPTIONS = [KIT_FREECAM_LABEL, KIT_SAVEGAME_LABEL];
+  const KIT_ACTIVITY_LABEL = "Activity Kit";
+  const KIT_DEFAULT_OPTIONS = [KIT_FREECAM_LABEL, KIT_ACTIVITY_LABEL];
   const SCRIPTED_INPUT_NOTE = "Scripted input can get stuck on scenery or in a scene. Watch the first run of a build.";
 
-  // Old labels ("Standard Kit", "actiVIty FAIRkit") and the kit3 variants all map to the current three.
+  // "freecam", or "activity-kit" for every other name: older versions said "Standard Kit", "Alternate Kit", "kit3" and more.
   function kitKeyFor(label, key) {
-    const k = String(key || "").trim().toLowerCase();
-    if (k === "freecam" || k === "standard" || k === "kit3") return k;
-    const text = String(label || "");
-    if (/freecam/i.test(text)) return "freecam";
-    if (/fairkit|save-game|savegame|kit\s*4|kit4|standard/i.test(text)) return "standard";
-    if (/kit\s*3|kit3|activity\s*kit|activity-kit|alternate/i.test(text)) return "kit3";
-    return "standard";
+    return /^\s*freecam/i.test(String(key || label || "")) ? "freecam" : "activity-kit";
   }
 
   function kitOptionsFor(project) {
@@ -233,12 +226,8 @@
 
   function displayKitName(value) {
     const text = String(value || "").trim();
-    if (!text) return KIT_SAVEGAME_LABEL;
-    if (/fairkit|save-game|savegame|kit\s*4|kit4/i.test(text)) return KIT_SAVEGAME_LABEL;
     if (/freecam/i.test(text)) return KIT_FREECAM_LABEL;
-    if (/^standard\s*kit\b/i.test(text)) return KIT_SAVEGAME_LABEL;
-    if (/activity\s*kit|activity-kit|alternate.*kit|kit\s*3|kit3/i.test(text)) return KIT_ALTERNATE_LABEL;
-    return text;
+    return !text || /fairkit|save-?game|(standard|alternate|activity).?kit|kit\s*[34]/i.test(text) ? KIT_ACTIVITY_LABEL : text;
   }
 
   let appliedThemeVars = [];
@@ -673,11 +662,11 @@
     const kitOptions = kitOptionsFor(project);
     const selectedKit = project.testKit || kitOptions[0];
     $("#sidebarKit").innerHTML = kitOptions.map((label) =>
-      `<option value="${esc(label)}"${kitKeyFor(label) === "standard" ? ` title="${esc(SCRIPTED_INPUT_NOTE)}"` : ""} ${label === selectedKit ? "selected" : ""}>${esc(label)}</option>`).join("");
+      `<option value="${esc(label)}"${kitKeyFor(label) !== "freecam" ? ` title="${esc(SCRIPTED_INPUT_NOTE)}"` : ""} ${label === selectedKit ? "selected" : ""}>${esc(label)}</option>`).join("");
     const sidebarNote = $("#sidebarKitNote");
     if (sidebarNote) {
       sidebarNote.textContent = SCRIPTED_INPUT_NOTE;
-      sidebarNote.classList.toggle("hidden", kitKeyFor(selectedKit) !== "standard");
+      sidebarNote.classList.toggle("hidden", kitKeyFor(selectedKit) === "freecam");
     }
     $("#sidebarRemoveKit").disabled = false;
     $("#sidebarStatus").textContent = state.status || "Ready";
@@ -741,15 +730,12 @@
   }
 
   const FREECAM_KIT_DESC = "VIrage flies the same 6-zone camera route for every build, at Series S settings. You can choose Series X on the Freecam page. Results are kept separate from kit results.";
-  const SAVEGAME_KIT_DESC = "Plays from save games with scripted input: warm-ups 180 s, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each.";
+  const ACTIVITY_KIT_DESC = "Plays from save games with scripted input: warm-ups 180 s, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each.";
 
   function kitDescription(label) {
     const text = String(label || "");
     if (!text) return "Active benchmark kit for this project.";
-    const key = kitKeyFor(text);
-    if (key === "freecam") return FREECAM_KIT_DESC;
-    if (key === "kit3") return "Alternate Kit parity testing with console-matched settings, integrity gates, measured passes, and results ZIP export.";
-    return SAVEGAME_KIT_DESC;
+    return kitKeyFor(text) === "freecam" ? FREECAM_KIT_DESC : ACTIVITY_KIT_DESC;
   }
 
   function selectedBenchBuild() {
@@ -771,9 +757,9 @@
     const kitSelectOptions = options.map((label) => ({
       value: label,
       label,
-      title: kitKeyFor(label) === "standard" ? SCRIPTED_INPUT_NOTE : "",
+      title: kitKeyFor(label) !== "freecam" ? SCRIPTED_INPUT_NOTE : "",
     }));
-    const scriptedNote = selectedKey === "standard" ? `<div class="run-setup-note">${esc(SCRIPTED_INPUT_NOTE)}</div>` : "";
+    const scriptedNote = selectedKey !== "freecam" ? `<div class="run-setup-note">${esc(SCRIPTED_INPUT_NOTE)}</div>` : "";
     const builds = Array.isArray(state && state.builds) ? state.builds : [];
     const selectedCard = selectedBenchBuild();
     const buildOptions = builds.map((card) => ({
@@ -1294,7 +1280,7 @@
       id: "latest",
       label: data.screenLabel || data.latestLabel || screen.runId || "Latest run",
       build: (screen.systemSpecification || {})["Build Commit & Tag"] || "",
-      kit: "Alternate Kit",
+      kit: KIT_ACTIVITY_LABEL,
       profile: (screen.settings || {})["Preset Name"] || "",
       date: screen.generatedUtc || "",
       zip_path: "",
@@ -1850,7 +1836,7 @@
     const hasRows = orderedRuns.length + orderedFailed.length > 0;
     const listHtml = hasRows
       ? `<div class="glass-card results-list-card" role="list">${runRows}${failedRows}</div>`
-      : `<div class="glass-card empty-state">No save-game runs yet. Pick a build on the Benchmarks page and run it with Save-Game Kit (kit4).</div>`;
+      : `<div class="glass-card empty-state">No Activity Kit runs yet. Pick a build on the Benchmarks page and run it with the Activity Kit.</div>`;
     const history = data.history || [];
     const visibleHistory = history.filter((h) => activePass === ALL_PASSES || String(h.pass ?? "").trim() === activePass);
     const passFilter = passNames.length ? `<div class="results-pass-filter">
@@ -1945,7 +1931,7 @@
       `<button class="tab-btn ${active ? "active" : ""}" type="button" role="tab" id="${id}" aria-selected="${active}" aria-controls="resultsPanel" tabindex="${active ? "0" : "-1"}" data-results-tab="${key}">${esc(label)} <span class="tab-count">${count}</span></button>`;
     const tabs = `<div class="results-tabs results-mode-tabs" role="tablist" aria-label="Results kit">
         ${tabButton("freecam", KIT_FREECAM_LABEL, freeCount, freeActive, "resultsTabFreecam")}
-        ${tabButton("savegame", KIT_SAVEGAME_LABEL, saveCount, !freeActive, "resultsTabSavegame")}
+        ${tabButton("savegame", KIT_ACTIVITY_LABEL, saveCount, !freeActive, "resultsTabSavegame")}
       </div>`;
     const panel = freeActive ? renderFreecamResults(history) : renderSavegameResults(runs, failed, data);
     return `<div class="view results-view">
@@ -2675,7 +2661,7 @@
             <div class="label-col">
               <div class="label">Benchmarks without administrator rights</div>
               <div class="desc" id="allowNote">${esc(state.runsWithoutAdmin ? "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
-                : allowNotice || "The Save-Game Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally. Freecam does not need this.")}</div>
+                : allowNotice || "The Activity Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally. Freecam does not need this.")}</div>
             </div>
             ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
           </div>

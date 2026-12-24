@@ -1,5 +1,5 @@
-//! `pc-info.json` for freecam results ZIPs, with the same fields the Save-Game Kit
-//! (kit4) writes in `results\pc-info.json`: CPU, GPUs and drivers, RAM, Windows,
+//! `pc-info.json` for freecam results ZIPs, with the same fields the Activity Kit
+//! writes in `results\pc-info.json`: CPU, GPUs and drivers, RAM, Windows,
 //! laptop, PresentMon and kit date. No user name, PC name or serial numbers.
 
 use std::path::Path;
@@ -31,7 +31,7 @@ $info = [ordered]@{
 $info | ConvertTo-Json -Depth 4 -Compress"#;
 const WMI_TIMEOUT: Duration = Duration::from_secs(12);
 const NVIDIA_TIMEOUT: Duration = Duration::from_secs(5);
-const KIT_SCRIPT: &str = include_str!("../../assets/kit4/scripts/pc_info.ps1");
+const KIT_SCRIPT: &str = include_str!("../../assets/activity-kit/scripts/pc_info.ps1");
 const PRESENTMON_RELATIVE: &str = "tools/PresentMon.exe";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -41,7 +41,7 @@ struct GpuInfo {
     driver: Option<String>,
 }
 
-/// Same fields as the Save-Game Kit's `results\pc-info.json`.
+/// Same fields as the Activity Kit's `results\pc-info.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PcInfo {
@@ -92,7 +92,7 @@ impl PcInfo {
 
 fn present_mon_available(project: &Value) -> bool {
     crate::find_bundled_assets_root(project)
-        .map(|root| root.join(crate::STANDARD_KIT_DIR).join(PRESENTMON_RELATIVE).is_file())
+        .map(|root| root.join(crate::KIT_DIR).join(PRESENTMON_RELATIVE).is_file())
         .unwrap_or(false)
 }
 
@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(kit_date_from_script("\n    kitDate = '2026-12-19'\n"), Some("2026-12-19".to_string()));
         assert_eq!(kit_date_from_script("kitDate = \"2027-01-02\""), Some("2027-01-02".to_string()));
         assert_eq!(kit_date_from_script("nope"), None);
-        assert_eq!(kit_date(), "2026-12-23");
+        assert_eq!(kit_date(), "2026-12-24");
     }
 
     #[test]

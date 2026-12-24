@@ -5,7 +5,7 @@ flowchart LR
   UI["ui/ (static HTML, CSS, JS)"] -->|Tauri commands and events| APP["Meridian.exe<br/>src-tauri/src/lib.rs"]
   CLI["meridian-cli.exe<br/>cli.rs"] --> FLIGHT
   APP --> FLIGHT["freecam_run.rs<br/>settings, environment, watchdog, saving"]
-  APP --> KIT["Save-Game Kit and Alternate Kit<br/>PowerShell and PresentMon"]
+  APP --> KIT["Activity Kit<br/>PowerShell and PresentMon"]
   FLIGHT --> BACKEND["FlightBackend<br/>flight_backend.rs"]
   BACKEND --> VIRAGE["virage.exe (bundled fork)"]
   FLIGHT --> AUDIT["audit.rs<br/>gates and parity"]
