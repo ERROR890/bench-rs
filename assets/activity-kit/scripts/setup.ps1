@@ -577,6 +577,15 @@ foreach ($b in $chosen) {
                 Copy-Item (Join-Path $Runtimes $k) $to -Force
             }
             Copy-Item $built (Join-Path $run $runExe) -Force
+            # Some builds compile replacement shaders into target\shader-replace and look for them beside the program.
+            # Without them their ray tracing can hang the graphics card. Files from an older compile are taken out first.
+            # A link already shows the compiled files, and emptying it would delete them.
+            $shaders = Join-Path $src 'target\shader-replace'
+            $to = Get-Item -LiteralPath (Join-Path $run 'shader-replace') -Force
+            if ((Test-Path -LiteralPath $shaders) -and -not $to.LinkType) {
+                Get-ChildItem -LiteralPath $to.FullName -Force | Remove-Item -Recurse -Force
+                Get-ChildItem -LiteralPath $shaders -Force | Copy-Item -Destination $to.FullName -Recurse -Force
+            }
             Ok "run folder: $run"
         } else {
             # VIctory forks: NVIDIA's files where the author's scripts look for them, DirectX 12 beside the program.

@@ -573,8 +573,9 @@ $site = [ordered]@{
         onMedianMs = $main.median_ms; offMedianMs = $off.median_ms; onP99Ms = $main.p99_ms; offP99Ms = $off.p99_ms
         onVramMb = $main.vram_peak_mb; offVramMb = $off.vram_peak_mb }
 }
-$vr = @{}; Import-Csv "$out\openworld.vram.csv" -ErrorAction SilentlyContinue | Where-Object { [int]$_.used_mb -ge 0 } | ForEach-Object { $vr[[int]$_.t] = [int]$_.used_mb }
-$rm = @{}; Import-Csv "$out\openworld.mem.csv" -ErrorAction SilentlyContinue | ForEach-Object { $rm[[int]$_.t] = [int]$_.game_ws_mb }
+# A run that stopped early has no open-world files, and Import-Csv ends the script on a missing file even with SilentlyContinue.
+$vr = @{}; if (Test-Path -LiteralPath "$out\openworld.vram.csv") { Import-Csv -LiteralPath "$out\openworld.vram.csv" | Where-Object { [int]$_.used_mb -ge 0 } | ForEach-Object { $vr[[int]$_.t] = [int]$_.used_mb } }
+$rm = @{}; if (Test-Path -LiteralPath "$out\openworld.mem.csv") { Import-Csv -LiteralPath "$out\openworld.mem.csv" | ForEach-Object { $rm[[int]$_.t] = [int]$_.game_ws_mb } }
 $site.memoryTimeline = [ordered]@{
     subtitle = 'Video memory and the game''s RAM (working set) every 5 s of the open-world run.'
     budgetGb = if ($main.vram_total_mb -gt 0) { [math]::Round($main.vram_total_mb / 1024, 1) } else { $null }
