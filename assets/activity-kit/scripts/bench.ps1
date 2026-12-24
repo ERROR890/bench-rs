@@ -62,8 +62,12 @@ function Key([byte]$vk, [bool]$down) {
     [BenchWin]::keybd_event($vk, $sc, $(if ($down) { 0 } else { 2 }), [UIntPtr]::Zero)
 }
 function Focus($p) {
-    $p.Refresh(); $h = $p.MainWindowHandle
-    if ($h -eq [IntPtr]::Zero -or [BenchWin]::IsIconic($h)) { return $false }
+    if ($null -eq $p) { return $false }
+    try { $p.Refresh() } catch { return $false }
+    if ($p.HasExited) { return $false }
+    $h = $p.MainWindowHandle
+    if ($null -eq $h -or $h -eq [IntPtr]::Zero -or $h -isnot [IntPtr]) { return $false }
+    if ([BenchWin]::IsIconic($h)) { return $false }
     if ([BenchWin]::GetForegroundWindow() -ne $h) {
         # Windows refuses focus to a background program unless a key was just pressed: a short Alt tap first
         # (the usual workaround), so the game gets focus even when another window (such as the Claude app) is in front.
