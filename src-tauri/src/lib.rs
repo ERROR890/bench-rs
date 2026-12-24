@@ -1991,56 +1991,132 @@ fn json_find_number(node: &Value, names: &[&str]) -> Option<f64> {
     }
 }
 
-fn probe_gpu_memory_mb() -> Option<f64> {
-    static CACHE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
-        if let Some(out) = command_output_with_timeout(
+/// VRAM (MiB) for one `nvidia-smi --query-gpu=name,memory.total` output.
+/// With a wanted adapter name, only an exact (normalized) name match counts; with
+/// several GPUs and no match the answer stays unset instead of assuming index 0.
+fn nvidia_memory_mb_for(output: &str, wanted: Option<&str>) -> Option<f64> {
+    let rows: Vec<(String, f64)> = output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split(',');
+            let name = parts.next()?.trim().to_string();
+            let value: f64 = parts.next()?.trim().parse().ok()?;
+            if name.is_empty() || value <= 0.0 {
+                None
+            } else {
+                Some((name, value))
+            }
+        })
+        .collect();
+    match wanted {
+        Some(wanted) => {
+            let matches: Vec<f64> = rows
+                .iter()
+                .filter(|(name, _)| hw_meta::gpu_names_match(name, wanted))
+                .map(|(_, value)| *value)
+                .collect();
+            if matches.len() == 1 {
+                matches.into_iter().next()
+            } else {
+                None
+            }
+        }
+        None => {
+            if rows.len() == 1 {
+                rows.into_iter().next().map(|(_, value)| value)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// VRAM (MiB) named by one `amd-smi` JSON value: a wanted adapter needs an exact
+/// name match, and without a name the value must be the only GPU that answered.
+fn amd_memory_mb_for(values: &[Value], wanted: Option<&str>) -> Option<f64> {
+    let keys = ["vramtotal", "totalvram", "memorytotal", "memtotal", "total"];
+    let name_keys = ["name", "gpu_name", "device_name", "asic_name", "market_name"];
+    let mut candidates: Vec<(Option<String>, f64)> = Vec::new();
+    for value in values {
+        let Some(object) = value.as_object() else { continue };
+        let Some(mut mb) = json_find_number(value, &keys) else { continue };
+        if mb > 1048576.0 {
+            mb = (mb / 1048576.0).round();
+        }
+        if mb <= 0.0 {
+            continue;
+        }
+        let name = name_keys
+            .iter()
+            .find_map(|key| object.get(*key).and_then(Value::as_str))
+            .map(str::to_string);
+        candidates.push((name, mb));
+    }
+    match wanted {
+        Some(wanted) => {
+            let matches: Vec<f64> = candidates
+                .iter()
+                .filter(|(name, _)| name.as_deref().is_some_and(|n| hw_meta::gpu_names_match(n, wanted)))
+                .map(|(_, value)| *value)
+                .collect();
+            if matches.len() == 1 {
+                matches.into_iter().next()
+            } else {
+                None
+            }
+        }
+        None => {
+            if candidates.len() == 1 {
+                candidates.into_iter().next().map(|(_, value)| value)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn probe_gpu_memory_mb_for(wanted: Option<&str>) -> Option<f64> {
+    static NVIDIA_OUT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let nvidia_out = NVIDIA_OUT.get_or_init(|| {
+        command_output_with_timeout(
             "nvidia-smi",
-            &["--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            &["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             2500,
-        ) {
-            for line in out.lines() {
-                let first = line.split(',').next().unwrap_or("").trim();
-                if let Ok(value) = first.parse::<f64>() {
-                    if value > 0.0 {
-                        return Some(value);
-                    }
-                }
-            }
+        )
+    });
+    if let Some(out) = nvidia_out {
+        if let Some(value) = nvidia_memory_mb_for(out, wanted) {
+            return Some(value);
         }
-        if let Some(out) = command_output_with_timeout(
-            "amd-smi",
-            &["metric", "--gpu", "0", "--mem-usage", "--json"],
-            2000,
-        ) {
-            if let Ok(val) = serde_json::from_str::<Value>(out.trim_start_matches('\u{feff}')) {
-                if let Some(mut value) = json_find_number(
-                    &val,
-                    &["vramtotal", "totalvram", "memorytotal", "memtotal", "total"],
-                ) {
-                    if value > 1048576.0 {
-                        value = (value / 1048576.0).round();
-                    }
-                    if value > 0.0 {
-                        return Some(value);
-                    }
-                }
-            }
-        }
-        let ps_script = r#"$k=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name HardwareInformation.qwMemorySize -ErrorAction SilentlyContinue | Sort-Object { $_.'HardwareInformation.qwMemorySize' } -Descending | Select-Object -First 1; if($k){ [math]::Round([double]$k.'HardwareInformation.qwMemorySize'/1MB) }"#;
-        if let Some(out) = command_output_with_timeout(
-            "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", ps_script],
-            4000,
-        ) {
-            if let Ok(value) = out.trim().parse::<f64>() {
-                if value > 0.0 {
-                    return Some(value);
-                }
-            }
-        }
-        None
-    })
+    }
+    static AMD_VALUES: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    let amd_values = AMD_VALUES.get_or_init(|| {
+        (0..=3)
+            .filter_map(|index| {
+                let index = index.to_string();
+                command_output_with_timeout("amd-smi", &["metric", "--gpu", &index, "--mem-usage", "--json"], 2000)
+            })
+            .filter_map(|out| serde_json::from_str::<Value>(out.trim_start_matches('\u{feff}')).ok())
+            .collect()
+    });
+    if let Some(value) = amd_memory_mb_for(amd_values, wanted) {
+        return Some(value);
+    }
+    // The registry fallback reports only the largest card, so it is used solely
+    // when no adapter was named; guessing it for a named card could lie.
+    if wanted.is_some() {
+        return None;
+    }
+    let ps_script = r#"$k=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name HardwareInformation.qwMemorySize -ErrorAction SilentlyContinue | Sort-Object { $_.'HardwareInformation.qwMemorySize' } -Descending | Select-Object -First 1; if($k){ [math]::Round([double]$k.'HardwareInformation.qwMemorySize'/1MB) }"#;
+    let out = command_output_with_timeout(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", ps_script],
+        4000,
+    )?;
+    match out.trim().parse::<f64>() {
+        Ok(value) if value > 0.0 => Some(value),
+        _ => None,
+    }
 }
 
 fn normalize_results_screen(screen: &mut Value) {
@@ -2064,12 +2140,16 @@ fn normalize_results_screen(screen: &mut Value) {
     let mem = spec.get("GPU Memory (MB)").and_then(|v| {
         v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
     });
-    let needs_probe = match mem {
-        None => true,
-        Some(v) => v <= 0.0 || v == 4095.0 || v == 4096.0,
-    };
+    let gpu_model = spec.get("GPU Model").and_then(Value::as_str).map(str::to_string);
+    // An ambiguous GPU Model names several adapters; probing would pick one arbitrarily.
+    let ambiguous = gpu_model.as_deref().is_some_and(|model| model.starts_with("Multiple adapters"));
+    let needs_probe = !ambiguous
+        && match mem {
+            None => true,
+            Some(v) => v <= 0.0 || v == 4095.0 || v == 4096.0,
+        };
     if needs_probe {
-        if let Some(probe) = probe_gpu_memory_mb() {
+        if let Some(probe) = probe_gpu_memory_mb_for(gpu_model.as_deref()) {
             if probe > 0.0 {
                 spec.insert("GPU Memory (MB)".to_string(), json!(probe.round() as i64));
             }
@@ -2685,23 +2765,36 @@ fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
     };
     let build_tag = if reference.is_empty() { name } else { format!("{} @ {}", name, reference) };
     let gpus = data.pc_info.get("gpus").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    // Virtual display adapters can come first in the kit's list: prefer a real GPU vendor.
-    let gpu = gpus.iter().find(|g| {
-        let gpu_name = json_text(g.get("name")).to_ascii_lowercase();
-        ["nvidia", "geforce", "amd", "radeon", "intel"].iter().any(|vendor| gpu_name.contains(*vendor))
-    }).or_else(|| gpus.first()).cloned().unwrap_or(Value::Null);
     let vram_mb = data.passes.iter()
         .find_map(|pass| json_num(pass.summary.get("vram_total_mb")))
         .or_else(|| json_num(data.run.get("vram_total_mb")));
+    // Only the ZIP's own hw-meta.json feeds these rows, never the machine viewing the results.
+    let recorded_hw = serde_json::from_value::<hw_meta::HwMeta>(data.hw_meta.clone()).unwrap_or_default();
+    // Fail-closed adapter choice: WMI order is enumeration order, not rendering order.
+    // Evidence from the run itself (measured VRAM, recorded names) decides; with
+    // several discrete cards and no evidence, every adapter is named as ambiguous
+    // instead of silently reporting index 0.
+    let gpu_choice = pc_info::pick_reported_gpu(&gpus,
+        data.pc_info.get("nvidiaSmi").and_then(Value::as_str),
+        recorded_hw.gpu_name.as_deref(), vram_mb);
 
     let mut spec = serde_json::Map::new();
     put_text(&mut spec, "Game Version", &version);
     put_text(&mut spec, "Build Commit & Tag", &build_tag);
-    put_text(&mut spec, "GPU Model", &json_text(gpu.get("name")));
+    let gpu_driver = match &gpu_choice {
+        pc_info::ReportedGpu::One(gpu) => json_text(gpu.get("driver")),
+        pc_info::ReportedGpu::Ambiguous(names) => {
+            put_text(&mut spec, "GPU Model", &format!("Multiple adapters detected; rendering adapter not recorded: {}", names.join("; ")));
+            spec.insert("GPU Adapters".to_string(), json!(names.join("; ")));
+            String::new()
+        }
+        pc_info::ReportedGpu::None => String::new(),
+    };
+    if let pc_info::ReportedGpu::One(gpu) = &gpu_choice {
+        put_text(&mut spec, "GPU Model", &json_text(gpu.get("name")));
+    }
     if let Some(mb) = vram_mb { spec.insert("GPU Memory (MB)".to_string(), json!(mb.round() as i64)); }
-    put_text(&mut spec, "GPU Driver Version", &json_text(gpu.get("driver")));
-    // Only the ZIP's own hw-meta.json feeds these rows, never the machine viewing the results.
-    let recorded_hw = serde_json::from_value::<hw_meta::HwMeta>(data.hw_meta.clone()).unwrap_or_default();
+    put_text(&mut spec, "GPU Driver Version", &gpu_driver);
     put_text(&mut spec, "GPU Power Limit", &hw_meta::power_label(&recorded_hw).unwrap_or_default());
     put_text(&mut spec, "System Manufacturer", recorded_hw.system_manufacturer.as_deref().unwrap_or(""));
     put_text(&mut spec, "System Model", recorded_hw.system_model.as_deref().unwrap_or(""));
@@ -7350,6 +7443,59 @@ mod tests {
         assert_eq!(spec["System Model"], "Board");
         let empty = summary_results_screen(&ResultZip::default(), "demo_run", "");
         assert!(empty["systemSpecification"].get("GPU Power Limit").is_none());
+    }
+
+    #[test]
+    fn an_amd_first_wmi_list_still_reports_the_nvidia_card_that_ran() {
+        let mut data = ResultZip::default();
+        data.pc_info = json!({
+            "gpus": [
+                {"name": "AMD Radeon(TM) Vega 8 Graphics", "driver": "31.0.1"},
+                {"name": "NVIDIA GeForce RTX 4070", "driver": "32.0.16"},
+            ],
+            "nvidiaSmi": "NVIDIA GeForce RTX 4070, 12282 MiB, 32.0.16.1047",
+        });
+        let screen = summary_results_screen(&data, "demo_run", "");
+        let spec = &screen["systemSpecification"];
+        assert_eq!(spec["GPU Model"], "NVIDIA GeForce RTX 4070");
+        assert_eq!(spec["GPU Driver Version"], "32.0.16");
+        assert!(spec.get("GPU Adapters").is_none());
+    }
+
+    #[test]
+    fn two_discrete_cards_without_evidence_are_reported_as_ambiguous() {
+        let mut data = ResultZip::default();
+        data.pc_info = json!({
+            "gpus": [
+                {"name": "AMD Radeon RX 7900 XTX", "driver": "31.0.2"},
+                {"name": "NVIDIA GeForce RTX 4070", "driver": "32.0.16"},
+            ],
+        });
+        let screen = summary_results_screen(&data, "demo_run", "");
+        let spec = &screen["systemSpecification"];
+        let model = spec["GPU Model"].as_str().expect("ambiguous GPU Model row");
+        assert!(model.starts_with("Multiple adapters detected; rendering adapter not recorded:"), "{model}");
+        assert!(model.contains("AMD Radeon RX 7900 XTX") && model.contains("NVIDIA GeForce RTX 4070"), "{model}");
+        assert_eq!(spec["GPU Adapters"], "AMD Radeon RX 7900 XTX; NVIDIA GeForce RTX 4070");
+        assert!(spec.get("GPU Driver Version").is_none(), "no single driver may be claimed");
+    }
+
+    #[test]
+    fn vram_probes_match_the_wanted_adapter_instead_of_index_zero() {
+        let nvidia = "NVIDIA GeForce RTX 4070, 12282\nNVIDIA GeForce RTX 4080, 16384";
+        assert_eq!(nvidia_memory_mb_for(nvidia, Some("nvidia geforce rtx 4080")), Some(16384.0));
+        assert_eq!(nvidia_memory_mb_for(nvidia, Some("NVIDIA GeForce RTX 4090")), None);
+        assert_eq!(nvidia_memory_mb_for(nvidia, None), None, "two cards, no wanted name: no guess");
+        assert_eq!(nvidia_memory_mb_for("NVIDIA GeForce RTX 4070, 12282", None), Some(12282.0));
+
+        let amd = vec![
+            json!({"name": "AMD Radeon RX 7900 XTX", "vramtotal": 25769803776u64}),
+            json!({"name": "AMD Radeon RX 7800 XT", "vramtotal": 17179869184u64}),
+        ];
+        assert_eq!(amd_memory_mb_for(&amd, Some("amd radeon rx 7900 xtx")), Some(24576.0));
+        assert_eq!(amd_memory_mb_for(&amd, Some("AMD Radeon RX 6900 XT")), None);
+        assert_eq!(amd_memory_mb_for(&amd, None), None, "two cards, no wanted name: no guess");
+        assert_eq!(amd_memory_mb_for(&amd[..1], None), Some(24576.0));
     }
 
     /// A Standard Kit style result ZIP: `passes` is an id-keyed map, the pass JSON summaries carry

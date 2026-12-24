@@ -86,10 +86,17 @@ fn parse_number_field(raw: &str) -> Option<f64> {
     }
 }
 
-/// Parse the CSV output of an `nvidia-smi` power query.
-/// Returns the first GPU name and `[limit, enforced, default, max]` in watts.
-pub fn parse_nvidia_power_csv(output: &str) -> Option<(Option<String>, [Option<f64>; 4])> {
-    let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
+/// Whether two GPU names denote the same adapter: same letters and digits, ignoring case,
+/// spaces and punctuation (`NVIDIA GeForce RTX 4070` vs `nvidia geforce rtx-4070`).
+pub(crate) fn gpu_names_match(a: &str, b: &str) -> bool {
+    fn normalized(name: &str) -> String {
+        name.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect()
+    }
+    let (a, b) = (normalized(a), normalized(b));
+    !a.is_empty() && a == b
+}
+
+fn parse_nvidia_power_line(line: &str) -> Option<(Option<String>, [Option<f64>; 4])> {
     let parts: Vec<&str> = line.split(',').map(str::trim).collect();
     if parts.len() < 5 {
         return None;
@@ -102,6 +109,28 @@ pub fn parse_nvidia_power_csv(output: &str) -> Option<(Option<String>, [Option<f
         parse_number_field(parts[4]),
     ];
     Some((name, values))
+}
+
+/// Parse the CSV output of an `nvidia-smi` power query into the GPU name and
+/// `[limit, enforced, default, max]` in watts.
+///
+/// Fail-closed on multi-GPU output: with no `wanted` name, or when `wanted` matches
+/// zero or several adapters, this returns None instead of silently taking the first
+/// enumerated GPU (which need not be the one that rendered the run).
+pub fn parse_nvidia_power_csv_for(output: &str, wanted: Option<&str>) -> Option<(Option<String>, [Option<f64>; 4])> {
+    let rows: Vec<_> = output.lines().map(str::trim).filter(|line| !line.is_empty())
+        .filter_map(parse_nvidia_power_line).collect();
+    let chosen = match wanted {
+        Some(wanted) => rows.into_iter().filter(|(name, _)| name.as_deref().is_some_and(|name| gpu_names_match(name, wanted))).collect::<Vec<_>>(),
+        None => rows,
+    };
+    let [row] = chosen.as_slice() else { return None };
+    Some(row.clone())
+}
+
+/// Parse a power query that is known to come from a single GPU (see `parse_nvidia_power_csv_for`).
+pub fn parse_nvidia_power_csv(output: &str) -> Option<(Option<String>, [Option<f64>; 4])> {
+    parse_nvidia_power_csv_for(output, None)
 }
 
 fn clean_system_field(raw: &str) -> Option<String> {
@@ -228,6 +257,8 @@ fn probe_gpu(meta: &mut HwMeta) {
         Some(output) => output,
         None => return,
     };
+    // No rendering adapter is known at probe time, so with several NVIDIA GPUs this
+    // stays unset (fail-closed) instead of recording whichever one enumerated first.
     if let Some((name, values)) = parse_nvidia_power_csv(&output) {
         meta.gpu_name = name;
         meta.gpu_power_limit_w = values[0];
@@ -333,11 +364,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_only_first_non_empty_line() {
+    fn multiple_gpus_without_a_wanted_name_are_ambiguous() {
+        // Fail-closed: two enumerated GPUs and no known rendering adapter must not
+        // silently record the first line (index 0).
         let output = "\n  \nNVIDIA A, 100.5, 90.5, 100.5, 120.5\nNVIDIA B, 300, 300, 300, 400\n";
-        let parsed = parse_nvidia_power_csv(output).expect("valid line");
+        assert!(parse_nvidia_power_csv(output).is_none());
+        assert!(parse_nvidia_power_csv_for(output, Some("NVIDIA C")).is_none());
+        // A known adapter name selects its own line, second one included.
+        let parsed = parse_nvidia_power_csv_for(output, Some("nvidia b")).expect("wanted line");
+        assert_eq!(parsed.0.as_deref(), Some("NVIDIA B"));
+        assert_eq!(parsed.1, [Some(300.0), Some(300.0), Some(300.0), Some(400.0)]);
+        // Blank lines before a single GPU still parse.
+        let parsed = parse_nvidia_power_csv("\n\nNVIDIA A, 100.5, 90.5, 100.5, 120.5\n").expect("valid line");
         assert_eq!(parsed.0.as_deref(), Some("NVIDIA A"));
-        assert_eq!(parsed.1, [Some(100.5), Some(90.5), Some(100.5), Some(120.5)]);
     }
 
     #[test]
