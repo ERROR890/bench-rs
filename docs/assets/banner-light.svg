@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-labelledby="title desc" shape-rendering="geometricPrecision" text-rendering="geometricPrecision">
+  <title id="title">meridian</title>
+  <desc id="desc">Clean-room benchmarking suite in Rust</desc>
+  <rect x="1" y="1" width="958" height="218" rx="18" fill="#f8fafc" stroke="#dbe4ee" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round">
+    <circle cx="274" cy="110" r="36" stroke="#64748b" stroke-width="2.5"/>
+    <path d="M241 110H307" stroke="#94a3b8" stroke-width="1.5" opacity="0.65"/>
+    <ellipse cx="274" cy="110" rx="15" ry="36" stroke="#0d9488" stroke-width="2.5"/>
+    <circle cx="274" cy="110" r="3.5" fill="#0d9488" stroke="none"/>
+    <path d="M274 62V70M274 150V158M226 110H234M314 110H322" stroke="#64748b" stroke-width="2.5"/>
+  </g>
+  <text x="350" y="106" fill="#0f172a" font-family="Segoe UI, system-ui, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="64" font-weight="600" letter-spacing="-0.5">meridian</text>
+  <rect x="352" y="123" width="54" height="3" rx="1.5" fill="#0d9488"/>
+  <text x="350" y="156" fill="#475569" font-family="Cascadia Mono, Cascadia Code, Consolas, SFMono-Regular, Menlo, monospace" font-size="17" letter-spacing="0.4">Clean-room benchmarking suite in Rust</text>
+</svg>

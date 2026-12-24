@@ -34,6 +34,8 @@
   let freecamPath = null; // the VIrage folder as typed
   let freecamNotice = ""; // why the last flight did not start or finish
   let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false };
+  let recorder = { phase: "", text: "", error: "", seconds: 0 }; // what the route recorder said last; no phase: it is closed
+  let routeName = ""; // the name for the next recorded route, as typed
   let updateState = { checked: false, available: false, version: "", notes: "", status: "Not checked yet.", busy: false, error: "" };
 
   let lastFailure = null; // the last failed run: reason, build, scene, kit, its log and the banner text
@@ -101,6 +103,22 @@
         const passEl = $("#livePass");
         if (passEl && payload.scene) {
           passEl.textContent = `Scene: ${payload.scene}${payload.retry ? ` (${payload.retry})` : ""}`;
+        }
+      });
+      ev.listen("recorder:state", async (event) => {
+        const said = event.payload || {};
+        if (said.phase === "closed") {
+          recorder = { phase: "", text: said.ok ? "The recorder is closed." : "", error: said.ok ? "" : said.error || "The recorder did not finish.", seconds: 0 };
+          await refreshState();
+          await loadFreecam();
+          return;
+        }
+        recorder = { phase: said.phase || recorder.phase, text: said.text || "", error: said.error || "", seconds: said.seconds ?? recorder.seconds };
+        updateRecorder();
+        if (said.phase === "saved" && said.file) {
+          routeName = "";
+          await call("set_freecam_backend", "runner", said.file);
+          await loadFreecam();
         }
       });
       ev.listen("run:completed", async (event) => {
@@ -283,6 +301,12 @@
       open_folder: async (path) => await tauriInvoke("open_folder", { path }),
       freecam_state: async () => await tauriInvoke("freecam_state"),
       set_freecam_tool: async (path) => await tauriInvoke("set_freecam_tool", { path }),
+      set_freecam_backend: async (backend, route = "") => await tauriInvoke("set_freecam_backend", { backend, route }),
+      delete_route: async (file) => await tauriInvoke("delete_route", { file }),
+      start_recorder: async (form) => await tauriInvoke("start_recorder", {
+        slug: form.slug, console: form.consoles === "both" ? "series-s" : form.consoles, fpsCap: Number(form.cap),
+      }),
+      tell_recorder: async (what, name = "") => await tauriInvoke("tell_recorder", { what, name }),
       start_freecam: async (form) => await tauriInvoke("start_freecam", {
         slug: form.slug, consoles: form.consoles, fpsCap: Number(form.cap), skipWarmup: form.skipWarmup,
       }),
@@ -2131,14 +2155,16 @@
   }
 
   function renderFreecamCompare(history) {
-    // The newest full flight of each build, per console, frame rate cap, VIrage version and kit rules: only those are comparable.
+    // The newest full flight of each build, per console, frame rate cap, VIrage version or route, and kit rules: only those are comparable.
     const groups = new Map();
     for (const flight of history) {
       const fps = flight.measured?.fps;
       if (!flight.comparable || !Number.isFinite(fps)) continue;
       // The VIrage of Meridian v0.2.0-rc1 had two profiles and wrote down which one flew.
       const early = flight.virage_profile ? `, ${flight.virage_profile} profile of v0.2.0-rc1` : "";
-      const key = `${flight.console_label}, cap ${flight.fps_cap}, VIrage ${flight.virage_version || flight.tool?.version || "unknown"}${early}, ${flight.rules ? `rules ${flight.rules}` : "rules before 23 Dec 2026"}`;
+      const flownBy = flight.backend ? `route ${flight.track} (${String(flight.measured.track_sha256 || "").slice(0, 8)})`
+        : `VIrage ${flight.virage_version || flight.tool?.version || "unknown"}${early}`;
+      const key = `${flight.console_label}, cap ${flight.fps_cap}, ${flownBy}, ${flight.rules ? `rules ${flight.rules}` : "rules before 23 Dec 2026"}`;
       if (!groups.has(key)) groups.set(key, new Map());
       if (!groups.get(key).has(flight.slug)) groups.get(key).set(flight.slug, flight);
     }
@@ -2206,6 +2232,77 @@
     </div>`;
   }
 
+  const FREECAM_BACKENDS = [{ value: "virage", label: "VIrage (default)" }, { value: "runner", label: "Meridian (test version)" }];
+
+  /** True when the chosen flight program has all it needs for a flight. */
+  function freecamToolReady() {
+    return freecam?.backend === "runner" ? Boolean(freecam.runner?.ok && freecam.routes?.length) : Boolean(freecam?.tool?.ok);
+  }
+
+  function renderRouteRows() {
+    const routes = freecam.routes || [];
+    const route = routes.find((r) => r.file === freecam.route);
+    const note = !freecam.runner?.ok ? freecam.runner?.message || "Meridian's own flight program is missing."
+      : !route ? "There is no route yet. Record one below."
+      : `${Math.round(route.seconds)} s, ${route.time_of_day || "-"}, weather ${route.weather || "-"}. ${route.bundled ? "Comes with Meridian." : "Recorded on this PC."}`;
+    return `<label class="field-label" for="freecamRoute">Route</label>
+          <div class="freecam-tool">
+            ${routes.length ? selectHtml("freecamRoute", routes.map((r) => ({ value: r.file, label: r.name, title: cleanPath(r.file) })), freecam.route) : `<div class="hint">None</div>`}
+            ${route && !route.bundled ? `<button class="btn btn-sm btn-danger" id="freecamRouteDelete">Delete</button>` : ""}
+          </div>
+          <span></span><div class="hint ${freecam.runner?.ok && route ? "" : "freecam-warn"}">${esc(note)}</div>`;
+  }
+
+  /** The state of the recorder in words, and which of its buttons work now. */
+  function recorderView() {
+    const { phase, error, text, seconds } = recorder;
+    const flyable = ["ready", "saved"].includes(phase);
+    const words = {
+      "": text || "Closed.", starting: "The game starts. Leave the keyboard alone until it says Ready.", loading: "The game world loads.",
+      ready: "Ready. Click the Route recorder window and fly to the start of your scene.", recording: `Recording, ${Math.floor(seconds)} s.`,
+      recorded: `Recorded ${Number(seconds).toFixed(1)} s. Not saved yet.`, saved: "Saved and chosen as the route. You can record another one.",
+      closing: "The game closes.", done: "The game closes.",
+    };
+    return {
+      words: words[phase] ?? text, error,
+      enabled: {
+        recorderOpen: !phase && !state.live?.running && Boolean(freecam?.runner?.ok && freecamForm.slug),
+        recorderRecord: flyable, recorderEnd: phase === "recording", recorderSave: phase === "recorded",
+        recorderDiscard: phase === "recorded", recorderClose: flyable || phase === "recorded",
+      },
+    };
+  }
+
+  function renderRecorder() {
+    const view = recorderView();
+    const button = (id, label, cls = "") => `<button class="btn ${cls}" id="${id}" ${view.enabled[id] ? "" : "disabled"}>${label}</button>`;
+    return `<div class="glass-card">
+        <h2 class="card-title">Record a Route</h2>
+        <p class="card-sub">Starts the build chosen above and lets you fly the camera by hand. W A S D move, E and Q go up and down, the arrow keys turn, Shift is faster, Ctrl is slower. R starts and stops a recording without leaving the game. A route takes 5 s to 10 min.</p>
+        <div class="freecam-form">
+          <label class="field-label" for="routeName">Route name</label>
+          <div class="freecam-tool"><input type="text" id="routeName" maxlength="80" value="${esc(routeName)}" placeholder="Date and time, if left empty" spellcheck="false" /></div>
+        </div>
+        <div class="freecam-actions">
+          ${button("recorderOpen", "Open Recorder", "btn-primary")}${button("recorderRecord", "Record")}${button("recorderEnd", "Stop")}${button("recorderSave", "Save")}${button("recorderDiscard", "Discard")}${button("recorderClose", "Close Recorder")}
+        </div>
+        <div class="hint" id="recorderWords" role="status">${esc(view.words)}</div>
+        <div class="flight-why ${view.error ? "" : "hidden"}" id="recorderError" role="alert">${esc(view.error)}</div>
+      </div>`;
+  }
+
+  /** Shows what the recorder said without drawing the page again, so a half-typed name stays. */
+  function updateRecorder() {
+    const words = $("#recorderWords");
+    if (!words) return;
+    const view = recorderView();
+    words.textContent = view.words;
+    const error = $("#recorderError");
+    error.textContent = view.error;
+    error.classList.toggle("hidden", !view.error);
+    Object.entries(view.enabled).forEach(([id, on]) => { $(`#${id}`).disabled = !on; });
+  }
+
   function renderFreecam() {
     const tool = freecam?.tool || {};
     const history = Array.isArray(freecam?.history) ? freecam.history : [];
@@ -2216,19 +2313,22 @@
     const toolNote = tool.ok ? `VIrage ${tool.version || ""} ${tool.bundled ? "comes with Meridian" : "found"}.${tool.verified ? "" : " Freecam was made for version 0.1.0+dora.1, so this copy may behave differently."}`
       : tool.message || "Freecam needs VIrage, a separate tool. Download it yourself, unpack it, then enter its folder here.";
     const running = Boolean(state.live?.running);
-    const ready = tool.ok && freecamForm.slug && !running;
+    const own = freecam?.backend === "runner";
+    const ready = freecamToolReady() && freecamForm.slug && !running;
     return `<div class="view">
       <div class="glass-card">
         <h2 class="card-title">Freecam Flight</h2>
-        <p class="card-sub">Flies the same camera route through 6 zones. The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
+        <p class="card-sub">${own ? "Flies the camera along the chosen route." : "Flies the same camera route through 6 zones."} The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
         <div class="freecam-form">
-          <label class="field-label" for="freecamPath">VIrage folder</label>
+          <label class="field-label" for="freecamBackend">Flight program</label>
+          ${selectHtml("freecamBackend", FREECAM_BACKENDS, own ? "runner" : "virage")}
+          ${own ? renderRouteRows() : `<label class="field-label" for="freecamPath">VIrage folder</label>
           <div class="freecam-tool">
             <input type="text" id="freecamPath" value="${esc(freecamPath || "")}" placeholder="${tool.bundled ? "Bundled VIrage, or enter another folder" : "Folder with virage.exe"}" spellcheck="false" />
             <button class="btn btn-sm" id="freecamSave">Save</button>
           </div>
           <span></span><div class="hint ${tool.ok ? "" : "freecam-warn"}">${esc(freecam ? toolNote : "Loading...")}</div>
-          ${tool.ok && !tool.bundled && !/\+dora/.test(tool.version || "") ? `<span></span><div class="hint" id="freecamOtherTool">This copy is not Meridian's version of VIrage: about a second of freeze or lost camera can end the flight. To use the version that comes with Meridian, empty the VIrage folder above and press Save.</div>` : ""}
+          ${tool.ok && !tool.bundled && !/\+dora/.test(tool.version || "") ? `<span></span><div class="hint" id="freecamOtherTool">This copy is not Meridian's version of VIrage: about a second of freeze or lost camera can end the flight. To use the version that comes with Meridian, empty the VIrage folder above and press Save.</div>` : ""}`}
           <label class="field-label" for="freecamBuild">Build</label>
           ${builds.length ? selectHtml("freecamBuild", builds.map((card) => ({ value: card.slug, label: card.name || card.slug })), freecamForm.slug)
             : `<div class="hint">No build has an exe yet. Build one on the Benchmarks page first.</div>`}
@@ -2246,6 +2346,7 @@
         </div>
         <div class="flight-why ${freecamNotice ? "" : "hidden"}" id="freecamNotice" role="status">${esc(freecamNotice)}</div>
       </div>
+      ${own ? renderRecorder() : ""}
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
         <span class="state" id="liveState">IDLE</span>
@@ -2267,9 +2368,10 @@
 
   function setFreecamRunning(running) {
     const start = $("#freecamStart");
-    if (start) start.disabled = running || !freecam?.tool?.ok || !freecamForm.slug;
+    if (start) start.disabled = running || !freecamToolReady() || !freecamForm.slug;
     const abort = $("#freecamAbort");
     if (abort) abort.disabled = !running;
+    updateRecorder();
   }
 
   function wireFreecam() {
@@ -2279,6 +2381,29 @@
       const result = await call("set_freecam_tool", freecamPath || "");
       showFreecamNotice(result?.ok ? "" : result?.message);
       if (result?.ok) await loadFreecam();
+    });
+    on("#freecamBackend", "onchange", async (el) => { await call("set_freecam_backend", el.value); await loadFreecam(); });
+    on("#freecamRoute", "onchange", async (el) => { await call("set_freecam_backend", "runner", el.value); await loadFreecam(); });
+    on("#freecamRouteDelete", "onclick", async () => {
+      const route = freecam.routes.find((r) => r.file === freecam.route);
+      if (!route || !window.confirm(`Delete the route "${route.name}"? This cannot be undone. Results of earlier flights stay.`)) return;
+      await call("delete_route", route.file);
+      await loadFreecam();
+    });
+    on("#routeName", "oninput", (el) => { routeName = el.value; });
+    on("#recorderOpen", "onclick", async () => {
+      recorder = { phase: "starting", text: "", error: "", seconds: 0 };
+      updateRecorder();
+      const result = await call("start_recorder", freecamForm);
+      if (!result?.ok) { recorder = { phase: "", text: "", error: result?.message || "The recorder did not start.", seconds: 0 }; updateRecorder(); }
+    });
+    on("#recorderRecord", "onclick", () => call("tell_recorder", "record"));
+    on("#recorderEnd", "onclick", () => call("tell_recorder", "end"));
+    on("#recorderSave", "onclick", () => call("tell_recorder", "save", routeName));
+    on("#recorderDiscard", "onclick", () => { if (window.confirm("Discard this recording?")) call("tell_recorder", "discard"); });
+    on("#recorderClose", "onclick", () => {
+      if (recorder.phase === "recorded" && !window.confirm("The recording is not saved. Close the recorder and lose it?")) return;
+      call("tell_recorder", "stop");
     });
     on("#freecamBuild", "onchange", (el) => { freecamForm.slug = el.value; });
     on("#freecamConsole", "onchange", (el) => { freecamForm.consoles = el.value; $("#freecamMemory").textContent = freecamMemory(el.value); });
@@ -2327,7 +2452,10 @@
     const usingLive = Boolean(liveGates && Object.keys(liveGates).length);
     const receipt = usingLive ? { gates: liveGates } : (data.gateReceipt || {});
     const gates = receipt.gates || {};
-    const overall = usingLive ? (liveGate.overall || "") : (data.gateOverall || "");
+    const held = usingLive ? liveGate.consoleValuesHeld : data.consoleValuesHeld;
+    const verdict = usingLive ? (liveGate.overall || "") : (data.gateOverall || "");
+    // The backend settles this already. A PASS never stands next to console values that did not hold.
+    const overall = held === false && badgeClass(verdict) === "pass" ? "HOLD" : verdict;
     const runStatus = usingLive ? (liveGate.runStatus || "") : "";
     const gateLabel = usingLive ? (liveGate.label || "No benchmark results yet") : (data.latestLabel || "No benchmark results yet");
     const defs = [
@@ -2357,7 +2485,6 @@
         <td class="reason-cell" title="${esc(row.reason)}">${esc(row.reason || "-")}</td>
         <td><button class="btn btn-sm" data-failed-open="${esc(row.name)}">Open Log Folder</button></td>
       </tr>`).join("") : `<tr><td colspan="6" class="empty-state">No quarantined failed runs found.</td></tr>`;
-    const held = usingLive ? liveGate.consoleValuesHeld : data.consoleValuesHeld;
     return `<div class="view">
       <div class="glass-card">
         <div class="section-head" style="justify-content:space-between;">

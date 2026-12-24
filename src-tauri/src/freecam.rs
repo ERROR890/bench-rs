@@ -750,6 +750,8 @@ pub struct Pass {
 pub struct Report {
     /// The version in run.json, None for the official VIrage, which does not write it down.
     pub virage_version: Option<String>,
+    /// How many zones the route has.
+    pub zones: usize,
     pub status: String,
     pub reason: Option<String>,
     pub failure_code: Option<String>,
@@ -984,6 +986,7 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
     } else { reason };
     Ok(Report {
         virage_version,
+        zones: ZONES,
         froze,
         defender_samples,
         status,
@@ -1007,11 +1010,11 @@ impl Report {
         self.froze || self.status == "contaminated" && self.reason.is_some() || self.reason.as_deref() == Some(OFF_ROUTE)
     }
 
-    /// A run only counts as a finished flight when every one of the six zones
+    /// A run only counts as a finished flight when every zone of the route
     /// completed and real frame numbers exist.
     pub fn complete(&self) -> bool {
         self.status == "complete"
-            && self.passes.len() == ZONES
+            && self.passes.len() == self.zones
             && self.passes.iter().all(|p| p.status == "complete")
             && self.frames > 0
             && self.fps.is_some_and(|f| f.is_finite() && f > 0.0)
@@ -2815,6 +2818,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             failure_code: None,
             game_exit_code: None,
             virage_version: Some(FORK_VERSION.into()),
+            zones: ZONES,
             track_sha256: sha.map(str::to_string),
             passes,
             fps,

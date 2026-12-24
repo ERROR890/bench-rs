@@ -7,7 +7,7 @@
   python tools/package.py manifest <update zip> <sig> <outdir> [notes]
                                                   write meridian-latest.json for the in-app updater
 
-<exe> is target/release/meridian.exe. meridian-cli.exe must be beside it.
+<exe> is target/release/meridian.exe. meridian-cli.exe and meridian-audit.exe must be beside it.
 
 A release has two zips with the same program:
   Meridian-<version>-win-x64.zip         the download, with the folder Meridian/
@@ -35,6 +35,8 @@ import zipfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 ASSETS = REPO / "assets"
 KIT = "activity-kit"
+# The command line programs beside Meridian.exe. cargo build --release builds them too.
+TOOLS = ("meridian-cli.exe", "meridian-audit.exe")
 
 
 VIRAGE = "virage-v0.1.0-dora.1-win-x64.zip"
@@ -99,15 +101,16 @@ def program_files(exe, top, old_name=False):
     entries = [(exe, f"{top}/Meridian.exe")]
     if old_name:
         entries.append((exe, f"{top}/Dora-Bench.exe"))
-    entries += [(exe.with_name("meridian-cli.exe"), f"{top}/meridian-cli.exe"), (REPO / "LICENSE", f"{top}/LICENSE")]
+    entries += [(exe.with_name(tool), f"{top}/{tool}") for tool in TOOLS]
+    entries.append((REPO / "LICENSE", f"{top}/LICENSE"))
     entries += [(path, f"{top}/{KIT}/{rel}") for path, rel in kit_files()]
     return entries + [(data, f"{top}/{rel}") for data, rel in virage_files()]
 
 
 def build_release(exe, outdir, commit=None):
-    for program in (exe, exe.with_name("meridian-cli.exe")):
+    for program in (exe, *(exe.with_name(tool) for tool in TOOLS)):
         if not program.is_file():
-            sys.exit(f"{program} is missing. cargo build --release builds both programs.")
+            sys.exit(f"{program} is missing. cargo build --release builds all programs.")
         if re.search(rb"[A-Za-z]:[\\/]Users[\\/]", program.read_bytes(), re.I):
             sys.exit(f"{program.name} contains a home folder path. Build it with "
                      'RUSTFLAGS="--remap-path-prefix <home>\\.cargo=cargo".')

@@ -1,6 +1,6 @@
 [package]
 name = "meridian"
-version = "0.3.0-rc1.1"
+version = "0.3.0-rc2"
 description = "Meridian: uniform benchmarking and parity verification"
 license = "GPL-3.0-only"
 edition = "2021"

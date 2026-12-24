@@ -1,4 +1,17 @@
-<p align="center"><img src="docs/meridian-banner.svg" alt="Meridian" width="100%"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img src="docs/assets/banner-light.svg" alt="meridian - Clean-room benchmarking suite in Rust" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-0f766e?style=flat-square"></a>
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-334155?style=flat-square">
+  <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-334155?style=flat-square">
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-334155?style=flat-square">
+</p>
 
 **Uniform benchmarking & parity verification.**
 
@@ -22,6 +35,49 @@ Meridian runs on Windows and has two kits. They keep separate results and never 
 2. Extract the archive and start `Meridian.exe`. The Activity Kit also needs the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
 3. Add or select a build in **Benchmarks**, then click **Run Selected**.
 4. Inspect completed results and gate/parity warnings in **Results** and **Gates & Logs**.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  UI["Meridian UI<br/>ui/app.js (Tauri)"] -->|Tauri commands and events| FLIGHT["freecam_run.rs<br/>flight setup, lock, watchdog"]
+  FLIGHT --> BACKEND["flight_backend.rs<br/>meridian-runner or default virage"]
+  BACKEND -->|default: virage| VIRAGE["virage.exe<br/>default backend"]
+  BACKEND -->|runner| RUNNER["meridian-runner.exe<br/>routes.rs, runner.rs<br/>route recorder / replay"]
+  RUNNER --> GAME["Game process<br/>runner_camera.dll<br/>camera control<br/>20 s / 10 m world-ready gate"]
+  RUNNER --> PM["PresentMon 2.6.1<br/>frames.csv<br/>MsBetweenPresents / MsGPUBusy"]
+  GAME -->|frames| PM
+  PM --> RESULT["result.json"]
+  RUNNER --> RESULT
+  VIRAGE --> CHECK["Fail-closed verdict checks<br/>freecam.json vs run.json<br/>rendering GPU match via pick_reported_gpu"]
+  RESULT --> CHECK
+  CHECK --> UI
+```
+
+VIrage is the default flight program. `meridian-runner` is optional, not published yet and not part of the release ZIP: Meridian looks for it in the folder `runner` beside `Meridian.exe`.
+
+`freecam_run.rs` saves `freecam.json` and `gate_receipt.json` for both backends. The runner starts the game process, loads `runner_camera.dll`, waits for the 20 s / 10 m world-ready gate and drives the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. The fail-closed checks compare the saved `freecam.json` against `run.json`, so a contaminated zone stays contaminated, and `pick_reported_gpu` names the rendering GPU only when the recorded evidence identifies one adapter.
+
+## Integrity & Parity Verification
+
+The locked v2 gate rubric (G0-G6) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
+
+`meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
+
+```powershell
+# meridian-runner receipt set
+meridian-audit --result <result.json> --frames <frames.csv>
+
+# VIrage receipt set
+meridian-audit --freecam <freecam.json> --run <run.json> --frames <frames.csv>
+
+# Activity Kit run
+meridian-audit --receipt <gate_receipt.json> --fair <fair.json>
+```
+
+`--frames` defaults to a sibling `frames.csv` when omitted. G1, G2 and G4 are reported as `HOLD` (`not checked by offline receipt verifier`); the verifier never treats unchecked gates as `PASS`. G6 is also `HOLD` when the resolution, upscaler, frame generation or rendering GPU is not recorded.
+
+An Activity Kit run is judged by the parity rules of the app: `PASS`, `HOLD` or `REJECT`, whatever `overall` its receipt holds. `--frames` does not go with it.
 
 ## The uniform rules
 
@@ -67,10 +123,10 @@ Meridian clears only the freecam shader cache of that build, flies once to compi
 
 ## Routes
 
-A route is a TOML file that says where the camera flies, how fast, at what time of day and in what weather.
+A route is a file that says where the camera flies, how fast, at what time of day and in what weather.
 
-- **Today** the only route is `virage-reference.toml`, from VIrage by The VIrage Team (GPL-3.0-or-later). It is in `virage/tracks` of the release and includes six files from `virage/tracks/zones`. Every result records its SHA-256, and a flight on another route is not comparable.
-- **Planned:** routes move to `routes/*.toml` in this repository when Meridian gets its own runner. `virage-reference.toml` stays as the compatibility preset, unchanged and with its GPL credit, so old and new results stay comparable. A changed route gets a new file name. The folder does not exist yet.
+- **VIrage** flies `virage-reference.toml`, from VIrage by The VIrage Team (GPL-3.0-or-later). It is in `virage/tracks` of the release and includes six files from `virage/tracks/zones`. Every result records its SHA-256, and a flight on another route is not comparable.
+- **`meridian-runner`** flies JSON routes. They come with the runner in its `routes` folder, or you record them on the **Freecam** page. Recorded routes are saved in `freecam\routes` in your build destination. Meridian compares only flights on the same route, and never a flight of the runner with one of VIrage.
 
 ## Command line
 
@@ -135,6 +191,60 @@ Flights from before v0.3.0-beta have no record, so some of these fields are miss
 | `comparable`, `rules`, `runDir`, `generatedUtc`, `protocol`, `manualReviewRequired`, `readbackCount` | As saved with the flight |
 
 **Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `mcp_disabled`, `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.
+
+## AI assistants (MCP)
+
+[`meridian-mcp`](https://github.com/ERROR890/meridian-mcp) is a small server over stdio that lets an assistant such as Claude Code or OpenCode start and read Freecam flights. It has the tools `run_flight`, `get_run_status` and `get_parity_report`, opens no network connection and only runs `meridian-cli.exe`. It is not in the release ZIP, so build it once:
+
+```powershell
+git clone https://github.com/ERROR890/meridian-mcp
+cd meridian-mcp
+cargo build --release --locked
+```
+
+The program is `target\release\meridian-mcp.exe`. Copy it next to `meridian-cli.exe`, or name that file with `--cli` as below. Use your own full paths.
+
+**Claude Code:**
+
+```powershell
+claude mcp add --scope user meridian -- "C:\Path\To\meridian-mcp.exe" --cli "C:\Path\To\Meridian\meridian-cli.exe"
+```
+
+**OpenCode 2:**
+
+```powershell
+opencode mcp add --global meridian -- "C:\Path\To\meridian-mcp.exe" --cli "C:\Path\To\Meridian\meridian-cli.exe"
+```
+
+This writes the entry below to the global `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "meridian": {
+        "type": "local",
+        "command": ["C:\\Path\\To\\meridian-mcp.exe", "--cli", "C:\\Path\\To\\Meridian\\meridian-cli.exe"]
+      }
+    }
+  }
+}
+```
+
+**Other clients** mostly use this form:
+
+```json
+{
+  "mcpServers": {
+    "meridian": {
+      "command": "C:\\Path\\To\\meridian-mcp.exe",
+      "args": ["--cli", "C:\\Path\\To\\Meridian\\meridian-cli.exe"]
+    }
+  }
+}
+```
+
+Reading states and reports works right away. An assistant can start flights only while **Settings > Let AI assistants start flights** is on in Meridian. It is off by default.
 
 ## Features
 
