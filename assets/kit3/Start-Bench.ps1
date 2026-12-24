@@ -16,7 +16,7 @@ param(
 )
 $dir = $PSScriptRoot
 
-# Checks fair\switches.json: non-empty (39 entries), every entry a string name/value, FRAME_RATE '60', UPSCALER 'off',
+# Checks fair\switches.json: non-empty (40 entries), every entry a string name/value, FRAME_RATE '60', UPSCALER 'off',
 # and resolution with series-s and series-x. Returns { Ok, Reason, Count }. -Path lets a test point it at a copy.
 function Test-BenchSwitches {
     param([string]$Path = (Join-Path $PSScriptRoot 'fair\switches.json'))
@@ -39,7 +39,7 @@ function Test-BenchSwitches {
     $resNames = @()
     if ($j.resolution) { $resNames = @($j.resolution.PSObject.Properties.Name) }
     if (($resNames -notcontains 'series-s') -or ($resNames -notcontains 'series-x')) { $r.Reason = 'resolution is missing series-s or series-x'; return [pscustomobject]$r }
-    if ($sw.Count -ne 39) { $r.Reason = "expected 39 switches, found $($sw.Count)"; return [pscustomobject]$r }
+    if ($sw.Count -ne 40) { $r.Reason = "expected 40 switches, found $($sw.Count)"; return [pscustomobject]$r }
     $r.Ok = $true; $r.Reason = "$($sw.Count) switches, FRAME_RATE=60, UPSCALER=off, resolutions present"
     [pscustomobject]$r
 }
@@ -238,7 +238,7 @@ $swCheck = Test-BenchSwitches -Path $swPath
 if (-not $swCheck.Ok) {
     Write-Host ''
     Write-Host "STOP: fair switches check failed: $($swCheck.Reason)" -ForegroundColor Red
-    Write-Host "Expected fair\switches.json with 39 switches, FRAME_RATE=60, UPSCALER=off, series-s + series-x resolutions." -ForegroundColor Red
+    Write-Host "Expected fair\switches.json with 40 switches, FRAME_RATE=60, UPSCALER=off, series-s + series-x resolutions." -ForegroundColor Red
     exit 1
 }
 "$(Get-Date -Format HH:mm:ss) switches.json OK: $($swCheck.Reason)"

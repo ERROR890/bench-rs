@@ -1,7 +1,7 @@
 {
   "_about": "The fair test's build switches, set under each of a build's settings prefixes (PREFIX_NAME=value). An empty value removes the variable: the build's own default. Read by fair.ps1 and universal/fair_mode.py.",
   "_rules": "The version of the rules in this folder. fair.json and freecam results repeat it as 'rules'; results without it are from before 23 Dec 2026, when F16_NATIVE was still forced to 0. Change it whenever a change can move a result.",
-  "rules": "2026-12-23-uniform",
+  "rules": "2026-12-24-uniform",
   "switches": [
     {
       "name": "FRAME_RATE",
@@ -89,6 +89,10 @@
     },
     {
       "name": "NATIVE_F16",
+      "value": "0"
+    },
+    {
+      "name": "HOST_NATIVE_F16",
       "value": "0"
     },
     {

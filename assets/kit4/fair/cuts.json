@@ -51,7 +51,7 @@
       "what": "texture streaming held back by a budget"
     },
     {
-      "pattern": "native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_(NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|SHADER_OPT=[1-9]",
+      "pattern": "native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_((HOST_)?NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|\\b([A-Z0-9]+_)?FAST_MATH[ \\t]*=[ \\t]*([1-9]|(all|on|true|yes)\\b)|SHADER_OPT=[1-9]",
       "what": "shader math lowered (16-bit / fast options)"
     }
   ]

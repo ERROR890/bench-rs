@@ -121,6 +121,8 @@ function Test-FairBlack([string]$Dir) {
     }
     return ($dark * 2 -gt $shots.Count)
 }
+# The game calls its quality level 4 Custom: a read-back may print the name or the number.
+$FairLevel4Keys = 'volumetrics_quality', 'water_quality'
 function Write-FairCheck([string]$Out, [string]$Console, $Restores, [bool]$OwnSettings) {
     $expect = [ordered]@{}
     foreach ($l in Get-Content (Join-Path $FairDir "profiles\$Console.expect")) { $k, $v = $l -split '=', 2; if ($k) { $expect[$k] = $v } }
@@ -139,6 +141,7 @@ function Write-FairCheck([string]$Out, [string]$Console, $Restores, [bool]$OwnSe
         $rtKeys = 'bvh_quality', 'rt_directional_shadows', 'rt_local_shadows', 'rt_lod_light_shadows', 'rt_dynamic_shadows'
         foreach ($m in @($rbs | Select-Object -Last 1)) {
             $got = @{}; foreach ($kv in ($m.Groups[2].Value.Trim() -split ' ')) { $k, $v = $kv -split '=', 2; if ($k) { $got[$k] = $v } }
+            foreach ($k in $FairLevel4Keys) { if ($got[$k] -eq 'custom') { $got[$k] = '4' } }
             $wrong = [ordered]@{}; $missing = @()
             foreach ($k in $expect.Keys) { if ($tag -like '*-rtoff' -and $k -in $rtKeys) { continue }; if (-not $got.ContainsKey($k)) { $missing += $k } elseif ($got[$k] -ne $expect[$k]) { $wrong[$k] = "want $($expect[$k]), got $($got[$k])" } }
             if ($wrong.Count) { $held = $false; $findings.Add([ordered]@{ pass = $tag; kind = 'console values not held'; apply = [int]$m.Groups[1].Value; wrong = $wrong }) }

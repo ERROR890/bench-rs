@@ -1,5 +1,14 @@
 # What changed
 
+## 24 Dec 2026: three gaps in the fairness check closed
+
+`fair.json` says `"rules": "2026-12-24-uniform"`. Don't rank these results together with older ones.
+
+- **`HOST_NATIVE_F16`** is forced to 0, like `NATIVE_F16`, and the log check counts it when it is on. Some builds use this
+  name for real 16-bit math, so they kept it on while others had it off.
+- **`FAST_MATH`** set to on in a log line is now a shortcut. The switch was already forced to 0.
+- **`custom`** counts as level 4 for `volumetrics_quality` and `water_quality`: the game calls its level 4 Custom.
+
 ## 23 Dec 2026: the same rules for every build
 
 Results say `2026-12-23-fair-kit4` in `run-info.json` (Python kit: `2026-12-23-fair-universal-kit4`), and `fair.json`

@@ -25,7 +25,7 @@ Meridian runs on Windows and has two kits. They keep separate results and never 
 
 ## The uniform rules
 
-The current rules are `2026-12-23-uniform`. They are data, not code, in [`assets/kit4/fair`](assets/kit4/fair), and both kits use them:
+The current rules are `2026-12-24-uniform`. They are data, not code, in [`assets/kit4/fair`](assets/kit4/fair), and both kits use them:
 
 | File | What it holds |
 | --- | --- |
