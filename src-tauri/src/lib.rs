@@ -20,6 +20,7 @@ mod freecam;
 mod flight_zip;
 mod freecam_run;
 mod hw_meta;
+mod integrity;
 mod issue_report;
 mod kit_runner;
 mod memguard;
@@ -37,6 +38,7 @@ mod setup_script;
 mod updater;
 
 pub use cli::cli_main;
+pub use integrity::audit_cli_main;
 use run_record::{RunLock, RunRecord, Runs};
 
 #[derive(Default)]

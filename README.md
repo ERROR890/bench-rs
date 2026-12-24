@@ -56,6 +56,22 @@ flowchart TB
 
 `freecam_run.rs` saves `freecam.json` and `gate_receipt.json` for both backends. The runner starts the game process, loads `meridian_runner.dll`, waits for the 20 s / 10 m world-ready gate and drives the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. The fail-closed checks compare the saved `freecam.json` against `run.json`, so a contaminated zone stays contaminated, and `pick_reported_gpu` names the rendering GPU only when the recorded evidence identifies one adapter.
 
+## Integrity & Parity Verification
+
+The locked v2 gate rubric (G0-G6) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
+
+`meridian-audit.exe` verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
+
+```powershell
+# meridian-runner receipt set
+meridian-audit --result <result.json> --frames <frames.csv>
+
+# VIrage receipt set
+meridian-audit --freecam <freecam.json> --run <run.json> --frames <frames.csv>
+```
+
+`--frames` defaults to a sibling `frames.csv` when omitted. G1, G2 and G4 are reported as `HOLD` (`not checked by offline receipt verifier`); the verifier never treats unchecked gates as `PASS`.
+
 ## The uniform rules
 
 The current rules are `2026-12-23-uniform`. They are data, not code, in [`assets/kit4/fair`](assets/kit4/fair), and both kits use them:
