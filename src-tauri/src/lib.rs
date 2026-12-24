@@ -28,7 +28,9 @@ mod outcome;
 mod pc_info;
 mod preflight;
 mod receipt;
+mod routes;
 mod run_record;
+mod runner;
 mod saved_paths;
 mod session_user;
 mod setup_script;
@@ -46,6 +48,8 @@ struct AppState {
     started_at: Arc<Mutex<Option<Instant>>>,
     build_active: Arc<Mutex<bool>>,
     build_pid: Arc<Mutex<Option<u32>>>,
+    /// Commands for the route recorder that runs now.
+    recorder: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
 }
 
 #[derive(Clone)]
@@ -7056,6 +7060,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             freecam_run::freecam_state,
             freecam_run::set_freecam_tool,
+            freecam_run::start_recorder,
+            freecam_run::tell_recorder,
+            routes::set_freecam_backend,
+            routes::delete_route,
             freecam_run::start_freecam,
             freecam_run::zip_flight,
             load_project_state,

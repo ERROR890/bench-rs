@@ -24,7 +24,7 @@ pub(crate) struct Landed {
     pub exit_note: Option<&'static str>,
 }
 
-/// A program that starts the game, flies the reference track once and leaves a run folder in `Plan::runs_dir`.
+/// A program that starts the game, flies its route once and leaves a run folder in `Plan::runs_dir`.
 pub(crate) trait FlightBackend: Send + Sync {
     /// Its file name, for messages.
     fn program(&self) -> &'static str;
@@ -38,6 +38,13 @@ pub(crate) trait FlightBackend: Send + Sync {
     fn explain_exit(&self, exit: i32) -> Option<&'static str>;
     /// Reads the newest run in `runs_dir`. `exit_note` is the meaning of the exit code, which the run can take back.
     fn read(&self, runs_dir: &Path, exit: i32, exit_note: Option<&'static str>) -> Result<Landed, String>;
+    /// The build's log of the run that flies now, for the live frame rate.
+    fn live_log(&self, runs_dir: &Path) -> Option<PathBuf> {
+        let run = fs::read_dir(runs_dir).ok()?.flatten().map(|entry| entry.path()).find(|path| path.is_dir())?;
+        Some(run.join("victory.log"))
+    }
+    /// Corrects what `freecam::summary` says about the route, for a backend that does not fly the reference track.
+    fn describe(&self, _summary: &mut Value) {}
 }
 
 /// The user's own `virage.exe`, or the one that comes with Meridian.

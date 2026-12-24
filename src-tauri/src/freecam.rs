@@ -562,10 +562,30 @@ pub fn earlier_warmup_log(root: &Path, slug: &str, console: &Console, build_exe:
     logs.pop().map(|(_, log)| log)
 }
 
-/// Write the title settings.ini from a kit console profile and return the
-/// title folder (`<dest>\7952987A`). The file is deterministic: same profile
-/// and cap always produce the same bytes.
-pub fn write_title_settings(profile_ini: &str, fps_cap: u32, dest: &Path) -> io::Result<PathBuf> {
+/// Read the title's profile settings (`storage\settings\settings.xml`) from the kit's saves.
+/// `fair_dir` is `<kit>\fair`; the profile settings live next to it under `saves`.
+pub fn read_profile_settings(fair_dir: &Path) -> io::Result<String> {
+    let kit = fair_dir.parent().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the kit folder has no parent"))?;
+    let mut missing = Vec::new();
+    for save in ["openworld", "city", "prologue"] {
+        let path = kit.join("saves").join(save).join(TITLE_ID).join("storage").join("settings").join("settings.xml");
+        match fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => return Ok(text),
+            Ok(_) => missing.push(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => missing.push(path),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("the kit has no profile settings at {}", missing.first().map(|path| path.display().to_string()).unwrap_or_default()),
+    ))
+}
+
+/// Write the title's `settings.ini` from a kit console profile and its profile settings
+/// (`storage\settings\settings.xml`), and return the title folder (`<dest>\7952987A`). Both
+/// files are deterministic: same inputs always produce the same bytes.
+pub fn write_title_settings(profile_ini: &str, profile_settings: &str, fps_cap: u32, dest: &Path) -> io::Result<PathBuf> {
     let sections = parse_ini(profile_ini);
     let title_dir = dest.join(TITLE_ID);
     fs::create_dir_all(&title_dir)?;
@@ -597,6 +617,9 @@ pub fn write_title_settings(profile_ini: &str, fps_cap: u32, dest: &Path) -> io:
         write_section_aliases(&mut body, &mut written, Some(section));
     }
     fs::write(title_dir.join("settings.ini"), body)?;
+    let storage = title_dir.join("storage").join("settings");
+    fs::create_dir_all(&storage)?;
+    fs::write(storage.join("settings.xml"), profile_settings.as_bytes())?;
     Ok(title_dir)
 }
 
@@ -727,6 +750,8 @@ pub struct Pass {
 pub struct Report {
     /// The version in run.json, None for the official VIrage, which does not write it down.
     pub virage_version: Option<String>,
+    /// How many zones the route has.
+    pub zones: usize,
     pub status: String,
     pub reason: Option<String>,
     pub failure_code: Option<String>,
@@ -961,6 +986,7 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
     } else { reason };
     Ok(Report {
         virage_version,
+        zones: ZONES,
         froze,
         defender_samples,
         status,
@@ -984,11 +1010,11 @@ impl Report {
         self.froze || self.status == "contaminated" && self.reason.is_some() || self.reason.as_deref() == Some(OFF_ROUTE)
     }
 
-    /// A run only counts as a finished flight when every one of the six zones
+    /// A run only counts as a finished flight when every zone of the route
     /// completed and real frame numbers exist.
     pub fn complete(&self) -> bool {
         self.status == "complete"
-            && self.passes.len() == ZONES
+            && self.passes.len() == self.zones
             && self.passes.iter().all(|p| p.status == "complete")
             && self.frames > 0
             && self.fps.is_some_and(|f| f.is_finite() && f > 0.0)
@@ -1851,6 +1877,8 @@ mod tests {
         assert!(env.is_empty());
     }
 
+    const PROFILE_SETTINGS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rage__fwSystemSettingsCollection />\n";
+
     const SERIES_S_INI: &str = r#"; Fair-test console profile: series-s. Every value is what the game chose for series-s itself,
 ; except frame_rate, desired_fps and sync_interval (60 fps for every build, user 10 Dec 2026).
 [picture]
@@ -1990,9 +2018,11 @@ texture_level_bias = -1.5
     #[test]
     fn title_settings_full_profile() {
         let guard = TempDir::new("settingsfull");
-        let dir = write_title_settings(SERIES_S_INI, 0, guard.path()).unwrap();
+        let dir = write_title_settings(SERIES_S_INI, PROFILE_SETTINGS_XML, 0, guard.path()).unwrap();
         assert_eq!(dir, guard.path().join("7952987A"));
         let text = fs::read_to_string(dir.join("settings.ini")).unwrap();
+        let saved_profile = fs::read_to_string(dir.join("storage").join("settings").join("settings.xml")).unwrap();
+        assert_eq!(saved_profile, PROFILE_SETTINGS_XML, "profile settings.xml missing from the title settings folder");
         assert!(text.starts_with(';'), "generated-by header missing");
         let (sections, total, duplicates) = parse_output_ini(&text);
         assert_eq!(duplicates, 0, "no duplicate keys allowed");
@@ -2029,7 +2059,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         assert!(closest_values("all options set").is_empty());
 
         let guard = TempDir::new("closest");
-        let dir = write_title_settings(&with_closest(SERIES_S_INI, &closest), 0, guard.path()).unwrap();
+        let dir = write_title_settings(&with_closest(SERIES_S_INI, &closest), PROFILE_SETTINGS_XML, 0, guard.path()).unwrap();
         let (sections, total, duplicates) = parse_output_ini(&fs::read_to_string(dir.join("settings.ini")).unwrap());
         assert_eq!(ini_value(&sections, "untested", "grass_lod"), Some("0.75"));
         assert_eq!(ini_value(&sections, "untested", "texture_level_bias"), Some("-1"));
@@ -2038,7 +2068,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
 
         // Without a refused value the file stays the same.
         let plain = TempDir::new("closestnone");
-        let dir = write_title_settings(&with_closest(SERIES_S_INI, &[]), 0, plain.path()).unwrap();
+        let dir = write_title_settings(&with_closest(SERIES_S_INI, &[]), PROFILE_SETTINGS_XML, 0, plain.path()).unwrap();
         let (sections, same_total, _) = parse_output_ini(&fs::read_to_string(dir.join("settings.ini")).unwrap());
         assert_eq!((same_total, ini_value(&sections, "untested", "grass_lod")), (total, Some("0.8")));
     }
@@ -2078,6 +2108,24 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
     }
 
     #[test]
+    fn profile_settings_come_from_the_kits_saves() {
+        let guard = TempDir::new("profilexml");
+        let kit = guard.path().join("kit");
+        let fair = kit.join("fair");
+        fs::create_dir_all(&fair).unwrap();
+        assert!(read_profile_settings(&fair).is_err(), "no profile settings yet");
+        let openworld = kit.join("saves").join("openworld").join(TITLE_ID).join("storage").join("settings").join("settings.xml");
+        fs::create_dir_all(openworld.parent().unwrap()).unwrap();
+        fs::write(&openworld, PROFILE_SETTINGS_XML).unwrap();
+        assert_eq!(read_profile_settings(&fair).unwrap(), PROFILE_SETTINGS_XML);
+        fs::remove_file(&openworld).unwrap();
+        let city = kit.join("saves").join("city").join(TITLE_ID).join("storage").join("settings").join("settings.xml");
+        fs::create_dir_all(city.parent().unwrap()).unwrap();
+        fs::write(&city, "<city/>").unwrap();
+        assert_eq!(read_profile_settings(&fair).unwrap(), "<city/>");
+    }
+
+    #[test]
     fn title_settings_cap_rule() {
         let guard = TempDir::new("settingscap");
         let ini = "[picture]\nframe_rate = 30\n[untested]\nbvh_quality = low\n";
@@ -2085,7 +2133,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             (0u32, "60"), (15, "20"), (20, "20"), (30, "30"), (35, "40"), (40, "40"),
             (41, "60"), (240, "60"), (5000, "60"),
         ] {
-            let dir = write_title_settings(ini, cap, guard.path()).unwrap();
+            let dir = write_title_settings(ini, PROFILE_SETTINGS_XML, cap, guard.path()).unwrap();
             let text = fs::read_to_string(dir.join("settings.ini")).unwrap();
             let (sections, _, _) = parse_output_ini(&text);
             assert_eq!(ini_value(&sections, "picture", "frame_rate"), Some(want), "cap {cap}");
@@ -2096,7 +2144,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
     fn title_settings_dedupes_and_defaults() {
         let guard = TempDir::new("settingsdedup");
         let ini = "[picture]\naa = 1\nAA = 2\n[untested]\nb = 3\n";
-        let dir = write_title_settings(ini, 240, guard.path()).unwrap();
+        let dir = write_title_settings(ini, PROFILE_SETTINGS_XML, 240, guard.path()).unwrap();
         let text = fs::read_to_string(dir.join("settings.ini")).unwrap();
         let (sections, _, duplicates) = parse_output_ini(&text);
         assert_eq!(duplicates, 0);
@@ -2770,6 +2818,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             failure_code: None,
             game_exit_code: None,
             virage_version: Some(FORK_VERSION.into()),
+            zones: ZONES,
             track_sha256: sha.map(str::to_string),
             passes,
             fps,

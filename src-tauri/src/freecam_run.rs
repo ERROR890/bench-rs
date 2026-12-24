@@ -149,6 +149,14 @@ impl Flight {
         }
     }
 
+    /// Lets the next run start.
+    fn release(&self) {
+        if let Ok(mut pid) = self.job_pid.lock() { *pid = None; }
+        if let Ok(mut status) = self.job_status.lock() { *status = json!({}); }
+        if let Ok(mut started) = self.started_at.lock() { *started = None; }
+        if let Ok(mut active) = self.build_active.lock() { *active = false; }
+    }
+
     /// Flies the consoles one after the other. `first`: the first one, when the caller has begun it already.
     /// True when all of them finished.
     pub(crate) async fn run(self, runs: &Runs, consoles: Vec<Console>, mut first: Option<Begun>) -> bool {
@@ -171,10 +179,7 @@ impl Flight {
                 if self.aborted() { break; }
             }
         }
-        if let Ok(mut pid) = self.job_pid.lock() { *pid = None; }
-        if let Ok(mut status) = self.job_status.lock() { *status = json!({}); }
-        if let Ok(mut started) = self.started_at.lock() { *started = None; }
-        if let Ok(mut active) = self.build_active.lock() { *active = false; }
+        self.release();
         let aborted = self.aborted();
         let status = if aborted { "cancelled" } else if all_ok { "completed" } else { "error" };
         let detail = if status == "completed" {
@@ -223,22 +228,29 @@ impl Flight {
         (result, zip)
     }
 
-    async fn fly_console(&self, console: Console, flight: &Path, started_utc: &str) -> Result<(), String> {
-        let label = console.label();
+    /// The build's shader cache, the kit's profile of the console and the title's settings made from it in `flight`.
+    fn console_files(&self, console: &Console, flight: &Path) -> Result<(PathBuf, String, PathBuf), String> {
         fs::create_dir_all(flight).map_err(|err| format!("Could not create {}: {}", display_path(flight), err))?;
-        let cache_root = self.root.join("cache");
-        let cache = cache_root.join(format!("{}-{}", self.slug, console.id()));
+        let cache = self.root.join("cache").join(format!("{}-{}", self.slug, console.id()));
         fs::create_dir_all(&cache).map_err(|err| format!("Could not create {}: {}", display_path(&cache), err))?;
         let ini = self.fair_dir.join("profiles").join(format!("{}.ini", console.id()));
         let ini = fs::read_to_string(&ini).map_err(|err| format!("The kit's console profile {} could not be read: {}", display_path(&ini), err))?;
-        let settings = freecam::write_title_settings(&ini, self.fps_cap, &flight.join("settings"))
+        let profile = freecam::read_profile_settings(&self.fair_dir)
+            .map_err(|err| format!("The kit's profile settings (storage\\settings\\settings.xml) could not be read: {}", err))?;
+        let settings = freecam::write_title_settings(&ini, &profile, self.fps_cap, &flight.join("settings"))
             .map_err(|err| format!("Could not write the console settings: {}", err))?;
+        Ok((cache, ini, settings))
+    }
+
+    async fn fly_console(&self, console: Console, flight: &Path, started_utc: &str) -> Result<(), String> {
+        let label = console.label();
+        let (cache, ini, settings) = self.console_files(&console, flight)?;
         log(&*self.sink, "stdout", format!("Freecam: {} at {} settings, frame rate cap {}. Results: {}", self.name, label, self.fps_cap, display_path(flight)));
 
         let mut warmup = None;
         let mut wiped = None;
         if !self.skip_warmup {
-            let wipe = freecam::clear_cache(&cache, &cache_root)?;
+            let wipe = freecam::clear_cache(&cache, &self.root.join("cache"))?;
             log(&*self.sink, "stdout", format!("Freecam: cleared this build's freecam shader cache ({} files, {} in use).", wipe.removed, wipe.locked));
             wiped = Some(wipe.locked == 0);
             let mut flown = self.fly(&console, true, flight, &cache, &settings).await?;
@@ -273,7 +285,9 @@ impl Flight {
                 .map(|log| freecam::closest_values(&log)).unwrap_or_default(),
         };
         if !closest.is_empty() {
-            freecam::write_title_settings(&freecam::with_closest(&ini, &closest), self.fps_cap, &flight.join("settings"))
+            let profile = freecam::read_profile_settings(&self.fair_dir)
+                .map_err(|err| format!("The kit's profile settings (storage\\settings\\settings.xml) could not be read: {}", err))?;
+            freecam::write_title_settings(&freecam::with_closest(&ini, &closest), &profile, self.fps_cap, &flight.join("settings"))
                 .map_err(|err| format!("Could not write the console settings: {}", err))?;
             for value in &closest {
                 log(&*self.sink, "stdout", format!("Freecam: this build does not offer {} {}, so the measured flight uses {}, the closest available.", value.key, value.want, value.used));
@@ -305,7 +319,7 @@ impl Flight {
         let cause = audit::classify_crash(&flown.log, report.and_then(|r| r.game_exit_code)).map(|crash| format!("{}. {}", crash.title, crash.advice))
             .or_else(|| report.and_then(|r| r.reason.clone()))
             .or_else(|| flown.exit_note.map(str::to_string))
-            .unwrap_or_else(|| "the Live Console shows what VIrage reported".to_string());
+            .unwrap_or_else(|| format!("the Live Console shows what {} reported", self.backend.program()));
         format!("{}: {}", what, cause.trim_end_matches('.'))
     }
 
@@ -324,6 +338,72 @@ impl Flight {
         for (name, value) in &self.victory_env { command.env(name, value); }
         if let Some(dir) = &self.shader_replace { command.env("LARP_SHADER_REPLACE", dir); }
         command
+    }
+
+    /// Starts the memory watchdog. What it says when it stops the game goes into `stop`.
+    fn watch_memory(&self, pid: u32, dir: &Path, stop: Arc<Mutex<Option<String>>>) -> memguard::MemGuardHandle {
+        let sink = self.sink.clone();
+        memguard::start(pid, bench_game_names(&self.build_exe.to_string_lossy(), &self.game_exe.to_string_lossy()),
+            None, dir.to_path_buf(), memguard::MemGuardConfig::default(), move |report| {
+                let message = memguard_message(report);
+                if !report.killed.is_empty() { if let Ok(mut said) = stop.lock() { *said = Some(message.clone()); } }
+                log(&*sink, "stderr", message);
+            })
+    }
+
+    /// Starts the game for a route that a person records by hand, up to the end of the recorder. What the runner
+    /// says goes to the page as `recorder:state`; `orders` are the lines for its stdin.
+    async fn record(self, console: Console, orders: tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let result = self.run_recorder(console, orders).await;
+        self.release();
+        if let Err(message) = &result { log(&*self.sink, "stderr", format!("Route recorder: {}", message)); }
+        self.sink.send("recorder:state", json!({"phase": "closed", "ok": result.is_ok(), "error": result.err()}));
+    }
+
+    async fn run_recorder(&self, console: Console, mut orders: tokio::sync::mpsc::UnboundedReceiver<String>) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let stamp: String = memguard::utc_now_rfc3339().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let folder = self.root.join("recordings").join(format!("{}-{}", stamp, self.slug));
+        let (cache_dir, _, settings) = self.console_files(&console, &folder)?;
+        let plan = freecam::Plan { build_exe: self.build_exe.clone(), game_exe: self.game_exe.clone(), console, prefixes: self.prefixes.clone(),
+            title_settings: Some(settings), cache_dir, runs_dir: folder.clone() };
+        let mut command = self.command(&console, &plan, &folder);
+        command.stdin(std::process::Stdio::piped());
+        if let Ok(mut status) = self.job_status.lock() {
+            *status = json!({"state": "RECORDER", "running": true, "elapsed": 0.0, "scene": "Route recorder", "label": "Route recorder"});
+        }
+        if self.aborted() { return Err("Cancelled.".into()); }
+        let mut child = no_window_async(&mut command).spawn().map_err(|err| format!("Could not start {}: {}", self.backend.program(), err))?;
+        if let Ok(mut pid) = self.job_pid.lock() { *pid = child.id(); }
+        if let Ok(mut started) = self.started_at.lock() { *started = Some(Instant::now()); }
+        if self.aborted() { let _ = child.start_kill(); }
+
+        let writer = child.stdin.take().map(|mut pipe| tokio::spawn(async move {
+            while let Some(order) = orders.recv().await {
+                if pipe.write_all(format!("{order}\n").as_bytes()).await.is_err() || pipe.flush().await.is_err() { break; }
+            }
+        }));
+        let stderr = child.stderr.take().map(|pipe| tokio::spawn(forward(self.sink.clone(), pipe, "stderr", |_| {})));
+        let stdout = child.stdout.take().map(|pipe| {
+            let sink = self.sink.clone();
+            tokio::spawn(forward(self.sink.clone(), pipe, "stdout", move |line| {
+                if let Ok(said @ Value::Object(_)) = serde_json::from_str::<Value>(line) { sink.send("recorder:state", said); }
+            }))
+        });
+        let stop = Arc::new(Mutex::new(None::<String>));
+        let guard = child.id().map(|pid| self.watch_memory(pid, &folder, stop.clone()));
+        let exit = child.wait().await.ok().and_then(|status| status.code()).unwrap_or(-1);
+        if let Ok(mut pid) = self.job_pid.lock() { *pid = None; }
+        if let Some(guard) = guard { let _ = tokio::task::spawn_blocking(move || guard.stop()).await; }
+        if let Some(writer) = writer { writer.abort(); }
+        for task in [stdout, stderr].into_iter().flatten() { let _ = tokio::time::timeout(Duration::from_secs(5), task).await; }
+
+        if let Some(message) = stop.lock().ok().and_then(|mut said| said.take()) { return Err(message); }
+        if self.aborted() { return Err("Cancelled.".into()); }
+        if exit == 0 { return Ok(()); }
+        let note = self.backend.explain_exit(exit);
+        let reason = self.backend.read(&folder, exit, note).ok().and_then(|landed| landed.report.reason);
+        Err(reason.or(note.map(str::to_string)).unwrap_or_else(|| format!("{} ended with code {}.", self.backend.program(), exit)))
     }
 
     /// One start of the backend, up to its end.
@@ -358,15 +438,8 @@ impl Flight {
                 sink.send("run:telemetry", json!({"scene": scene, "progress": progress.fraction}));
             }))
         });
-        let guard_log = self.sink.clone();
         let guard_stop = Arc::new(Mutex::new(None::<String>));
-        let guard_said = guard_stop.clone();
-        let guard = child.id().map(|pid| memguard::start(pid, bench_game_names(&self.build_exe.to_string_lossy(), &self.game_exe.to_string_lossy()),
-            None, runs_dir.clone(), memguard::MemGuardConfig::default(), move |report| {
-                let message = memguard_message(report);
-                if !report.killed.is_empty() { if let Ok(mut said) = guard_said.lock() { *said = Some(message.clone()); } }
-                log(&*guard_log, "stderr", message);
-            }));
+        let guard = child.id().map(|pid| self.watch_memory(pid, &runs_dir, guard_stop.clone()));
 
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut stopped = false;
@@ -374,8 +447,8 @@ impl Flight {
             tokio::select! {
                 result = child.wait() => break result.ok().and_then(|status| status.code()).unwrap_or(-1),
                 _ = tick.tick() => {
-                    let dir = runs_dir.clone();
-                    if let Ok(Some(fps)) = tokio::task::spawn_blocking(move || live_fps(&dir)).await {
+                    let (dir, backend) = (runs_dir.clone(), self.backend.clone());
+                    if let Ok(Some(fps)) = tokio::task::spawn_blocking(move || live_fps(&backend.live_log(&dir)?)).await {
                         update_job_metric(&self.job_status, "fps", &fps);
                         if let Some(record) = &self.record { record.set(json!({"live_fps": fps.parse::<f64>().ok()})); }
                         self.sink.send("run:telemetry", json!({"fps": fps}));
@@ -418,6 +491,7 @@ impl Flight {
         let warm_report = warmup.and_then(|flown| flown.report.as_ref());
         let report = measured.and_then(|flown| flown.report.as_ref());
         let mut summary = freecam::summary(&meta, warm_report, report);
+        self.backend.describe(&mut summary);
         summary["slug"] = json!(self.slug);
         // Which kit rules it flew with; flights without this are from before the rules had a version.
         summary["rules"] = self.switches["rules"].clone();
@@ -491,9 +565,8 @@ async fn forward(sink: Arc<dyn EventSink>, pipe: impl tokio::io::AsyncRead + Unp
 }
 
 /// The newest "<number> fps" the build printed, from the end of its log.
-fn live_fps(runs_dir: &Path) -> Option<String> {
-    let run = fs::read_dir(runs_dir).ok()?.flatten().map(|entry| entry.path()).find(|path| path.is_dir())?;
-    last_fps(&audit::strip_ansi(&audit::read_log_tail(&run.join("victory.log"), 16 * 1024).ok()?))
+fn live_fps(log: &Path) -> Option<String> {
+    last_fps(&audit::strip_ansi(&audit::read_log_tail(log, 16 * 1024).ok()?))
 }
 
 fn last_fps(log: &str) -> Option<String> {
@@ -536,7 +609,11 @@ pub(crate) async fn freecam_state() -> Value {
         let root = flights_root(project);
         let mut history = if root.as_os_str().is_empty() { Vec::new() } else { freecam::history(&root) };
         for flight in history.iter_mut() { flight["outcome"] = outcome::of_flight(flight); }
-        json!({"tool": tool_state(project), "root": root.to_string_lossy(),
+        let own = runner::find_tool(project, std::env::current_exe().ok().as_deref());
+        let routes = routes::list(project, own.as_ref().ok().map(|tool| tool.exe.as_path()));
+        let route = routes::chosen(project, &routes).map(|file| display_path(&file));
+        json!({"tool": tool_state(project), "backend": if runner::chosen(project) { "runner" } else { "virage" },
+            "runner": {"ok": own.is_ok(), "message": own.err()}, "routes": routes, "route": route, "root": root.to_string_lossy(),
             "game": text(project, "game"), "history": history})
     }).await.unwrap_or(Value::Null)
 }
@@ -553,6 +630,46 @@ pub(crate) fn set_freecam_tool(path: String) -> Result<Value, String> {
     st["projects"][idx]["freecam_tool"] = json!(path);
     write_state(&st)?;
     Ok(json!({"ok": true, "message": "VIrage folder saved."}))
+}
+
+/// Starts the game with the route recorder. `console`: "series-s" or "series-x".
+#[tauri::command]
+pub(crate) async fn start_recorder(app: AppHandle, state: State<'_, AppState>, slug: String, console: String, fps_cap: u32) -> Result<Value, String> {
+    let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
+    let console = match Console::parse(&console) { Ok(console) => console, Err(message) => return refuse(message) };
+    let parts = AppStateParts::from(&*state);
+    let free = || may_start(parts.job_pid.lock().ok().and_then(|pid| *pid), parts.build_active.lock().map(|active| *active).unwrap_or(false));
+    if let Err(message) = free() { return refuse(message.to_string()); }
+    if let Ok(mut flag) = parts.abort_flag.lock() { *flag = false; }
+    let lock = match run_record::lock_for_app() { Ok(lock) => lock, Err(message) => return refuse(message) };
+    let parts_for_prepare = parts.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let stamp: String = memguard::utc_now_rfc3339().chars().filter(|c| c.is_ascii_digit()).collect();
+        let project = active_project(&read_state()).clone();
+        let recorder = runner::Runner::to_record(&project, std::env::current_exe().ok().as_deref(), format!("route-{stamp}"))?;
+        fs::create_dir_all(routes::own_folder(&project)).map_err(|err| format!("Could not create the folder for routes: {}", err))?;
+        prepare(Arc::new(app), parts_for_prepare, slug, fps_cap, true, None, false, None, Some(Arc::new(recorder)))
+    }).await.map_err(|err| err.to_string())?;
+    let flight = match prepared { Ok(flight) => Flight { lock, ..flight }, Err(message) => return refuse(message) };
+    {
+        let mut active = parts.build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
+        if let Err(message) = may_start(parts.job_pid.lock().ok().and_then(|pid| *pid), *active) { return refuse(message.to_string()); }
+        *active = true;
+    }
+    let (orders, inbox) = tokio::sync::mpsc::unbounded_channel();
+    if let Ok(mut recorder) = state.recorder.lock() { *recorder = Some(orders); }
+    tokio::spawn(flight.record(console, inbox));
+    Ok(json!({"ok": true}))
+}
+
+/// `what`: "record", "end", "save", "discard" or "stop". `name` is for "save".
+#[tauri::command]
+pub(crate) fn tell_recorder(state: State<'_, AppState>, what: String, name: String) -> Value {
+    let sent = routes::order(&what, &name).and_then(|order| {
+        let recorder = state.recorder.lock().map_err(|err| err.to_string())?;
+        recorder.as_ref().and_then(|orders| orders.send(order).ok()).ok_or_else(|| "The route recorder is not running.".to_string())
+    });
+    match sent { Ok(()) => json!({"ok": true}), Err(message) => json!({"ok": false, "message": message}) }
 }
 
 /// Packs the results of a flight that has no ZIP, such as one an older Meridian flew.
@@ -615,7 +732,7 @@ async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, conso
         let app_for_prepare: Arc<dyn EventSink> = Arc::new(app);
         let parts_for_prepare = parts.clone();
         let item_id_for_prepare = queue_item_id.clone();
-        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare)).await.map_err(|err| err.to_string())? {
+        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare, None)).await.map_err(|err| err.to_string())? {
             Ok(flight) => flight,
             Err(message) => {
                 if let Some(id) = queue_item_id.as_deref() { set_queue_status(Some(id), "error", &message); }
@@ -666,11 +783,12 @@ impl From<&AppState> for AppStateParts {
 
 /// The flight of the command line: one build, with the console settings, cap and warm-up of a queued flight.
 pub(crate) fn prepare_for_cli(sink: Arc<dyn EventSink>, slug: String, lock: Arc<RunLock>) -> Result<Flight, String> {
-    let flight = prepare(sink, AppStateParts::from(&AppState::default()), slug, 240, false, None, false, None)?;
+    let flight = prepare(sink, AppStateParts::from(&AppState::default()), slug, 240, false, None, false, None, None)?;
     Ok(Flight { lock: Some(lock), ..flight })
 }
 
-fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>) -> Result<Flight, String> {
+/// `backend`: what flies in place of the chosen flight program, for the route recorder.
+fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>, backend: Option<Arc<dyn FlightBackend>>) -> Result<Flight, String> {
     let st = read_state();
     let project = active_project(&st);
     let mut slug = slug.trim().to_string();
@@ -687,16 +805,26 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
         .map(|card| text(card, "name").to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| slug.clone());
     let source = build_source_for(project, &item, &slug);
     if let Some(reason) = blocked_build_reason(&slug, &name, &source) { return Err(reason); }
-    let tool = tool_folder(project, std::env::current_exe().ok().as_deref())
-        .ok_or("Choose the folder with virage.exe first.")?;
-    let tool = freecam::find_tool(&tool)?;
-    log(&*sink, "stdout", match tool.version.as_deref() {
-        Some(freecam::FORK_VERSION) => format!("Freecam: VIrage {}.", freecam::FORK_VERSION),
-        version => format!("Freecam: VIrage {}, not the version that comes with Meridian. It flies by its own rules.", version.unwrap_or("of an unknown version")),
-    });
+    let program = std::env::current_exe().ok();
+    let own_runner = backend.is_some() || runner::chosen(project);
+    let backend: Arc<dyn FlightBackend> = if let Some(backend) = backend {
+        backend
+    } else if own_runner {
+        log(&*sink, "stdout", "Freecam: Meridian's own flight program.".to_string());
+        Arc::new(runner::Runner::to_fly(project, program.as_deref())?)
+    } else {
+        let tool = tool_folder(project, program.as_deref()).ok_or("Choose the folder with virage.exe first.")?;
+        let tool = freecam::find_tool(&tool)?;
+        log(&*sink, "stdout", match tool.version.as_deref() {
+            Some(freecam::FORK_VERSION) => format!("Freecam: VIrage {}.", freecam::FORK_VERSION),
+            version => format!("Freecam: VIrage {}, not the version that comes with Meridian. It flies by its own rules.", version.unwrap_or("of an unknown version")),
+        });
+        Arc::new(Virage(tool))
+    };
     let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
     if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
-    if preflight::probe_exe(&build_exe).is_ok_and(|probe| probe.vulkan_only()) { return Err(freecam::vulkan_message(&name)); }
+    // VIrage counts DirectX frames only. The runner measures with PresentMon, which sees Vulkan too.
+    if !own_runner && preflight::probe_exe(&build_exe).is_ok_and(|probe| probe.vulkan_only()) { return Err(freecam::vulkan_message(&name)); }
     let game_exe = PathBuf::from(text(project, "game"));
     if !game_exe.is_file() { return Err("Set the game's exe in Settings first.".into()); }
     let work = work_dir(project);
@@ -725,7 +853,7 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
     // Last, so a flight that is refused changes nothing in the driver.
     let nvidia_heap = ensure_nvidia_heap(resolve_build_config(project, &item, &slug).nvidia_heap_mb, &build_exe);
     if let Some(heap) = &nvidia_heap { log(&*sink, if heap["state"] == "active" { "stdout" } else { "stderr" }, nv_heap::log_line(heap)); }
-    Ok(Flight { sink, backend: Arc::new(Virage(tool)), lock: None, record: None, project: project.clone(), nvidia_heap, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
+    Ok(Flight { sink, backend, lock: None, record: None, project: project.clone(), nvidia_heap, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
         abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active,
         queue_mode, queue_item_id, slug, name, build_exe, game_exe, prefixes, shader_replace, victory_env, root, fair_dir, switches,
         fps_cap: if fps_cap == 0 { 240 } else { fps_cap.min(1000) }, skip_warmup })
@@ -776,7 +904,7 @@ mod tests {
         fn read(&self, _: &Path, _: i32, exit_note: Option<&'static str>) -> Result<Landed, String> {
             let pass = |index| freecam::Pass { index, name: String::new(), status: "complete".into(), fps: Some(60.0), low1: None, p50_ms: None,
                 p95_ms: None, p99_ms: None, frames: 10, disturbances: Vec::new() };
-            Ok(Landed { exit_note, log: String::new(), report: freecam::Report { virage_version: None, status: "complete".into(), reason: None,
+            Ok(Landed { exit_note, log: String::new(), report: freecam::Report { virage_version: None, zones: 6, status: "complete".into(), reason: None,
                 failure_code: None, game_exit_code: None, track_sha256: None, passes: (1..=6).map(pass).collect(), fps: Some(60.0), low1: None,
                 p50_ms: None, p95_ms: None, p99_ms: None, frames: 60, defender_samples: 0, froze: false } })
         }
@@ -813,6 +941,16 @@ mod tests {
         }
         assert_eq!(set["DEMO_RESOLUTION"].as_deref(), Some("from-victory"), "the build's own values go last");
         assert_eq!(set["LARP_SHADER_REPLACE"], Some(dir.join("shaders").to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn a_flight_writes_the_titles_profile_settings_with_its_settings() {
+        let dir = build_repairs::ScratchFolder::new("profile-settings").unwrap();
+        let flight = flight(&dir.0, Arc::default(), Arc::new(Pretend { tool: tool(), line: "echo ok" }));
+        let (_, _, settings) = flight.console_files(&Console::S, &dir.0.join("flight")).unwrap();
+        let expected = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kit4/saves/openworld/7952987A/storage/settings/settings.xml")).unwrap();
+        assert_eq!(fs::read_to_string(settings.join("storage").join("settings").join("settings.xml")).unwrap(), expected);
+        assert!(settings.join("settings.ini").is_file());
     }
 
     #[cfg(windows)]
@@ -853,6 +991,29 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
         assert_eq!(runs.read(&id).unwrap()["state"], "cancelled");
         assert_eq!(fs::read_dir(dir.0.join("freecam")).unwrap().flatten().filter(|e| e.path().join("measured").is_dir()).count(), 1, "the Series X did not fly");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_recorder_gets_its_orders_and_reports_to_the_page() {
+        let dir = build_repairs::ScratchFolder::new("recorder").unwrap();
+        fs::write(dir.0.join("say.cmd"), "@echo off\r\necho {\"phase\":\"ready\"}\r\nset /p a=\r\necho {\"phase\":\"%a%\"}\r\nexit %code%\r\n").unwrap();
+        for (code, ok) in [("0", true), ("1", false)] {
+            let sink = Arc::new(Heard::default());
+            // It starts in <root>\recordings\<flight>.
+            let mut flight = flight(&dir.0, sink.clone(), Arc::new(Pretend { tool: tool(), line: "..\\..\\..\\say.cmd" }));
+            flight.victory_env.push(("code".into(), code.into()));
+            let (build_active, job_pid) = (flight.build_active.clone(), flight.job_pid.clone());
+            *build_active.lock().unwrap() = true;
+            let (orders, inbox) = tokio::sync::mpsc::unbounded_channel();
+            orders.send("save my pier".to_string()).unwrap();
+            tokio::runtime::Runtime::new().unwrap().block_on(flight.record(Console::S, inbox));
+            let heard = sink.0.lock().unwrap();
+            let said: Vec<&Value> = heard.iter().filter(|(event, _)| event == "recorder:state").map(|(_, said)| said).collect();
+            assert_eq!(said.iter().map(|said| said["phase"].as_str().unwrap()).collect::<Vec<_>>(), ["ready", "save my pier", "closed"]);
+            assert_eq!((said[2]["ok"].as_bool(), said[2]["error"].is_null()), (Some(ok), ok));
+            assert!(!*build_active.lock().unwrap() && job_pid.lock().unwrap().is_none(), "the next run can start");
+        }
     }
 
     #[test]
