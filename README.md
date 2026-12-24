@@ -185,6 +185,60 @@ Flights from before v0.3.0-beta have no record, so some of these fields are miss
 
 **Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `mcp_disabled`, `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.
 
+## AI assistants (MCP)
+
+[`meridian-mcp`](https://github.com/ERROR890/meridian-mcp) is a small server over stdio that lets an assistant such as Claude Code or OpenCode start and read Freecam flights. It has the tools `run_flight`, `get_run_status` and `get_parity_report`, opens no network connection and only runs `meridian-cli.exe`. It is not in the release ZIP, so build it once:
+
+```powershell
+git clone https://github.com/ERROR890/meridian-mcp
+cd meridian-mcp
+cargo build --release --locked
+```
+
+The program is `target\release\meridian-mcp.exe`. Copy it next to `meridian-cli.exe`, or name that file with `--cli` as below. Use your own full paths.
+
+**Claude Code:**
+
+```powershell
+claude mcp add --scope user meridian -- "C:\Path\To\meridian-mcp.exe" --cli "C:\Path\To\Meridian\meridian-cli.exe"
+```
+
+**OpenCode 2:**
+
+```powershell
+opencode mcp add --global meridian -- "C:\Path\To\meridian-mcp.exe" --cli "C:\Path\To\Meridian\meridian-cli.exe"
+```
+
+This writes the entry below to the global `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "meridian": {
+        "type": "local",
+        "command": ["C:\\Path\\To\\meridian-mcp.exe", "--cli", "C:\\Path\\To\\Meridian\\meridian-cli.exe"]
+      }
+    }
+  }
+}
+```
+
+**Other clients** mostly use this form:
+
+```json
+{
+  "mcpServers": {
+    "meridian": {
+      "command": "C:\\Path\\To\\meridian-mcp.exe",
+      "args": ["--cli", "C:\\Path\\To\\Meridian\\meridian-cli.exe"]
+    }
+  }
+}
+```
+
+Reading states and reports works right away. An assistant can start flights only while **Settings > Let AI assistants start flights** is on in Meridian. It is off by default.
+
 ## Features
 
 - **Alternate Kit runner:** launches Alternate Kit passes through `Start-Bench.ps1` and `run_bench.ps1`, including the extra City pass and warn-only gate/parity receipts.
