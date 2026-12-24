@@ -1,5 +1,5 @@
-//! `pc-info.json` for freecam results ZIPs, with the same fields the Save-Game Kit
-//! (kit4) writes in `results\pc-info.json`: CPU, GPUs and drivers, RAM, Windows,
+//! `pc-info.json` for freecam results ZIPs, with the same fields the Activity Kit
+//! writes in `results\pc-info.json`: CPU, GPUs and drivers, RAM, Windows,
 //! laptop, PresentMon and kit date. No user name, PC name or serial numbers.
 
 use std::path::Path;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::hw_meta::{hidden_command, nvidia_smi_path, run_with_timeout_for};
+use crate::hw_meta::{gpu_names_match, hidden_command, nvidia_smi_path, run_with_timeout_for};
 
 const WMI_QUERY: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -31,7 +31,7 @@ $info = [ordered]@{
 $info | ConvertTo-Json -Depth 4 -Compress"#;
 const WMI_TIMEOUT: Duration = Duration::from_secs(12);
 const NVIDIA_TIMEOUT: Duration = Duration::from_secs(5);
-const KIT_SCRIPT: &str = include_str!("../../assets/kit4/scripts/pc_info.ps1");
+const KIT_SCRIPT: &str = include_str!("../../assets/activity-kit/scripts/pc_info.ps1");
 const PRESENTMON_RELATIVE: &str = "tools/PresentMon.exe";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -41,7 +41,7 @@ struct GpuInfo {
     driver: Option<String>,
 }
 
-/// Same fields as the Save-Game Kit's `results\pc-info.json`.
+/// Same fields as the Activity Kit's `results\pc-info.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PcInfo {
@@ -92,7 +92,7 @@ impl PcInfo {
 
 fn present_mon_available(project: &Value) -> bool {
     crate::find_bundled_assets_root(project)
-        .map(|root| root.join(crate::STANDARD_KIT_DIR).join(PRESENTMON_RELATIVE).is_file())
+        .map(|root| root.join(crate::KIT_DIR).join(PRESENTMON_RELATIVE).is_file())
         .unwrap_or(false)
 }
 
@@ -198,6 +198,107 @@ fn parse_gpus(value: Option<&Value>) -> Vec<GpuInfo> {
     }
 }
 
+/// The adapter a results screen should name as the GPU that ran the game.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ReportedGpu {
+    /// One adapter, identified.
+    One(Value),
+    /// Several adapters and no evidence which one rendered: surface them all by name
+    /// instead of silently reporting whichever enumerated first.
+    Ambiguous(Vec<String>),
+    /// No adapter recorded at all.
+    None,
+}
+
+fn gpu_is_virtual(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["basic display", "virtual", "remote"].iter().any(|mark| lower.contains(mark))
+}
+
+/// A real-vendor adapter (the old vendor keyword test), excluding virtual ones.
+fn gpu_is_candidate(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !gpu_is_virtual(name)
+        && ["nvidia", "geforce", "amd", "radeon", "intel"].iter().any(|vendor| lower.contains(*vendor))
+}
+
+/// Whether the name denotes a discrete (card) GPU rather than integrated graphics.
+/// Integrated parts it must not claim: Intel UHD/HD/Iris, AMD Radeon(TM) Graphics and
+/// Vega iGPUs, which share a chip with the CPU and never render a game on their own.
+pub(crate) fn is_discrete_gpu_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("geforce")
+        || lower.contains("nvidia")
+        || lower.contains("quadro")
+        || lower.contains("radeon rx")
+        || lower.contains("rx vega")
+        || lower.contains("intel arc a")
+        || lower.contains("intel arc b")
+        // RTX/GTX alone, without the GeForce/NVIDIA words.
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| ["rtx", "gtx"].contains(&word))
+}
+
+/// `(name, memory MiB)` per line of an `nvidia-smi --query-gpu=name,memory.total,...` output.
+fn nvidia_smi_lines(text: Option<&str>) -> Vec<(String, Option<f64>)> {
+    let Some(text) = text else { return Vec::new() };
+    text.lines().filter_map(|line| {
+        let mut fields = line.split(',').map(str::trim);
+        let name = fields.next().filter(|name| !name.is_empty())?.to_string();
+        let memory = fields.next()
+            .and_then(|field| field.split_whitespace().next())
+            .and_then(|number| number.parse::<f64>().ok());
+        Some((name, memory))
+    }).collect()
+}
+
+/// Pick the adapter to report for a run, fail-closed. WMI list order is enumeration
+/// order, not rendering order, so index 0 is never trusted when several real adapters
+/// are present. Evidence, strongest first: a candidate whose `nvidiaSmi` memory total
+/// matches the VRAM the run measured, a candidate named by the run's own records
+/// (hw-meta `gpu_name`, then `nvidiaSmi`), and finally the sole discrete candidate
+/// when every other candidate is integrated graphics. Anything else is `Ambiguous`.
+pub(crate) fn pick_reported_gpu(gpus: &[Value], nvidia_smi: Option<&str>, hw_gpu_name: Option<&str>, vram_mb: Option<f64>) -> ReportedGpu {
+    let named = |index: usize| gpus[index].get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let candidates: Vec<usize> = gpus.iter().enumerate()
+        .map(|(index, _)| index)
+        .filter(|&index| gpu_is_candidate(&named(index)))
+        .collect();
+    if candidates.is_empty() {
+        return match gpus.len() {
+            0 => ReportedGpu::None,
+            1 => ReportedGpu::One(gpus[0].clone()),
+            _ => ReportedGpu::Ambiguous(gpus.iter().map(|gpu| gpu.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string()).collect()),
+        };
+    }
+    let one = |index: usize| ReportedGpu::One(gpus[index].clone());
+    let smi = nvidia_smi_lines(nvidia_smi);
+    // The run measured a total VRAM: the NVIDIA adapter whose total matches it is the
+    // one the run's monitoring saw. MiB and MB readings of the same card differ by
+    // about 5%, hence the tolerance.
+    if let Some(vram) = vram_mb.filter(|vram| *vram > 0.0) {
+        let matched: Vec<usize> = candidates.iter().copied().filter(|&index| {
+            smi.iter().any(|(name, memory)| {
+                gpu_names_match(&named(index), name)
+                    && memory.is_some_and(|memory| (memory - vram).abs() <= (memory * 0.06).max(64.0))
+            })
+        }).collect();
+        if let [index] = matched.as_slice() { return one(*index); }
+    }
+    // Names the run itself recorded for its GPU.
+    let mut evidence: Vec<&str> = Vec::new();
+    if let Some(name) = hw_gpu_name.filter(|name| !name.trim().is_empty()) { evidence.push(name); }
+    evidence.extend(smi.iter().map(|(name, _)| name.as_str()));
+    let matched: Vec<usize> = candidates.iter().copied()
+        .filter(|&index| evidence.iter().any(|name| gpu_names_match(&named(index), name)))
+        .collect();
+    if let [index] = matched.as_slice() { return one(*index); }
+    // No evidence: a sole discrete card beside integrated graphics is unambiguous.
+    let discrete: Vec<usize> = candidates.iter().copied().filter(|&index| is_discrete_gpu_name(&named(index))).collect();
+    if let [index] = discrete.as_slice() { return one(*index); }
+    if discrete.is_empty() && candidates.len() == 1 { return one(candidates[0]); }
+    ReportedGpu::Ambiguous(candidates.iter().map(|&index| named(index)).collect())
+}
+
 fn parse_wmi_json(raw: &str) -> Option<Base> {
     let text = raw.trim_start_matches('\u{feff}').trim();
     let value: Value = serde_json::from_str(text).ok()?;
@@ -228,7 +329,7 @@ mod tests {
         assert_eq!(kit_date_from_script("\n    kitDate = '2026-12-19'\n"), Some("2026-12-19".to_string()));
         assert_eq!(kit_date_from_script("kitDate = \"2027-01-02\""), Some("2027-01-02".to_string()));
         assert_eq!(kit_date_from_script("nope"), None);
-        assert_eq!(kit_date(), "2026-12-23");
+        assert_eq!(kit_date(), "2026-12-24");
     }
 
     #[test]
@@ -256,6 +357,46 @@ mod tests {
         assert_eq!(base.ram_gb, 16.0);
         assert_eq!(base.ram_speed_mhz, None);
         assert!(base.laptop);
+    }
+
+    #[test]
+    fn amd_first_dual_gpu_picks_the_nvidia_card() {
+        // AMD integrated graphics enumerates first; the old first-vendor-match picked it.
+        // With an NVIDIA card beside it and no other evidence, the sole discrete card wins.
+        let gpus = vec![
+            json!({"name": "AMD Radeon(TM) Vega 8 Graphics", "driver": "31.0.1"}),
+            json!({"name": "NVIDIA GeForce RTX 4070", "driver": "32.0.16"}),
+        ];
+        assert_eq!(pick_reported_gpu(&gpus, None, None, None),
+            ReportedGpu::One(json!({"name": "NVIDIA GeForce RTX 4070", "driver": "32.0.16"})));
+    }
+
+    #[test]
+    fn two_discrete_cards_without_evidence_are_ambiguous() {
+        // AMD discrete first again: neither index 0 nor the vendor order may decide.
+        let gpus = vec![
+            json!({"name": "AMD Radeon RX 7900 XTX", "driver": "31.0.2"}),
+            json!({"name": "NVIDIA GeForce RTX 4070", "driver": "32.0.16"}),
+        ];
+        assert_eq!(pick_reported_gpu(&gpus, None, None, None),
+            ReportedGpu::Ambiguous(vec!["AMD Radeon RX 7900 XTX".to_string(), "NVIDIA GeForce RTX 4070".to_string()]));
+        // The run's own nvidiaSmi record names the NVIDIA card: evidence decides.
+        let smi = "NVIDIA GeForce RTX 4070, 12282 MiB, 32.0.16.1047";
+        assert_eq!(pick_reported_gpu(&gpus, Some(smi), None, None),
+            ReportedGpu::One(json!({"name": "NVIDIA GeForce RTX 4070", "driver": "32.0.16"})));
+    }
+
+    #[test]
+    fn measured_vram_identifies_the_rendering_card() {
+        // Two NVIDIA cards: the recorded hw-meta name is the first enumerated one, but
+        // the run measured the second card's VRAM total, so the second card is reported.
+        let gpus = vec![
+            json!({"name": "NVIDIA GeForce RTX 4070", "driver": "32.0.16"}),
+            json!({"name": "NVIDIA GeForce RTX 4080", "driver": "32.0.16"}),
+        ];
+        let smi = "NVIDIA GeForce RTX 4070, 12282 MiB, 32.0.16.1047\nNVIDIA GeForce RTX 4080, 16384 MiB, 32.0.16.1047";
+        assert_eq!(pick_reported_gpu(&gpus, Some(smi), Some("NVIDIA GeForce RTX 4070"), Some(16384.0)),
+            ReportedGpu::One(json!({"name": "NVIDIA GeForce RTX 4080", "driver": "32.0.16"})));
     }
 
     #[test]

@@ -14,18 +14,18 @@ Meridian was called **Dora Bench** until v0.2.0-rc3a. See [Coming from Dora Benc
 Meridian runs on Windows and has two kits. They keep separate results and never run at the same time:
 
 - **Freecam (default)** flies the same 6-zone camera route for every build. See [Freecam](#freecam).
-- **Save-Game Kit (kit4)** plays from save games with scripted input: two 180 s warm-ups, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each. Scripted input can get stuck on scenery or in a scene.
+- **Activity Kit** plays from save games with scripted input: two 180 s warm-ups, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each. Scripted input can get stuck on scenery or in a scene.
 
 ## Quick Start
 
 1. Download the latest release from the [Releases page](https://github.com/ERROR890/meridian/releases). Take `Meridian-<version>-win-x64.zip`; the `-update-` zip is for the in-app updater.
-2. Extract the archive and start `Meridian.exe`. The Save-Game Kit also needs the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
+2. Extract the archive and start `Meridian.exe`. The Activity Kit also needs the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
 3. Add or select a build in **Benchmarks**, then click **Run Selected**.
 4. Inspect completed results and gate/parity warnings in **Results** and **Gates & Logs**.
 
 ## The uniform rules
 
-The current rules are `2026-12-23-uniform`. They are data, not code, in [`assets/kit4/fair`](assets/kit4/fair), and both kits use them:
+The current rules are `2026-12-24-uniform`. They are data, not code, in [`assets/activity-kit/fair`](assets/activity-kit/fair), and both kits use them:
 
 | File | What it holds |
 | --- | --- |
@@ -57,11 +57,11 @@ Flights go on through hitches:
 
 Every flight records its VIrage version. Meridian compares only flights with the same console settings, frame rate cap and VIrage version. With your own copy of the official VIrage 0.7.3, its rules apply: about a second of freeze or lost camera can end the flight.
 
-Every flight also gets a results ZIP in `freecam\zips` in your build destination, whether it finished, failed or was cancelled. It holds `freecam.json`, and `run.json`, `victory.log` and the measurements of each part, flat at the ZIP root. It also has `build-info.json` and `pc-info.json` at the root, like Save-Game Kit results, so upload bots can identify the build and PC. The Live Console and **Results** show its path. Names of accounts and home folders are taken out of the copies in the ZIP as far as Meridian recognizes them, so check it before you share it.
+Every flight also gets a results ZIP in `freecam\zips` in your build destination, whether it finished, failed or was cancelled. It holds `freecam.json`, and `run.json`, `victory.log` and the measurements of each part, flat at the ZIP root. It also has `build-info.json` and `pc-info.json` at the root, like Activity Kit results, so upload bots can identify the build and PC. The Live Console and **Results** show its path. Names of accounts and home folders are taken out of the copies in the ZIP as far as Meridian recognizes them, so check it before you share it.
 
-Freecam can only measure builds that show their frames through DirectX. For a Vulkan build, such as qfv, Meridian says so and does not start the flight. Use Save-Game Kit (kit4) for it.
+Freecam can only measure builds that show their frames through DirectX. For a Vulkan build, such as qfv, Meridian says so and does not start the flight. Use the Activity Kit for it.
 
-VIrage flags a flight when other programs load the PC too much. Essential Windows background services such as Windows Defender do not count as background load in Meridian, so VIrage's own `run.json` can still say `contaminated` for a flight that Meridian shows as complete.
+VIrage flags a flight when other programs load the PC too much. Meridian is fail-closed here: if VIrage's `run.json` marks any zone `contaminated`, the flight is `contaminated` in Meridian too, never complete. Windows Defender samples inside a contaminated zone are still counted and reported (`defender_samples`), but they never upgrade the verdict.
 
 Meridian clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results, logs and the check of the log are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
 
@@ -138,7 +138,7 @@ Flights from before v0.3.0-beta have no record, so some of these fields are miss
 
 ## Features
 
-- **Alternate Kit runner:** launches Alternate Kit passes through `Start-Bench.ps1` and `run_bench.ps1`, including the extra City pass and warn-only gate/parity receipts.
+- **Activity Kit runner:** launches the passes through `Start-Bench.ps1` and `run_bench.ps1`, including the extra City pass and warn-only gate/parity receipts.
 - **Freecam flights:** the same 6-zone camera flight for every build, at Series S (default) or Series X settings, with FPS per zone, a comparison of your builds and a check of the game's log. See [Freecam](#freecam).
 - **Pre-checks:** before a run, Meridian looks for things that spoil it, such as a launcher instead of the engine exe, leftover mod loaders in the game folder or a missing `SDL3.dll`. Kit runs only show these as notes.
 - **Isolated save handling:** each pass gets a fresh save copy; launchers use the generated `DATA_DIR` and `builds/_auto/larp-play.ps1` handoff without touching personal saves.
@@ -203,10 +203,11 @@ Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-b
 - **Force a specific Direct3D adapter:** set `BENCH_ENV=LARP_D3D12_ADAPTER=<name>` before launching or in the project environment.
 - **Dry run without ETW:** opt in with `BENCH_ALLOW_NO_ETW=1` when testing pipeline flow without frame capture.
 - **Console windows:** background telemetry helpers, preload scripts, and launcher wrappers are launched hidden; keep live logs visible in the app's **Live Console**.
-- **Failed runs:** incomplete or cancelled runs are quarantined under `failed_runs/`; check the Gates & Logs view and the logs in `%TEMP%\DoraBench` (the folder keeps its earlier name, because the kits write there too) for details.
+- **Failed runs:** **Results** lists runs that failed or were stopped, with the reason. The kit keeps their files in its `results/` folder. Check the Gates & Logs view and the logs in `%TEMP%\DoraBench` (the folder keeps its earlier name, because the kit writes there too) for details.
 - **Privacy:** result ZIPs scrub Windows user-profile paths, account names, and machine names from packed logs and JSON before archiving.
 - **Report a problem:** **Report Issue** opens a pre-filled GitHub issue in your browser and copies the full log. User names, computer names, e-mail addresses and secrets are taken out. Meridian sends nothing itself: read the text, then submit it on GitHub.
-- **Kit scripts:** `assets/kit3` is the bundled Alternate Kit source; keep `assets/activity-bench-kit.zip` in sync after editing kit scripts.
+- **Kit scripts:** `assets/activity-kit` is the source of the Activity Kit. After a change in it, run `python tools/package.py kit` to rebuild `assets/activity-kit.zip`.
+- **Older kits:** the Activity Kit replaces the Save-Game Kit (`kit4`) and the Alternate Kit (`kit3`). Their folders stay on your PC, and Meridian still shows the results and zips in them. Don't compare results from different rules versions.
 
 ## License
 
@@ -218,4 +219,4 @@ Meridian is free software: you can redistribute it and/or modify it under the te
 
 The release zip also holds Meridian's modified fork of [VIrage](https://github.com/ERROR890/vIrager) (version `0.1.0+dora.1`, tag `v0.1.0-dora.1`), based on upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later), a separate program that Meridian starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
 
-Bundled third-party files keep their own licenses: the Alternate Kit files under `assets/kit3` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/kit3/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).
+Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).

@@ -215,13 +215,13 @@ fn ray_tracing_variable(switch: &str) -> Option<(&str, &str)> {
 /// Copies Meridian's bundled setup into `stage`, together with the kit's catalog and mod hook, so a kit that only
 /// handles the VIctory family can still get a larp build.
 pub fn stage_bundled_setup(assets: &Path, root: &Path, stage: &Path) -> Result<(), String> {
-    let bundle = assets.join("activity-bench-kit.zip");
+    let bundle = assets.join(KIT_ZIP);
     let file = fs::File::open(&bundle).map_err(|e| format!("Could not open {}: {e}", bundle.display()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
         let Some(path) = entry.enclosed_name() else { continue };
-        let Ok(relative) = path.strip_prefix("activity-bench-kit") else { continue };
+        let Ok(relative) = path.strip_prefix(KIT_DIR) else { continue };
         let wanted = relative == Path::new("config.ps1")
             || relative == Path::new("scripts/setup.ps1")
             || relative.starts_with("fair");

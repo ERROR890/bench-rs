@@ -53,9 +53,9 @@ fn is_victory(work: &Path, slug: &str, name: &str, source: &str, family: &str) -
         || build_files::BuildFiles::open(work, slug).family_or_guess(name, source) == build_files::Family::Victory
 }
 
-/// The console profile and switches of the Standard Kit, so freecam uses the same rules as its runs.
+/// The console profile and switches of the Activity Kit, so freecam uses the same rules as its runs.
 fn kit_fair_dir(project: &Value) -> Option<PathBuf> {
-    let bundled = find_bundled_assets_root(project).map(|assets| assets.join(STANDARD_KIT_DIR).join("fair"));
+    let bundled = find_bundled_assets_root(project).map(|assets| assets.join(KIT_DIR).join("fair"));
     readable_fair_dir([Some(project_root(project).join("fair")), bundled])
 }
 
@@ -223,22 +223,29 @@ impl Flight {
         (result, zip)
     }
 
-    async fn fly_console(&self, console: Console, flight: &Path, started_utc: &str) -> Result<(), String> {
-        let label = console.label();
+    /// The build's shader cache, the kit's profile of the console and the title's settings made from it in `flight`.
+    fn console_files(&self, console: &Console, flight: &Path) -> Result<(PathBuf, String, PathBuf), String> {
         fs::create_dir_all(flight).map_err(|err| format!("Could not create {}: {}", display_path(flight), err))?;
-        let cache_root = self.root.join("cache");
-        let cache = cache_root.join(format!("{}-{}", self.slug, console.id()));
+        let cache = self.root.join("cache").join(format!("{}-{}", self.slug, console.id()));
         fs::create_dir_all(&cache).map_err(|err| format!("Could not create {}: {}", display_path(&cache), err))?;
         let ini = self.fair_dir.join("profiles").join(format!("{}.ini", console.id()));
         let ini = fs::read_to_string(&ini).map_err(|err| format!("The kit's console profile {} could not be read: {}", display_path(&ini), err))?;
-        let settings = freecam::write_title_settings(&ini, self.fps_cap, &flight.join("settings"))
+        let profile = freecam::read_profile_settings(&self.fair_dir)
+            .map_err(|err| format!("The kit's profile settings (storage\\settings\\settings.xml) could not be read: {}", err))?;
+        let settings = freecam::write_title_settings(&ini, &profile, self.fps_cap, &flight.join("settings"))
             .map_err(|err| format!("Could not write the console settings: {}", err))?;
+        Ok((cache, ini, settings))
+    }
+
+    async fn fly_console(&self, console: Console, flight: &Path, started_utc: &str) -> Result<(), String> {
+        let label = console.label();
+        let (cache, ini, settings) = self.console_files(&console, flight)?;
         log(&*self.sink, "stdout", format!("Freecam: {} at {} settings, frame rate cap {}. Results: {}", self.name, label, self.fps_cap, display_path(flight)));
 
         let mut warmup = None;
         let mut wiped = None;
         if !self.skip_warmup {
-            let wipe = freecam::clear_cache(&cache, &cache_root)?;
+            let wipe = freecam::clear_cache(&cache, &self.root.join("cache"))?;
             log(&*self.sink, "stdout", format!("Freecam: cleared this build's freecam shader cache ({} files, {} in use).", wipe.removed, wipe.locked));
             wiped = Some(wipe.locked == 0);
             let mut flown = self.fly(&console, true, flight, &cache, &settings).await?;
@@ -273,7 +280,9 @@ impl Flight {
                 .map(|log| freecam::closest_values(&log)).unwrap_or_default(),
         };
         if !closest.is_empty() {
-            freecam::write_title_settings(&freecam::with_closest(&ini, &closest), self.fps_cap, &flight.join("settings"))
+            let profile = freecam::read_profile_settings(&self.fair_dir)
+                .map_err(|err| format!("The kit's profile settings (storage\\settings\\settings.xml) could not be read: {}", err))?;
+            freecam::write_title_settings(&freecam::with_closest(&ini, &closest), &profile, self.fps_cap, &flight.join("settings"))
                 .map_err(|err| format!("Could not write the console settings: {}", err))?;
             for value in &closest {
                 log(&*self.sink, "stdout", format!("Freecam: this build does not offer {} {}, so the measured flight uses {}, the closest available.", value.key, value.want, value.used));
@@ -706,10 +715,10 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
     let problems = pre_run_findings(&build_exe, &game_exe, family);
     if let Some(stop) = problems.iter().find(|p| matches!(p.level, preflight::Level::Block)) { return Err(stop.message.clone()); }
     for problem in &problems { log(&*sink, "stderr", format!("Note: {}", problem.message)); }
-    let fair_dir = kit_fair_dir(project).ok_or("The Save-Game Kit (kit4) console profiles were not found.")?;
+    let fair_dir = kit_fair_dir(project).ok_or("The Activity Kit's console profiles were not found.")?;
     let switches = fs::read_to_string(fair_dir.join("switches.json")).ok()
         .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-        .ok_or("The Save-Game Kit (kit4) switches.json could not be read.")?;
+        .ok_or("The Activity Kit's switches.json could not be read.")?;
     let prefixes = settings_prefixes(&work, &slug, &build_exe, family);
     if prefixes.is_empty() {
         log(&*sink, "stderr", "Note: Meridian could not find the settings names of this build, so the console settings may not reach it.".into());
@@ -784,7 +793,7 @@ mod tests {
 
     fn flight(dir: &Path, sink: Arc<Heard>, backend: Arc<dyn FlightBackend>) -> Flight {
         let state = AppStateParts::from(&AppState::default());
-        let fair_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kit4/fair");
+        let fair_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/activity-kit/fair");
         Flight { sink, backend, lock: None, record: None, project: json!({}), job_pid: state.job_pid, job_status: state.job_status,
             queue_running: state.queue_running, abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active,
             queue_mode: false, queue_item_id: None, slug: "demo".into(), name: "Demo".into(), build_exe: dir.join("demo.exe"), game_exe: dir.join("game.exe"),
@@ -813,6 +822,16 @@ mod tests {
         }
         assert_eq!(set["DEMO_RESOLUTION"].as_deref(), Some("from-victory"), "the build's own values go last");
         assert_eq!(set["LARP_SHADER_REPLACE"], Some(dir.join("shaders").to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn a_flight_writes_the_titles_profile_settings_with_its_settings() {
+        let dir = build_repairs::ScratchFolder::new("profile-settings").unwrap();
+        let flight = flight(&dir.0, Arc::default(), Arc::new(Pretend { tool: tool(), line: "echo ok" }));
+        let (_, _, settings) = flight.console_files(&Console::S, &dir.0.join("flight")).unwrap();
+        let expected = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/activity-kit/saves/openworld/7952987A/storage/settings/settings.xml")).unwrap();
+        assert_eq!(fs::read_to_string(settings.join("storage").join("settings").join("settings.xml")).unwrap(), expected);
+        assert!(settings.join("settings.ini").is_file());
     }
 
     #[cfg(windows)]

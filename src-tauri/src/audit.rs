@@ -305,6 +305,10 @@ fn value_ok(key: &str, expected: &str, actual: &str, fps_cap: u32) -> bool {
     if expected == actual {
         return true;
     }
+    // The game calls its quality level 4 Custom: a readback may print the name or the number.
+    if matches!(key, "volumetrics_quality" | "water_quality") && expected == "4" && actual.eq_ignore_ascii_case("custom") {
+        return true;
+    }
     let (e, a) = match (parse_num(expected), parse_num(actual)) {
         (Some(e), Some(a)) => (e, a),
         _ => return false,
@@ -1793,7 +1797,7 @@ run complete\n";
 {"pattern":"(fast.?float|half precision)[^=\\n]*\\b(on|live|active)\\b","what":"shader precision lowered"},
 {"pattern":"dropped per frame: (0\\.[1-9]|[1-9][0-9.]*) without a host pipeline","what":"draws dropped while their pipeline is missing"},
 {"pattern":"stream loads refused [1-9][0-9]* for the title's budget","what":"texture streaming held back by a budget"},
-{"pattern":"native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_(NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
+{"pattern":"native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_((HOST_)?NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|\\b([A-Z0-9]+_)?FAST_MATH[ \\t]*=[ \\t]*([1-9]|(all|on|true|yes)\\b)|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
 ]}"#;
 
     fn empty_expect() -> &'static BTreeMap<String, String> {
@@ -2638,20 +2642,22 @@ host device: native 16-bit asked=false\n"
 
     #[test]
     fn the_kits_leave_f16_native_alone_and_keep_fp16_off() {
-        for file in [include_str!("../../assets/kit4/fair/switches.json"), include_str!("../../assets/kit3/fair/switches.json")] {
+        for file in [include_str!("../../assets/activity-kit/fair/switches.json")] {
             let file: Value = serde_json::from_str(file).unwrap();
             let value = |name: &str| file["switches"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["value"].clone();
             assert_eq!(value("F16_NATIVE"), "");
             assert_eq!(value("FP16"), "0");
             assert_eq!(value("NATIVE_FP16"), "0");
             assert_eq!(value("NATIVE_F16"), "0");
-            assert_eq!(file["rules"], "2026-12-23-uniform");
+            assert_eq!(value("HOST_NATIVE_F16"), "0");
+            assert_eq!(value("FAST_MATH"), "0");
+            assert_eq!(file["rules"], "2026-12-24-uniform");
         }
     }
 
     #[test]
     fn the_kits_cuts_files_are_the_tested_ones() {
-        for file in [include_str!("../../assets/kit4/fair/cuts.json"), include_str!("../../assets/kit3/fair/cuts.json")] {
+        for file in [include_str!("../../assets/activity-kit/fair/cuts.json")] {
             let cuts = parse_cuts(&serde_json::from_str(file).unwrap());
             for what in ["shader math", "shader precision"] {
                 let pattern = |cuts: &[Cut]| cuts.iter().find(|cut| cut.what.starts_with(what)).map(|cut| cut.pattern.clone());
@@ -2670,6 +2676,11 @@ host device: native 16-bit asked=false\n"
             ("launch: LARP_FP16=1 LARP_DOF=on\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
             ("launch: LARP_NATIVE_FP16=1\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
             ("launch: LARP_NATIVE_F16=1\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("launch: VICTORYX_HOST_NATIVE_F16=1 VICTORYX_DOF=on\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("launch: LARP_HOST_NATIVE_F16=on\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("launch: LARP_FAST_MATH=1\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("settings in effect: LARP_DOF=on; LARP_FAST_MATH = 1; LARP_FILM_GRAIN=on\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
+            ("FAST_MATH=all for the title shaders\n", "shortcut_or_override: shader math lowered (16-bit / fast options)"),
             ("half precision for the lighting programs is on\n", "shortcut_or_override: shader precision lowered"),
             ("fast float active in the title shaders\n", "shortcut_or_override: shader precision lowered"),
             ("RT_FAST_BUILD active for the city pass\n", "shortcut_or_override: fast (lower quality) ray tracing builds"),
@@ -2682,6 +2693,32 @@ host device: native 16-bit asked=false\n"
             assert_eq!(a.findings[0].what, what);
             assert_eq!(a.parity.status, GateStatus::Fail);
         }
+    }
+
+    #[test]
+    fn switches_that_are_off_are_no_shortcut() {
+        let cuts = kit_cuts();
+        for line in [
+            "launch: LARP_FAST_MATH=0 LARP_FILM_GRAIN=1",
+            "launch: LARP_FAST_MATH= LARP_FILM_GRAIN=1",
+            "launch: LARP_FAST_MATH=off",
+            "launch: VICTORYX_HOST_NATIVE_F16=0 VICTORYX_DOF=1",
+            "launch: LARP_HOST_NATIVE_F16=",
+        ] {
+            let a = audit(&cuts_input(COLD_OK, &format!("{MEASURED_OK}{line}\n"), &cuts));
+            assert!(a.findings.is_empty(), "line was {line:?}, first finding was {:?}", a.findings.first());
+        }
+    }
+
+    #[test]
+    fn custom_is_level_4_for_volumetrics_and_water_only() {
+        for key in ["volumetrics_quality", "water_quality"] {
+            assert!(value_ok(key, "4", "custom", 60));
+            assert!(value_ok(key, "4", "Custom", 60));
+            assert!(!value_ok(key, "4", "ultra", 60));
+            assert!(!value_ok(key, "3", "custom", 60));
+        }
+        assert!(!value_ok("water_lighting_quality", "4", "custom", 60));
     }
 
     #[test]
