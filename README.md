@@ -44,7 +44,7 @@ flowchart TB
   FLIGHT --> BACKEND["flight_backend.rs<br/>meridian-runner or default virage"]
   BACKEND -->|default: virage| VIRAGE["virage.exe<br/>default backend"]
   BACKEND -->|runner| RUNNER["meridian-runner.exe<br/>routes.rs, runner.rs<br/>route recorder / replay"]
-  RUNNER --> GAME["Game process<br/>meridian_runner.dll<br/>camera control<br/>20 s / 10 m world-ready gate"]
+  RUNNER --> GAME["Game process<br/>runner_camera.dll<br/>camera control<br/>20 s / 10 m world-ready gate"]
   RUNNER --> PM["PresentMon 2.6.1<br/>frames.csv<br/>MsBetweenPresents / MsGPUBusy"]
   GAME -->|frames| PM
   PM --> RESULT["result.json"]
@@ -54,13 +54,15 @@ flowchart TB
   CHECK --> UI
 ```
 
-`freecam_run.rs` saves `freecam.json` and `gate_receipt.json` for both backends. The runner starts the game process, loads `meridian_runner.dll`, waits for the 20 s / 10 m world-ready gate and drives the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. The fail-closed checks compare the saved `freecam.json` against `run.json`, so a contaminated zone stays contaminated, and `pick_reported_gpu` names the rendering GPU only when the recorded evidence identifies one adapter.
+VIrage is the default flight program. `meridian-runner` is optional, not published yet and not part of the release ZIP: Meridian looks for it in the folder `runner` beside `Meridian.exe`.
+
+`freecam_run.rs` saves `freecam.json` and `gate_receipt.json` for both backends. The runner starts the game process, loads `runner_camera.dll`, waits for the 20 s / 10 m world-ready gate and drives the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. The fail-closed checks compare the saved `freecam.json` against `run.json`, so a contaminated zone stays contaminated, and `pick_reported_gpu` names the rendering GPU only when the recorded evidence identifies one adapter.
 
 ## Integrity & Parity Verification
 
 The locked v2 gate rubric (G0-G6) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
 
-`meridian-audit.exe` verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
+`meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
 
 ```powershell
 # meridian-runner receipt set
@@ -116,10 +118,10 @@ Meridian clears only the freecam shader cache of that build, flies once to compi
 
 ## Routes
 
-A route is a TOML file that says where the camera flies, how fast, at what time of day and in what weather.
+A route is a file that says where the camera flies, how fast, at what time of day and in what weather.
 
-- **Today** the only route is `virage-reference.toml`, from VIrage by The VIrage Team (GPL-3.0-or-later). It is in `virage/tracks` of the release and includes six files from `virage/tracks/zones`. Every result records its SHA-256, and a flight on another route is not comparable.
-- **Planned:** routes move to `routes/*.toml` in this repository when Meridian gets its own runner. `virage-reference.toml` stays as the compatibility preset, unchanged and with its GPL credit, so old and new results stay comparable. A changed route gets a new file name. The folder does not exist yet.
+- **VIrage** flies `virage-reference.toml`, from VIrage by The VIrage Team (GPL-3.0-or-later). It is in `virage/tracks` of the release and includes six files from `virage/tracks/zones`. Every result records its SHA-256, and a flight on another route is not comparable.
+- **`meridian-runner`** flies JSON routes. They come with the runner in its `routes` folder, or you record them on the **Freecam** page. Recorded routes are saved in `freecam\routes` in your build destination. Meridian compares only flights on the same route, and never a flight of the runner with one of VIrage.
 
 ## Command line
 
