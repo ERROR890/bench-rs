@@ -223,22 +223,29 @@ impl Flight {
         (result, zip)
     }
 
-    async fn fly_console(&self, console: Console, flight: &Path, started_utc: &str) -> Result<(), String> {
-        let label = console.label();
+    /// The build's shader cache, the kit's profile of the console and the title's settings made from it in `flight`.
+    fn console_files(&self, console: &Console, flight: &Path) -> Result<(PathBuf, String, PathBuf), String> {
         fs::create_dir_all(flight).map_err(|err| format!("Could not create {}: {}", display_path(flight), err))?;
-        let cache_root = self.root.join("cache");
-        let cache = cache_root.join(format!("{}-{}", self.slug, console.id()));
+        let cache = self.root.join("cache").join(format!("{}-{}", self.slug, console.id()));
         fs::create_dir_all(&cache).map_err(|err| format!("Could not create {}: {}", display_path(&cache), err))?;
         let ini = self.fair_dir.join("profiles").join(format!("{}.ini", console.id()));
         let ini = fs::read_to_string(&ini).map_err(|err| format!("The kit's console profile {} could not be read: {}", display_path(&ini), err))?;
-        let settings = freecam::write_title_settings(&ini, self.fps_cap, &flight.join("settings"))
+        let profile = freecam::read_profile_settings(&self.fair_dir)
+            .map_err(|err| format!("The kit's profile settings (storage\\settings\\settings.xml) could not be read: {}", err))?;
+        let settings = freecam::write_title_settings(&ini, &profile, self.fps_cap, &flight.join("settings"))
             .map_err(|err| format!("Could not write the console settings: {}", err))?;
+        Ok((cache, ini, settings))
+    }
+
+    async fn fly_console(&self, console: Console, flight: &Path, started_utc: &str) -> Result<(), String> {
+        let label = console.label();
+        let (cache, ini, settings) = self.console_files(&console, flight)?;
         log(&*self.sink, "stdout", format!("Freecam: {} at {} settings, frame rate cap {}. Results: {}", self.name, label, self.fps_cap, display_path(flight)));
 
         let mut warmup = None;
         let mut wiped = None;
         if !self.skip_warmup {
-            let wipe = freecam::clear_cache(&cache, &cache_root)?;
+            let wipe = freecam::clear_cache(&cache, &self.root.join("cache"))?;
             log(&*self.sink, "stdout", format!("Freecam: cleared this build's freecam shader cache ({} files, {} in use).", wipe.removed, wipe.locked));
             wiped = Some(wipe.locked == 0);
             let mut flown = self.fly(&console, true, flight, &cache, &settings).await?;
@@ -273,7 +280,9 @@ impl Flight {
                 .map(|log| freecam::closest_values(&log)).unwrap_or_default(),
         };
         if !closest.is_empty() {
-            freecam::write_title_settings(&freecam::with_closest(&ini, &closest), self.fps_cap, &flight.join("settings"))
+            let profile = freecam::read_profile_settings(&self.fair_dir)
+                .map_err(|err| format!("The kit's profile settings (storage\\settings\\settings.xml) could not be read: {}", err))?;
+            freecam::write_title_settings(&freecam::with_closest(&ini, &closest), &profile, self.fps_cap, &flight.join("settings"))
                 .map_err(|err| format!("Could not write the console settings: {}", err))?;
             for value in &closest {
                 log(&*self.sink, "stdout", format!("Freecam: this build does not offer {} {}, so the measured flight uses {}, the closest available.", value.key, value.want, value.used));
@@ -813,6 +822,16 @@ mod tests {
         }
         assert_eq!(set["DEMO_RESOLUTION"].as_deref(), Some("from-victory"), "the build's own values go last");
         assert_eq!(set["LARP_SHADER_REPLACE"], Some(dir.join("shaders").to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn a_flight_writes_the_titles_profile_settings_with_its_settings() {
+        let dir = build_repairs::ScratchFolder::new("profile-settings").unwrap();
+        let flight = flight(&dir.0, Arc::default(), Arc::new(Pretend { tool: tool(), line: "echo ok" }));
+        let (_, _, settings) = flight.console_files(&Console::S, &dir.0.join("flight")).unwrap();
+        let expected = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kit4/saves/openworld/7952987A/storage/settings/settings.xml")).unwrap();
+        assert_eq!(fs::read_to_string(settings.join("storage").join("settings").join("settings.xml")).unwrap(), expected);
+        assert!(settings.join("settings.ini").is_file());
     }
 
     #[cfg(windows)]
