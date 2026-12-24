@@ -62,7 +62,7 @@ impl FlightBackend for Virage {
         let run = freecam::find_run(runs_dir)?;
         let log = audit::read_log_tail(&run.join("victory.log"), freecam_run::LOG_TAIL_BYTES).unwrap_or_default();
         let mut report = freecam::read_report(&run)?;
-        // Code 3 is VIrage's "contaminated", which read_report takes back when only Windows Defender caused it.
+        // Code 3 is VIrage's "contaminated"; fail-closed, read_report never takes it back, Defender or not.
         if exit == 3 && report.complete() { exit_note = None; }
         if report.explained() { exit_note = None; }
         if exit_note.is_some() && exit == 14 && freecam::never_counted(&run) {
