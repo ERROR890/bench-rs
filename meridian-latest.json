@@ -1,11 +1,11 @@
 {
-  "version": "0.3.0-rc1.1",
-  "notes": "Meridian 0.3.0-rc1.1",
-  "pub_date": "2026-12-24T16:47:06Z",
+  "version": "0.3.0-rc2",
+  "notes": "Meridian 0.3.0-rc2",
+  "pub_date": "2026-12-24T17:59:46Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbElrR3Z0bUlDeEdMaWRRK2xiVmhlRDNza2dQdklEUmV4bWZMUmZOc0taaWxneFFJc0lXdDVsakxMcFZRakFRUnZJS2dFSTZsQWZYcklLQlJaTVE4N3dzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTMwODI2CWZpbGU6TWVyaWRpYW4tMC4zLjAtcmMxLjEtdXBkYXRlLXdpbi14NjQuemlwCXZlcnNpb246MC4zLjAtcmMxLjEKb01tRnNFNE0rZkZwdWxnTlNrR1BqdjB1MVl5WnBqYzd1VXhSM3NxdkVrQjEvVHdzL2FLcVY0VEQrcTNqVFJNYUVHdmREVHY2T3lKeXU4d2xUbHFzQmc9PQo=",
-      "url": "https://github.com/ERROR890/meridian/releases/download/v0.3.0-rc1.1/Meridian-0.3.0-rc1.1-update-win-x64.zip"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbENWNjB6RXRzbXdXYit0UWVTdUhzcUdFVkk3OEFTUDlzSEM3cHpKaloxdXBzcDVoS21oU3ZUSGdaMjNYUk91RSt6V2ttVkg3N3F1dHpMdTI2ZW5xTmdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTM1MTg1CWZpbGU6TWVyaWRpYW4tMC4zLjAtcmMyLXVwZGF0ZS13aW4teDY0LnppcAl2ZXJzaW9uOjAuMy4wLXJjMgpQSEF6RnQ0QzNqcWU3TGdYNUt5VFVmeGxEMkJKQUxWN0FvMk1rZ2hGYkRGWlRLN3htUmwrUDZiZlVENEZGbTlKN1FpMVNwUVlva2VmZFJCa211QU1Cdz09Cg==",
+      "url": "https://github.com/ERROR890/meridian/releases/download/v0.3.0-rc2/Meridian-0.3.0-rc2-update-win-x64.zip"
     }
   }
 }
