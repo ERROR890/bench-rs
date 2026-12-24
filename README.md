@@ -1,4 +1,17 @@
-<p align="center"><img src="docs/meridian-banner.svg" alt="Meridian" width="100%"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img src="docs/assets/banner-light.svg" alt="meridian - Clean-room benchmarking suite in Rust" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-0f766e?style=flat-square"></a>
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-334155?style=flat-square">
+  <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-334155?style=flat-square">
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-334155?style=flat-square">
+</p>
 
 **Uniform benchmarking & parity verification.**
 
@@ -22,6 +35,26 @@ Meridian runs on Windows and has two kits. They keep separate results and never 
 2. Extract the archive and start `Meridian.exe`. The Save-Game Kit also needs the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
 3. Add or select a build in **Benchmarks**, then click **Run Selected**.
 4. Inspect completed results and gate/parity warnings in **Results** and **Gates & Logs**.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  UI["Meridian UI<br/>ui/app.js (Tauri)"] -->|Tauri commands and events| FLIGHT["freecam_run.rs<br/>flight setup, lock, watchdog"]
+  FLIGHT --> BACKEND["flight_backend.rs<br/>meridian-runner or default virage"]
+  BACKEND -->|default: virage| VIRAGE["virage.exe<br/>default backend"]
+  BACKEND -->|runner| RUNNER["meridian-runner.exe<br/>routes.rs, runner.rs<br/>route recorder / replay"]
+  RUNNER --> GAME["Game process<br/>meridian_runner.dll<br/>camera control<br/>20 s / 10 m world-ready gate"]
+  RUNNER --> PM["PresentMon 2.6.1<br/>frames.csv<br/>MsBetweenPresents / MsGPUBusy"]
+  GAME -->|frames| PM
+  PM --> RESULT["result.json"]
+  RUNNER --> RESULT
+  VIRAGE --> CHECK["Fail-closed verdict checks<br/>freecam.json vs run.json<br/>rendering GPU match via pick_reported_gpu"]
+  RESULT --> CHECK
+  CHECK --> UI
+```
+
+`freecam_run.rs` saves `freecam.json` and `gate_receipt.json` for both backends. The runner starts the game process, loads `meridian_runner.dll`, waits for the 20 s / 10 m world-ready gate and drives the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. The fail-closed checks compare the saved `freecam.json` against `run.json`, so a contaminated zone stays contaminated, and `pick_reported_gpu` names the rendering GPU only when the recorded evidence identifies one adapter.
 
 ## The uniform rules
 
