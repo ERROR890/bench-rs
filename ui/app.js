@@ -2466,7 +2466,10 @@
     const usingLive = Boolean(liveGates && Object.keys(liveGates).length);
     const receipt = usingLive ? { gates: liveGates } : (data.gateReceipt || {});
     const gates = receipt.gates || {};
-    const overall = usingLive ? (liveGate.overall || "") : (data.gateOverall || "");
+    const held = usingLive ? liveGate.consoleValuesHeld : data.consoleValuesHeld;
+    const verdict = usingLive ? (liveGate.overall || "") : (data.gateOverall || "");
+    // The backend settles this already. A PASS never stands next to console values that did not hold.
+    const overall = held === false && badgeClass(verdict) === "pass" ? "HOLD" : verdict;
     const runStatus = usingLive ? (liveGate.runStatus || "") : "";
     const gateLabel = usingLive ? (liveGate.label || "No benchmark results yet") : (data.latestLabel || "No benchmark results yet");
     const defs = [
@@ -2496,7 +2499,6 @@
         <td class="reason-cell" title="${esc(row.reason)}">${esc(row.reason || "-")}</td>
         <td><button class="btn btn-sm" data-failed-open="${esc(row.name)}">Open Log Folder</button></td>
       </tr>`).join("") : `<tr><td colspan="6" class="empty-state">No quarantined failed runs found.</td></tr>`;
-    const held = usingLive ? liveGate.consoleValuesHeld : data.consoleValuesHeld;
     return `<div class="view">
       <div class="glass-card">
         <div class="section-head" style="justify-content:space-between;">

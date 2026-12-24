@@ -2515,6 +2515,7 @@ fn finish_result_data(data: &mut ResultZip, discovered: Vec<PassData>) {
         data.pass_name.clear();
         if !data.run.is_null() { data.summary = data.run.clone(); }
     }
+    receipt::apply_parity(&mut data.gate, &data.fair);
 }
 
 fn read_result_zip(path: &Path) -> Option<ResultZip> {
@@ -2847,7 +2848,7 @@ fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
             "G3": gate_status("G3"),
             "G4": gate_status("G4"),
             "Item 5": gate_status("Item5"),
-            "consoleValuesHeld": data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool()),
+            "consoleValuesHeld": receipt::console_values_held(&data.gate, &data.fair),
         },
     });
     if let Some(obj) = screen.as_object_mut() {
@@ -2960,7 +2961,7 @@ fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value
         "gateReceipt": if data.gate.is_null() { json!({}) } else { data.gate.clone() },
         "fair": if data.fair.is_null() { json!({}) } else { data.fair.clone() },
         "gateOverall": json_text(data.gate.get("overall")),
-        "consoleValuesHeld": data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool()),
+        "consoleValuesHeld": receipt::console_values_held(&data.gate, &data.fair),
         "history": history,
         "watchdog": data.watchdog,
     });
@@ -3065,7 +3066,7 @@ fn results_data(project: &Value) -> Value {
         let ram = summary.get("ram_ws_peak_mb").cloned().unwrap_or(Value::Null);
         let crashed = summary.get("crashed").and_then(|v| v.as_bool()).unwrap_or(false);
         let gate_overall = data.gate.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let held = data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool());
+        let held = receipt::console_values_held(&data.gate, &data.fair);
         // The file's own retry metadata wins; a Standard Kit heap retry Meridian recorded in
         // the project state fills the fields the results files never carry.
         let mut retry = data.retry_metadata();
@@ -3104,9 +3105,12 @@ fn results_data(project: &Value) -> Value {
                 latest_screen = display_results_screen(&data, &stem, &profile);
                 screen_label = label;
             }
-            if !data.gate.is_null() { latest_gate = data.gate; }
-            if !data.fair.is_null() { latest_fair = data.fair; }
-            if held.is_some() { latest_held = held; }
+            // The verdict and the fair check always come from the same run.
+            if !data.gate.is_null() || !data.fair.is_null() {
+                latest_gate = data.gate;
+                latest_fair = data.fair;
+                latest_held = held;
+            }
             latest_gates = latest_gate.get("gates").cloned().unwrap_or(json!({}));
         }
     }
@@ -3261,15 +3265,17 @@ fn latest_live_gate(project: &Value) -> Value {
             let dir = entry.path();
             if !dir.is_dir() { continue; }
             let receipt_path = dir.join("gate_receipt.json");
-            let Some(receipt) = fs::read_to_string(&receipt_path).ok()
+            let Some(mut receipt) = fs::read_to_string(&receipt_path).ok()
                 .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok()) else { continue; };
             let mtime = fs::metadata(&receipt_path).and_then(|m| m.modified())
                 .or_else(|_| dir.metadata().and_then(|m| m.modified()))
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             let run_dir = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            let held = fs::read_to_string(dir.join("fair.json")).ok()
+            let fair = fs::read_to_string(dir.join("fair.json")).ok()
                 .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
-                .and_then(|f| f.get("consoleValuesHeld").and_then(|v| v.as_bool()));
+                .unwrap_or(Value::Null);
+            receipt::apply_parity(&mut receipt, &fair);
+            let held = receipt::console_values_held(&receipt, &fair);
             let generated = receipt.get("generatedUtc").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let run_status = receipt.get("runStatus").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let overall = receipt.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -7611,6 +7617,29 @@ mod tests {
         assert_eq!(run["hasSummary"], json!(true));
         assert_eq!(run["avgFps"], json!(55.0));
         assert_eq!(run["screen"]["results"]["Average FPS"], json!(55.0));
+
+        // An old kit's PASS next to console values that did not hold: no place may show it as a PASS.
+        let wrong = dir.join("old-kit-sx");
+        fs::create_dir_all(&wrong).expect("create results folder");
+        fs::write(wrong.join("gate_receipt.json"), json!({"overall": "PASS", "runStatus": "COMPLETED", "gates": {"G1": {"status": "PASS"}}}).to_string()).expect("write receipt");
+        fs::write(wrong.join("fair.json"), json!({"consoleValuesHeld": false, "findings": [
+            {"pass": "city", "kind": "console values not held", "wrong": {"async_compute_enabled": "want on, got off"}}]}).to_string()).expect("write fair check");
+        fs::write(wrong.join("city.json"), json!({"reached_world": true, "crashed": false, "avg_fps": 55.0}).to_string()).expect("write pass summary");
+        let results = results_data(&json!({"imports": [wrong.to_string_lossy()]}));
+        let run = &results["runs"][0];
+        for verdict in [&results["gateOverall"], &results["history"][0]["gateOverall"], &run["gateOverall"], &run["gateReceipt"]["overall"]] {
+            assert_eq!(verdict, "REJECT");
+        }
+        assert_eq!((&results["consoleValuesHeld"], &results["gates"]["Parity"]["status"]), (&json!(false), &json!("FAIL")));
+        assert_eq!(run["outcome"]["code"], "warnings");
+        assert!(run["outcome"]["reason"].as_str().unwrap().contains("async_compute_enabled (want on, got off)"), "{}", run["outcome"]);
+
+        // The fair check of one run is never shown next to the verdict of another one.
+        let clean = dir.join("clean-ss");
+        fs::create_dir_all(&clean).expect("create results folder");
+        fs::write(clean.join("gate_receipt.json"), json!({"overall": "PASS", "gates": {"G1": {"status": "PASS"}}}).to_string()).expect("write receipt");
+        let results = results_data(&json!({"imports": [wrong.to_string_lossy(), clean.to_string_lossy()]}));
+        assert_eq!((&results["gateOverall"], &results["consoleValuesHeld"], &results["fair"]), (&json!("PASS"), &Value::Null, &Value::Null));
 
         // A folder with nothing readable still shows up as a visible warning entry.
         let empty = dir.join("empty-results");

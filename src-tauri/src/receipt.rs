@@ -66,9 +66,11 @@ pub fn read_gate_receipt(path: &Path) -> Option<ReceiptSummary> {
 /// Same as `read_gate_receipt`, for a receipt already parsed as JSON
 /// (for example read straight out of a result zip).
 pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
+    let mut value = value.clone();
+    apply_parity(&mut value, &serde_json::Value::Null);
     let obj = value.as_object()?;
 
-    let mut overall = obj
+    let overall = obj
         .get("overall")
         .and_then(|v| v.as_str())
         .and_then(Verdict::parse);
@@ -101,13 +103,6 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
         }
     }
 
-    // A kit from before 23 Dec 2026 can say PASS next to a shortcut or a wrong console value it found itself.
-    let problems = parity_problems(&value["parity"]);
-    if overall == Some(Verdict::Pass) && !problems.is_empty() {
-        overall = Some(Verdict::Reject);
-        reasons.extend(short_detail(&problems.join("; ")).map(|detail| format!("Parity: FAIL {detail}")));
-    }
-
     Some(ReceiptSummary {
         overall,
         reasons,
@@ -115,21 +110,66 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
     })
 }
 
-/// What a kit's own fair check found that rules out publishing.
-fn parity_problems(parity: &serde_json::Value) -> Vec<String> {
-    let mut problems: Vec<String> = parity["findings"].as_array().into_iter().flatten()
-        .filter_map(|finding| {
-            let kind = finding["kind"].as_str()?;
-            ["shortcut active", "console values not held", "black picture"].contains(&kind).then(|| {
-                let what = finding["what"].as_str().map(|what| format!(": {what}")).unwrap_or_default();
-                format!("{kind} [{}]{what}", finding["pass"].as_str().unwrap_or("?"))
-            })
-        })
-        .collect();
-    if problems.is_empty() && parity["consoleValuesHeld"] == false {
-        problems.push("console values not held".to_string());
+/// If the console's values held, from the receipt and the run's `fair.json`. One `false` is enough.
+pub fn console_values_held(receipt: &serde_json::Value, fair: &serde_json::Value) -> Option<bool> {
+    let said = [&fair["consoleValuesHeld"], &receipt["parity"]["consoleValuesHeld"]];
+    said.iter().filter_map(|held| held.as_bool()).reduce(|a, b| a && b)
+}
+
+/// Makes the verdict of a kit receipt agree with the fair check of its run. A kit from before 23 Dec 2026 has no
+/// `Parity` gate and can say PASS next to a shortcut or a wrong console value it found itself. The gate is added
+/// here by the rules of `run_bench.ps1`: a finding is a FAIL, values that are only not confirmed are a HOLD.
+/// The file itself does not change. A second call changes nothing.
+pub fn apply_parity(receipt: &mut serde_json::Value, fair: &serde_json::Value) {
+    if !receipt.is_object() {
+        return;
     }
-    problems
+    let mut problems = parity_problems(&receipt["parity"]);
+    if problems.is_empty() {
+        problems = parity_problems(fair);
+    }
+    let (status, verdict, detail) = if !problems.is_empty() {
+        ("FAIL", Verdict::Reject, problems.join("; "))
+    } else if console_values_held(receipt, fair) == Some(false) {
+        ("HOLD", Verdict::Hold, "console values not confirmed".to_string())
+    } else {
+        return;
+    };
+    let known = receipt["gates"]["Parity"]["status"].as_str().is_some_and(|status| !status.trim().eq_ignore_ascii_case("PASS"));
+    if !known {
+        if !receipt["gates"].is_object() {
+            receipt["gates"] = serde_json::json!({});
+        }
+        receipt["gates"]["Parity"] = serde_json::json!({"status": status, "detail": detail});
+    }
+    let overall = receipt["overall"].as_str().and_then(Verdict::parse);
+    if overall == Some(Verdict::Pass) || (overall == Some(Verdict::Hold) && verdict == Verdict::Reject) {
+        receipt["overall"] = serde_json::json!(verdict);
+    }
+}
+
+/// What a kit's own fair check found that rules out publishing, each finding once with the passes it was in.
+fn parity_problems(parity: &serde_json::Value) -> Vec<String> {
+    let mut problems: Vec<(String, Vec<&str>)> = Vec::new();
+    for finding in parity["findings"].as_array().into_iter().flatten() {
+        let Some(kind) = finding["kind"].as_str() else { continue };
+        if !["shortcut active", "console values not held", "black picture"].contains(&kind) {
+            continue;
+        }
+        let wrong = finding["wrong"].as_object().map(|wrong| {
+            wrong.iter().map(|(key, value)| format!("{key} ({})", value.as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ")
+        });
+        let what = match finding["what"].as_str().map(str::to_string).or(wrong) {
+            Some(what) => format!("{kind}: {what}"),
+            None => kind.to_string(),
+        };
+        let pass = finding["pass"].as_str().unwrap_or("?");
+        match problems.iter_mut().find(|(known, _)| *known == what) {
+            Some((_, passes)) => passes.push(pass),
+            None => problems.push((what, vec![pass])),
+        }
+    }
+    problems.into_iter().map(|(what, passes)| format!("{what} [{}]", passes.join(", "))).collect()
 }
 
 /// Streaming SHA-256 of a file, lowercase hex.
@@ -480,12 +520,52 @@ mod tests {
         for parity in [
             serde_json::json!({"consoleValuesHeld": true, "findings": [{"pass": "city", "kind": "shortcut active", "what": "texture levels capped"}]}),
             serde_json::json!({"consoleValuesHeld": false, "findings": [{"pass": "city", "kind": "console values not held"}]}),
-            serde_json::json!({"consoleValuesHeld": false, "findings": []}),
         ] {
             let read = receipt(parity);
             assert_eq!(read.overall, Some(Verdict::Reject));
             assert_eq!(read.reasons.len(), 1, "{:?}", read.reasons);
         }
+        for parity in [
+            serde_json::json!({"consoleValuesHeld": false, "findings": []}),
+            serde_json::json!({"consoleValuesHeld": false, "findings": [{"pass": "city", "kind": "no read-back"}]}),
+        ] {
+            let read = receipt(parity);
+            assert_eq!(read.overall, Some(Verdict::Hold), "not confirmed is not the same as wrong");
+            assert_eq!(read.reasons, ["Parity: HOLD console values not confirmed"]);
+        }
+    }
+
+    #[test]
+    fn the_verdict_agrees_with_the_fair_check_of_the_run() {
+        let wrong = |pass: &str| serde_json::json!({"pass": pass, "kind": "console values not held", "wrong": {"async_compute_enabled": "want on, got off"}});
+        let fair = serde_json::json!({"consoleValuesHeld": false, "findings": [
+            wrong("city"), {"pass": "city", "kind": "not in read-back", "keys": ["x"]}, wrong("prologue")]});
+        let passed = serde_json::json!({"overall": "PASS", "gates": {"G1": {"status": "PASS"}}});
+
+        // The finding is only in fair.json: the receipt of an old kit has no word about it.
+        let mut receipt = passed.clone();
+        apply_parity(&mut receipt, &fair);
+        assert_eq!(receipt["overall"], "REJECT");
+        assert_eq!(receipt["gates"]["Parity"]["status"], "FAIL");
+        assert_eq!(receipt["gates"]["Parity"]["detail"], "console values not held: async_compute_enabled (want on, got off) [city, prologue]");
+        let once = receipt.clone();
+        apply_parity(&mut receipt, &fair);
+        assert_eq!(receipt, once);
+
+        // The kit's own words stay, and a HOLD does not hide a failure.
+        let mut receipt = serde_json::json!({"overall": "HOLD", "gates": {"Parity": {"status": "FAIL", "detail": "by the kit"}}});
+        apply_parity(&mut receipt, &fair);
+        assert_eq!((&receipt["overall"], &receipt["gates"]["Parity"]["detail"]), (&serde_json::json!("REJECT"), &serde_json::json!("by the kit")));
+
+        // Nothing wrong, nothing known, no receipt: no change.
+        for fair in [serde_json::json!({"consoleValuesHeld": true, "findings": []}), serde_json::Value::Null] {
+            let mut receipt = passed.clone();
+            apply_parity(&mut receipt, &fair);
+            assert_eq!(receipt, passed);
+        }
+        let mut none = serde_json::Value::Null;
+        apply_parity(&mut none, &fair);
+        assert!(none.is_null());
     }
 
     #[test]
