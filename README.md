@@ -61,7 +61,7 @@ Every flight also gets a results ZIP in `freecam\zips` in your build destination
 
 Freecam can only measure builds that show their frames through DirectX. For a Vulkan build, such as qfv, Meridian says so and does not start the flight. Use Save-Game Kit (kit4) for it.
 
-VIrage flags a flight when other programs load the PC too much. Essential Windows background services such as Windows Defender do not count as background load in Meridian, so VIrage's own `run.json` can still say `contaminated` for a flight that Meridian shows as complete.
+VIrage flags a flight when other programs load the PC too much. Meridian is fail-closed here: if VIrage's `run.json` marks any zone `contaminated`, the flight is `contaminated` in Meridian too, never complete. Windows Defender samples inside a contaminated zone are still counted and reported (`defender_samples`), but they never upgrade the verdict.
 
 Meridian clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results, logs and the check of the log are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
 

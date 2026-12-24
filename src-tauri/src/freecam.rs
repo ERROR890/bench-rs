@@ -745,7 +745,8 @@ pub struct Report {
     pub froze: bool,
 }
 
-/// Windows Defender is an essential Windows service that runs on every PC, so its CPU load is not held against a flight.
+/// Windows Defender is an essential Windows service that runs on every PC. Its samples are counted for
+/// the report, but fail-closed they never upgrade a contaminated verdict.
 const DEFENDER: &[&str] = &["MsMpEng", "MpDefenderCoreService", "NisSrv", "MpCmdRun"];
 
 /// Whether one line of load.jsonl is within the limits once Defender's share is taken out.
@@ -805,14 +806,16 @@ fn disturbance_texts(entry: &Value, marked: bool) -> Vec<String> {
     }).collect()
 }
 
-/// Marks the contaminated zones complete in which only Defender was over the limit, and returns how many
-/// samples that were. A zone with any other cause, or without a sample that explains it, stays as it is.
+/// Counts the samples in the contaminated zones that only Defender caused. Counting is all it does:
+/// the verdict stays fail-closed, so a zone VIrage marked contaminated in run.json stays contaminated
+/// in freecam.json too, Defender or not. A zone with any other cause, or without a sample that
+/// explains it, contributes nothing.
 /// In Meridian's version of VIrage (`sustained_seconds` in the limits) the rest may still be over for a short time.
-fn forgive_defender(run_dir: &Path, run: &Value, passes: &mut [Pass], processors: f64) -> usize {
+fn count_defender_samples(run_dir: &Path, run: &Value, passes: &[Pass], processors: f64) -> usize {
     let Ok(text) = fs::read_to_string(run_dir.join("load.jsonl")) else { return 0 };
     let samples: Vec<Value> = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).collect();
     let sustained = run["limits"]["sustained_seconds"].as_f64();
-    let mut forgiven = 0;
+    let mut counted = 0;
     for (entry, pass) in run["passes"].as_array().into_iter().flatten().zip(passes) {
         let (Some(begin), Some(end)) = (entry["capture_start_qpc_ns"].as_i64(), entry["capture_end_qpc_ns"].as_i64()) else { continue };
         let other_cause = entry["disturbances"].as_array().into_iter().flatten()
@@ -830,11 +833,10 @@ fn forgive_defender(run_dir: &Path, run: &Value, passes: &mut [Pass], processors
             None => rest.iter().all(|(_, over)| !over),
         };
         if defender > 0 && quiet {
-            pass.status = "complete".to_string();
-            forgiven += defender;
+            counted += defender;
         }
     }
-    forgiven
+    counted
 }
 
 /// The one child folder of `runs_dir` that holds a run.json. No such folder or
@@ -874,7 +876,7 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
     if !run.is_object() {
         return Err(format!("The report in {} is not a JSON object", json_path.display()));
     }
-    let mut status = match run.get("status").and_then(Value::as_str) {
+    let status = match run.get("status").and_then(Value::as_str) {
         Some(status) => norm_status(status),
         None => return Err(format!("The report in {} has no status", json_path.display())),
     };
@@ -946,10 +948,9 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
         }
     }
     let processors = std::thread::available_parallelism().map_or(1, usize::from) as f64;
-    let defender_samples = forgive_defender(run_dir, &run, &mut passes, processors);
-    if defender_samples > 0 && status == "contaminated" && passes.iter().all(|pass| pass.status == "complete") {
-        status = "complete".to_string();
-    }
+    // Fail-closed: run.json's verdict stands. Defender-only samples are counted for information,
+    // but they never turn a contaminated run (or zone) into a complete one.
+    let defender_samples = count_defender_samples(run_dir, &run, &passes, processors);
     let virage_version = run["build"]["virage_version"].as_str().map(str::to_string);
     let reason = if status == "contaminated" && reason.is_none() {
         let zones: Vec<String> = run["passes"].as_array().into_iter().flatten().zip(&passes)
@@ -1360,16 +1361,36 @@ fn refresh_flight(dir: &Path, flight: &mut Value) {
             flight["note"] = Value::Null;
         }
     }
+    // Fail-closed cross-check, for flights an older Meridian saved as complete (it forgave
+    // Defender-only load): if run.json flags any pass of a part contaminated while freecam.json
+    // calls that part -- or, for the measured part, the flight -- complete, the verdict is
+    // contaminated, never complete.
     for part in ["warmup", "measured"] {
-        let flagged = flight[part]["passes"].as_array().is_some_and(|passes| passes.iter().any(|pass| pass["status"] == "contaminated"));
-        if !flagged || flight[part]["defender_samples"].is_u64() { continue; }
-        let Some(report) = find_run(&dir.join(part)).ok().and_then(|run| read_report(&run).ok()).filter(|report| report.defender_samples > 0) else { continue };
-        flight[part] = report_json(&report);
-        if part == "measured" && report.complete() {
-            flight["status"] = json!(report.status);
-            flight["complete"] = json!(true);
-            flight["comparable"] = json!(flight["reference_track"] == true && substitute_reason(flight).is_none());
-            flight["note"] = Value::Null;
+        let claims_complete = flight[part]["complete"] == true
+            || flight[part]["status"] == "complete"
+            || (part == "measured" && flight["complete"] == true);
+        if !claims_complete { continue; }
+        let Ok(run_dir) = find_run(&dir.join(part)) else { continue };
+        let Some(run): Option<Value> = fs::read_to_string(run_dir.join("run.json")).ok()
+            .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()) else { continue };
+        let flagged: Vec<usize> = run["passes"].as_array().into_iter().flatten().enumerate()
+            .filter(|(_, pass)| pass["status"].as_str().is_some_and(|status| norm_status(status) == "contaminated"))
+            .map(|(index, _)| index).collect();
+        if flagged.is_empty() { continue; }
+        let report = &mut flight[part];
+        report["status"] = json!("contaminated");
+        report["complete"] = json!(false);
+        report["contaminated"] = json!(true);
+        if let Some(passes) = report["passes"].as_array_mut() {
+            for index in &flagged {
+                if let Some(pass) = passes.get_mut(*index) { pass["status"] = json!("contaminated"); }
+            }
+            report["zones_complete"] = json!(passes.iter().filter(|pass| pass["status"] == "complete").count());
+        }
+        if part == "measured" {
+            flight["status"] = json!("contaminated");
+            flight["complete"] = json!(false);
+            flight["comparable"] = json!(false);
         }
     }
     for part in ["warmup", "measured"] {
@@ -2455,9 +2476,11 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         // Defender for 6 s, and another program over the limit for 3 s of it.
         let mixed = [(10.0, 5.0, 0.0), (11.5, 40.0, 30.0), (13.0, 60.0, 30.0), (14.5, 60.0, 30.0), (16.0, 40.0, 30.0), (17.5, 5.0, 0.0)];
         let report = marked_run(&guard, "mixed", load(6.0), &mixed);
-        assert!(report.complete(), "{report:?}");
+        // Fail-closed: Defender samples are counted, but never upgrade the verdict.
+        assert!(!report.complete(), "{report:?}");
+        assert_eq!(report.status, "contaminated");
         assert_eq!(report.defender_samples, 2);
-        assert_eq!(report.reason, None);
+        assert_eq!(report.reason.as_deref(), Some("All zones flew, but not all of them count. Zone 2: other programs loaded the PC for 6.0 s."));
         // The other program alone lasts 6 s.
         let other: Vec<_> = mixed.iter().map(|(at, cpu, defender)| (*at, if *cpu > 25.0 { 60.0 } else { *cpu }, *defender)).collect();
         let report = marked_run(&guard, "other", load(6.0), &other);
@@ -2489,7 +2512,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
     }
 
     #[test]
-    fn defender_load_is_not_held_against_a_flight() {
+    fn defender_load_is_counted_but_still_contaminates() {
         let guard = TempDir::new("defender");
         let processors = std::thread::available_parallelism().map_or(1, usize::from) as f64;
         let mut run = complete_run_json();
@@ -2509,9 +2532,11 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             read_report(&dir).unwrap()
         };
         let clean = read("defender", &[sample(210, "MsMpEng", 0), sample(220, "MsMpEng#1", 5), sample(195, "chrome", 0)]);
-        assert!(clean.complete(), "a sample between two zones does not count");
+        // Fail-closed: even Defender-only load leaves the flight contaminated; the samples are only counted.
+        assert!(!clean.complete(), "a sample between two zones does not count towards the samples");
+        assert_eq!(clean.status, "contaminated");
         assert_eq!(clean.defender_samples, 2);
-        assert_eq!(report_json(&clean)["contaminated"], false);
+        assert_eq!(report_json(&clean)["contaminated"], true);
         for (tag, load) in [
             ("other", vec![sample(210, "MsMpEng", 0), sample(220, "chrome", 0)]),
             ("gpu", vec![sample(210, "MsMpEng", 25)]),
@@ -2521,31 +2546,54 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             assert_eq!((report.status.as_str(), report.passes[2].status.as_str(), report.defender_samples), ("contaminated", "contaminated", 0), "{tag}");
         }
 
-        // A flight that an older Meridian saved as contaminated.
+        // A flight that an older Meridian saved as contaminated stays contaminated, Defender or not.
         let dir = write_run(&guard, "old/measured/run", &run);
         fs::write(dir.join("load.jsonl"), sample(210, "MsMpEng", 0)).unwrap();
         let mut flight = json!({"status": "contaminated", "complete": false, "comparable": false, "reference_track": true, "note": "x",
             "measured": {"status": "contaminated", "passes": [{"status": "contaminated"}]}});
         refresh_flight(&guard.path().join("old"), &mut flight);
-        assert_eq!((&flight["complete"], &flight["comparable"], &flight["status"]), (&json!(true), &json!(true), &json!("complete")));
-        assert!(flight["note"].is_null());
+        assert_eq!((&flight["complete"], &flight["comparable"], &flight["status"]), (&json!(false), &json!(false), &json!("contaminated")));
+        assert_eq!(flight["note"], "x");
 
-        // The same with a substitute value: complete, but not comparable.
+        // A substitute value is still not comparable, and still not complete.
         flight["measured"] = json!({"status": "contaminated", "passes": [{"status": "contaminated"}]});
         flight["closest_values"] = json!([{"key": "grass_lod", "want": "0.8", "used": "0.75"}]);
         refresh_flight(&guard.path().join("old"), &mut flight);
-        assert_eq!((&flight["complete"], &flight["comparable"]), (&json!(true), &json!(false)));
+        assert_eq!((&flight["complete"], &flight["comparable"]), (&json!(false), &json!(false)));
         assert!(substitute_reason(&flight).unwrap().contains("grass_lod 0.75 instead of 0.8"));
         flight["closest_values"] = json!([]);
         assert!(substitute_reason(&flight).is_none());
 
-        // One that failed in a later zone still gets its earlier zone back, and stays failed.
+        // One that failed in a later zone does not get its earlier contaminated zone back either.
         run["status"] = json!("failed");
         run["passes"][5]["status"] = json!("failed");
         fs::write(dir.join("run.json"), run.to_string()).unwrap();
-        let mut flight = json!({"status": "failed", "complete": false, "note": "x", "measured": {"status": "failed", "passes": [{"status": "contaminated"}]}});
+        let mut flight = json!({"status": "failed", "complete": false, "note": "x", "measured": {"status": "failed", "passes": [
+            {"status": "complete"}, {"status": "complete"}, {"status": "contaminated"},
+            {"status": "complete"}, {"status": "complete"}, {"status": "failed"}]}});
         refresh_flight(&guard.path().join("old"), &mut flight);
-        assert_eq!((&flight["measured"]["passes"][2]["status"], &flight["complete"], &flight["note"]), (&json!("complete"), &json!(false), &json!("x")));
+        assert_eq!((&flight["measured"]["passes"][2]["status"], &flight["complete"], &flight["note"]), (&json!("contaminated"), &json!(false), &json!("x")));
+    }
+
+    #[test]
+    fn a_saved_complete_flight_is_failed_closed_when_run_json_marks_a_zone() {
+        let guard = TempDir::new("failclosed");
+        let mut run = complete_run_json();
+        run["status"] = json!("contaminated");
+        run["passes"][1]["status"] = json!("contaminated");
+        write_run(&guard, "closed/measured/run", &run);
+        // An older Meridian forgave Defender-only load and saved this flight as complete.
+        let mut flight = json!({"status": "complete", "complete": true, "comparable": true, "reference_track": true,
+            "measured": {"status": "complete", "complete": true, "passes": [
+                {"status": "complete"}, {"status": "complete"}, {"status": "complete"},
+                {"status": "complete"}, {"status": "complete"}, {"status": "complete"}]}});
+        refresh_flight(&guard.path().join("closed"), &mut flight);
+        assert_eq!(flight["measured"]["status"], "contaminated");
+        assert_eq!(flight["measured"]["complete"], false);
+        assert_eq!(flight["measured"]["contaminated"], true);
+        assert_eq!(flight["measured"]["passes"][1]["status"], "contaminated");
+        assert_eq!(flight["measured"]["zones_complete"], 5);
+        assert_eq!((&flight["status"], &flight["complete"], &flight["comparable"]), (&json!("contaminated"), &json!(false), &json!(false)), "{flight}");
     }
 
     fn failed_run_json(exit_code: Value) -> Value {
