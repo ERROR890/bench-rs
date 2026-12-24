@@ -100,7 +100,7 @@ mod tests {
     use super::*;
 
     fn bundled_setup() -> String {
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/kit4/scripts/setup.ps1")).unwrap()
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/activity-kit/scripts/setup.ps1")).unwrap()
     }
 
     #[test]

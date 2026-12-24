@@ -1,6 +1,6 @@
 """Packs Meridian. Standard library only.
 
-  python tools/package.py kits                    rebuild the kit zips compiled into the exe
+  python tools/package.py kit                     rebuild the kit zip compiled into the exe
   python tools/package.py release <exe> <outdir>  build the download and the update zip and print their SHA-256
   python tools/package.py internal <exe> <commit>
                                                   build a tester zip in artifacts/, not for publishing
@@ -34,7 +34,7 @@ import zipfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 ASSETS = REPO / "assets"
-KITS = {"kit4": ("activity-bench-kit.zip", "activity-bench-kit"), "kit3": ("kit3.zip", "kit3")}
+KIT = "activity-kit"
 
 
 VIRAGE = "virage-v0.1.0-dora.1-win-x64.zip"
@@ -57,8 +57,8 @@ def virage_files():
             yield archive.read(name), "virage/" + name.split("/", 1)[1]
 
 
-def kit_files(kit):
-    root = ASSETS / kit
+def kit_files():
+    root = ASSETS / KIT
     for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
         if path.is_file() and path.name != ".gitignore":
             yield path, path.relative_to(root).as_posix()
@@ -75,9 +75,8 @@ def write_zip(target, entries):
     print(target, len(entries), "files")
 
 
-def build_kits():
-    for kit, (name, prefix) in KITS.items():
-        write_zip(ASSETS / name, [(path, f"{prefix}/{rel}") for path, rel in kit_files(kit)])
+def build_kit():
+    write_zip(ASSETS / f"{KIT}.zip", [(path, f"{KIT}/{rel}") for path, rel in kit_files()])
 
 
 INTERNAL_NOTE = """INTERNAL TEST BUILD. NOT A RELEASE. Please do not share or publish it.
@@ -101,8 +100,7 @@ def program_files(exe, top, old_name=False):
     if old_name:
         entries.append((exe, f"{top}/Dora-Bench.exe"))
     entries += [(exe.with_name("meridian-cli.exe"), f"{top}/meridian-cli.exe"), (REPO / "LICENSE", f"{top}/LICENSE")]
-    for kit in KITS:
-        entries += [(path, f"{top}/{kit}/{rel}") for path, rel in kit_files(kit)]
+    entries += [(path, f"{top}/{KIT}/{rel}") for path, rel in kit_files()]
     return entries + [(data, f"{top}/{rel}") for data, rel in virage_files()]
 
 
@@ -117,7 +115,7 @@ def build_release(exe, outdir, commit=None):
     outdir.mkdir(parents=True, exist_ok=True)
     if commit:
         top = "Meridian INTERNAL TEST"
-        rules = json.loads((ASSETS / "kit4" / "fair" / "switches.json").read_text("utf-8"))["rules"]
+        rules = json.loads((ASSETS / KIT / "fair" / "switches.json").read_text("utf-8"))["rules"]
         note = INTERNAL_NOTE.format(version=version, commit=commit, rules=rules, source=VIRAGE_SOURCE)
         zips = {f"Meridian-{version}-INTERNAL-TEST-{commit}-win-x64.zip": program_files(exe, top) + [
             (note.replace("\n", "\r\n").encode(), f"{top}/INTERNAL-TEST.txt"),
@@ -160,8 +158,8 @@ def build_manifest(zip_path, sig_path, outdir, notes=""):
     print("sha256", hashlib.sha256(target.read_bytes()).hexdigest())
 
 
-if sys.argv[1:] == ["kits"]:
-    build_kits()
+if sys.argv[1:] == ["kit"]:
+    build_kit()
 elif len(sys.argv) == 4 and sys.argv[1] == "release":
     build_release(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3]))
 elif len(sys.argv) == 4 and sys.argv[1] == "internal":

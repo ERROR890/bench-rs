@@ -2642,7 +2642,7 @@ host device: native 16-bit asked=false\n"
 
     #[test]
     fn the_kits_leave_f16_native_alone_and_keep_fp16_off() {
-        for file in [include_str!("../../assets/kit4/fair/switches.json"), include_str!("../../assets/kit3/fair/switches.json")] {
+        for file in [include_str!("../../assets/activity-kit/fair/switches.json")] {
             let file: Value = serde_json::from_str(file).unwrap();
             let value = |name: &str| file["switches"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["value"].clone();
             assert_eq!(value("F16_NATIVE"), "");
@@ -2657,7 +2657,7 @@ host device: native 16-bit asked=false\n"
 
     #[test]
     fn the_kits_cuts_files_are_the_tested_ones() {
-        for file in [include_str!("../../assets/kit4/fair/cuts.json"), include_str!("../../assets/kit3/fair/cuts.json")] {
+        for file in [include_str!("../../assets/activity-kit/fair/cuts.json")] {
             let cuts = parse_cuts(&serde_json::from_str(file).unwrap());
             for what in ["shader math", "shader precision"] {
                 let pattern = |cuts: &[Cut]| cuts.iter().find(|cut| cut.what.starts_with(what)).map(|cut| cut.pattern.clone());

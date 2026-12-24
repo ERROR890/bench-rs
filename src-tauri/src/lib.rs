@@ -71,8 +71,6 @@ struct PreparedRun {
     guard_roots: Vec<PathBuf>,
     guard_stop_root: PathBuf,
     reset_paths: Vec<PathBuf>,
-    /// True when the run goes through the Alternate Kit runner, which owns its heap retry.
-    use_kit3: bool,
     /// The build's configured NVIDIA heap profile before any retry override (None = Default).
     configured_heap_mb: Option<u32>,
     /// Slug of the build this run belongs to, so a failed run can be retried by slug.
@@ -357,34 +355,30 @@ fn sha256_file(path: &Path) -> String {
     String::new()
 }
 
+/// The kit's key in saved settings, its folder name in the assets and beside Meridian.exe, and its name in the app.
+const KIT_KEY: &str = "activity-kit";
+const KIT_DIR: &str = "activity-kit";
+const KIT_ZIP: &str = "activity-kit.zip";
+const KIT_LABEL: &str = "Activity Kit";
+/// Folder names of the kits before the Activity Kit. Meridian keeps them, for the results they hold.
+const OLD_KIT_DIRS: [&str; 3] = ["kit4", "kit3", "activity-bench-kit"];
+
+/// Freecam, or the Activity Kit for every other name: older versions saved "kit3", "standard", "Alternate Kit",
+/// "Save-Game Kit (kit4)" and more.
 fn normalize_kit(value: &str) -> String {
-    let text = value.trim().to_lowercase().replace('_', "-").replace(' ', "-");
-    if text.is_empty() || text.starts_with("freecam") {
-        "freecam".to_string()
-    } else if text.starts_with("fairbench") || matches!(text.as_str(),
-        "kit3" | "kit-3" | "kit3-kit" | "kit-3-kit" | "kit3kit" |
-        "activity-kit" | "activity-kit-kit" | "activitykit" | "activitykit-kit" |
-        "alternate-kit" | "alternate-kit-kit" | "alternatekit" | "alternatekit-kit" |
-        "alternate") {
-        "kit3".to_string()
-    } else {
-        "standard".to_string()
-    }
+    let text = value.trim().to_lowercase();
+    if text.is_empty() || text.starts_with("freecam") { "freecam" } else { KIT_KEY }.to_string()
 }
 
 fn kit_label(value: &str) -> String {
-    match normalize_kit(value).as_str() {
-        "freecam" => "Freecam (Default)".to_string(),
-        "kit3" => "Alternate Kit".to_string(),
-        _ => "Save-Game Kit (kit4)".to_string(),
-    }
+    if normalize_kit(value) == "freecam" { "Freecam (Default)" } else { KIT_LABEL }.to_string()
 }
 
 /// Set once the builds of an older Meridian were switched to freecam.
 const QUEUE_ON_FREECAM: &str = "queue_on_freecam";
 
-/// On launch every project that does not use the Alternate Kit moves to the freecam kit. Builds an older
-/// Meridian queued move with it, once: a build queued for the Save-Game Kit after that stays there.
+/// On launch every project moves to the freecam kit. Builds an older Meridian queued move with it, once: a build
+/// queued for the Activity Kit after that stays there, and so does one queued for the old Alternate Kit.
 fn select_freecam_on_launch(state: &mut Value) -> bool {
     if state.get(LOAD_ERROR).is_some() { return false; }
     let move_queue = state.get(QUEUE_ON_FREECAM).is_none();
@@ -393,14 +387,13 @@ fn select_freecam_on_launch(state: &mut Value) -> bool {
     for project in projects {
         if !project.is_object() { continue; }
         let stored = project.get("test_kit").and_then(|v| v.as_str()).map(str::to_string);
-        let raw = stored.as_deref().unwrap_or("");
-        if normalize_kit(raw) == "kit3" { continue; }
         if stored.as_deref() != Some("freecam") {
             project["test_kit"] = json!("freecam");
             changed = true;
         }
         if move_queue {
             for item in project.get_mut("run_queue").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+                if item["test_kit"] == "kit3" { continue; }
                 item["test_kit"] = json!("freecam");
             }
         }
@@ -663,7 +656,7 @@ fn read_state_from(path: &Path) -> Value {
     let mut state = json!({
         "active": 0,
         "projects": [{
-            "name": "Save-Game Kit (kit4)",
+            "name": KIT_LABEL,
             "root": "",
             "mode": "activity",
             "build_dir": "",
@@ -741,25 +734,63 @@ fn active_project<'a>(state: &'a Value) -> &'a Value {
     state["projects"].get(idx).unwrap_or(&state["projects"][0])
 }
 
-/// The kit folder of a project. With no root set (the default Standard Kit), this is the
-/// kit4 folder shipped next to Meridian.exe in the release zip, used in place.
+/// The kit folder of a project. With no root set (the default), this is the activity-kit
+/// folder shipped next to Meridian.exe in the release zip, used in place.
 fn project_root(project: &Value) -> PathBuf {
     let root = project.get("root").and_then(|v| v.as_str()).unwrap_or("");
     if root.trim().is_empty() {
-        return standard_kit_next_to_exe().unwrap_or_default();
+        return kit_next_to_exe().unwrap_or_default();
     }
     PathBuf::from(root)
 }
 
-/// `<exe folder>\kit4` when it holds a kit (the release zip layout).
-fn standard_kit_next_to_exe() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    standard_kit_in(&exe_dir)
+/// `<exe folder>\activity-kit` when it holds a kit (the release zip layout).
+fn kit_next_to_exe() -> Option<PathBuf> {
+    kit_in(&exe_dir()?)
 }
 
-fn standard_kit_in(dir: &Path) -> Option<PathBuf> {
-    let kit = dir.join(STANDARD_KIT_DIR);
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+fn kit_in(dir: &Path) -> Option<PathBuf> {
+    let kit = dir.join(KIT_DIR);
     kit.join("Start-Bench.ps1").is_file().then_some(kit)
+}
+
+/// The kit folder a run uses: the project's own, or one in Meridian's app data when that holds no kit.
+fn run_kit_root(project: &Value) -> PathBuf {
+    let root = project_root(project);
+    if root.join("Start-Bench.ps1").is_file() { root } else { app_data_dir().join("kits").join(KIT_DIR) }
+}
+
+/// Every kit folder of a project on this PC, the one that runs use first. The folders of older kits stay in the list,
+/// so their results and zips are still shown.
+fn kit_roots(project: &Value) -> Vec<PathBuf> {
+    kit_roots_in(project, exe_dir().as_deref(), &app_data_dir().join("kits"))
+}
+
+fn kit_roots_in(project: &Value, exe_dir: Option<&Path>, kits_base: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![run_kit_root(project), project_root(project)];
+    roots.extend(["kit3_root", "fairbench_root"].iter().filter_map(|key| project.get(*key)?.as_str()).map(PathBuf::from));
+    for base in exe_dir.into_iter().chain([kits_base]) {
+        roots.extend([KIT_DIR].iter().chain(&OLD_KIT_DIRS).map(|dir| base.join(dir)));
+    }
+    let mut seen = HashSet::new();
+    roots.retain(|root| root.is_absolute() && root.is_dir() && seen.insert(root.to_string_lossy().to_lowercase()));
+    roots
+}
+
+/// After an update from kit 4 the kit folder beside Meridian.exe is a new one: gives its config.ps1 the game and work
+/// folder that the kit's Setup saved in the old folder, where the new one has none.
+fn carry_over_kit_settings(exe_dir: &Path) {
+    let configs = OLD_KIT_DIRS.iter().map(|dir| exe_dir.join(dir).join("config.ps1"));
+    let new = exe_dir.join(KIT_DIR).join("config.ps1");
+    let Ok(current) = fs::read_to_string(&new) else { return; };
+    let merged = configs.filter_map(|old| fs::read_to_string(old).ok()).fold(current.clone(), |text, old| merge_kit_config(&text, &old));
+    if merged != current {
+        if let Err(err) = fs::write(&new, merged) { eprintln!("[kit-sync] Could not write {}: {}", new.display(), err); }
+    }
 }
 
 const RUN_GROWTH_LIMIT_GB: f64 = 40.0;
@@ -835,7 +866,7 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
     if let Some(value) = project.get("assets_root").and_then(|v| v.as_str()) {
         if !value.trim().is_empty() { candidates.push(PathBuf::from(value)); }
     }
-    // The release zip puts kit4\ and kit3\ right next to the exe: those win over a source checkout.
+    // The release zip puts activity-kit\ right next to the exe: it wins over a source checkout.
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
         candidates.push(dir);
     }
@@ -860,27 +891,21 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|assets| {
-        assets.join(STANDARD_KIT_DIR).join("Start-Bench.ps1").is_file()
-            || assets.join(ALTERNATE_KIT_DIR).join("Start-Bench.ps1").is_file()
-            || assets.join("activity-bench-kit.zip").is_file()
+        assets.join(KIT_DIR).join("Start-Bench.ps1").is_file() || assets.join(KIT_ZIP).is_file()
     }).or_else(embedded_assets_root)
 }
 
-/// Both kits compiled into the exe, so a downloaded Meridian works without an
-/// assets folder next to it: activity-bench-kit.zip is kit 4 (Standard Kit), kit3.zip is
-/// kit 3 (Alternate Kit).
-const EMBEDDED_KIT_ZIP: &[u8] = include_bytes!("../../assets/activity-bench-kit.zip");
-const EMBEDDED_KIT3_ZIP: &[u8] = include_bytes!("../../assets/kit3.zip");
+/// The kit compiled into the exe, so a downloaded Meridian works without an assets folder next to it.
+const EMBEDDED_KIT_ZIP: &[u8] = include_bytes!("../../assets/activity-kit.zip");
 
-/// Unpacks the embedded kits once per Meridian version into
-/// `<app data>\bundled-assets\<zip hash>` (activity-bench-kit.zip,
-/// kit4\ and kit3\) and returns that folder. A `.complete` file marks a finished unpack,
+/// Unpacks the embedded kit once per Meridian version into `<app data>\bundled-assets\<zip hash>`
+/// (activity-kit.zip and activity-kit\) and returns that folder. A `.complete` file marks a finished unpack,
 /// so an interrupted one is redone. Used only when no assets folder is found on disk.
 fn embedded_assets_root() -> Option<PathBuf> {
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         let base = app_data_dir().join("bundled-assets");
-        match unpack_embedded_assets(&base, EMBEDDED_KIT_ZIP, EMBEDDED_KIT3_ZIP) {
+        match unpack_embedded_assets(&base, EMBEDDED_KIT_ZIP) {
             Ok(root) => Some(root),
             Err(err) => {
                 eprintln!("[assets] Could not unpack the bundled Activity Kit into {}: {}", base.display(), err);
@@ -890,25 +915,21 @@ fn embedded_assets_root() -> Option<PathBuf> {
     }).clone()
 }
 
-fn unpack_embedded_assets(base: &Path, kit4_zip: &[u8], kit3_zip: &[u8]) -> Result<PathBuf, String> {
+fn unpack_embedded_assets(base: &Path, kit_zip: &[u8]) -> Result<PathBuf, String> {
     let mut hasher = Sha256::new();
-    hasher.update(kit4_zip);
-    hasher.update(kit3_zip);
+    hasher.update(kit_zip);
     let stamp: String = hasher.finalize().iter().take(8).map(|b| format!("{:02x}", b)).collect();
     let root = base.join(&stamp);
     let done = root.join(".complete");
-    if done.is_file()
-        && root.join(STANDARD_KIT_DIR).join("Start-Bench.ps1").is_file()
-        && root.join(ALTERNATE_KIT_DIR).join("Start-Bench.ps1").is_file() {
+    if done.is_file() && root.join(KIT_DIR).join("Start-Bench.ps1").is_file() {
         return Ok(root);
     }
     if root.exists() {
         fs::remove_dir_all(&root).map_err(|e| format!("clear {}: {}", root.display(), e))?;
     }
     fs::create_dir_all(&root).map_err(|e| format!("create {}: {}", root.display(), e))?;
-    fs::write(root.join("activity-bench-kit.zip"), kit4_zip).map_err(|e| e.to_string())?;
-    unpack_kit_zip(kit4_zip, "activity-bench-kit", &root.join(STANDARD_KIT_DIR))?;
-    unpack_kit_zip(kit3_zip, "kit3", &root.join(ALTERNATE_KIT_DIR))?;
+    fs::write(root.join(KIT_ZIP), kit_zip).map_err(|e| e.to_string())?;
+    unpack_kit_zip(kit_zip, KIT_DIR, &root.join(KIT_DIR))?;
     fs::write(&done, &stamp).map_err(|e| e.to_string())?;
     Ok(root)
 }
@@ -1087,42 +1108,6 @@ async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf], run_time: Dur
         .output().await;
 }
 
-fn find_kit3_root(project: &Value) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let is_kit3_root = |p: &Path| {
-        p.join("Start-Bench.ps1").is_file() && p.join("scripts").join("run_bench.ps1").is_file()
-    };
-    for var in ["BENCH_KIT3_ROOT", "DORA_KIT3_ROOT"] {
-        if let Ok(env_kit) = std::env::var(var) {
-            if !env_kit.trim().is_empty() { candidates.push(PathBuf::from(env_kit)); }
-        }
-    }
-    if let Some(assets) = find_bundled_assets_root(project) {
-        candidates.push(assets.join("kit3"));
-    }
-    for key in ["kit3_root", "fairbench_root"] {
-        if let Some(fb) = project.get(key).and_then(|v| v.as_str()) {
-            if !fb.trim().is_empty() { candidates.push(PathBuf::from(fb)); }
-        }
-    }
-    let root = project_root(project);
-    if !root.as_os_str().is_empty() { candidates.push(root.clone()); }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| cwd.clone());
-    for base in [cwd, exe_dir] {
-        let mut cursor = Some(base.as_path());
-        for _ in 0..6 {
-            if let Some(dir) = cursor {
-                candidates.push(dir.join("kit3"));
-                candidates.push(dir.join("assets").join("kit3"));
-                candidates.push(dir.join("bench-studio-rs").join("assets").join("kit3"));
-                cursor = dir.parent();
-            }
-        }
-    }
-    candidates.into_iter().find(|p| is_kit3_root(p))
-}
-
 fn copy_missing_tree(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {}", dst.display(), e))?;
     let entries = fs::read_dir(src).map_err(|e| format!("Could not read {}: {}", src.display(), e))?;
@@ -1139,7 +1124,7 @@ fn copy_missing_tree(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn sync_kit3_tree(src: &Path, dst: &Path) -> Result<(), String> {
+fn sync_kit_subtree(src: &Path, dst: &Path) -> Result<(), String> {
     const SKIP_TOP: &[&str] = &["results", "zips", "gamelogs", "logs", "out", "failed_runs", "cache", "studio-logs"];
     fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {}", dst.display(), e))?;
     let entries = fs::read_dir(src).map_err(|e| format!("Could not read {}: {}", src.display(), e))?;
@@ -1155,7 +1140,7 @@ fn sync_kit3_tree(src: &Path, dst: &Path) -> Result<(), String> {
                 sync_kit_saves(&from, &to)?;
                 continue;
             }
-            sync_kit3_tree(&from, &to)?;
+            sync_kit_subtree(&from, &to)?;
         } else if name_text == "config.ps1" && to.is_file() {
             sync_kit_config(&from, &to)?;
         } else if !(name_text == "queue.txt" && to.is_file()) {
@@ -1165,10 +1150,6 @@ fn sync_kit3_tree(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Bundled kit folders under assets: the Standard Kit (main Activity Kit) runs kit 4,
-/// the Alternate Kit runs kit 3.
-const STANDARD_KIT_DIR: &str = "kit4";
-const ALTERNATE_KIT_DIR: &str = "kit3";
 /// Save folders the passes load. Each is replaced whole when it differs from the bundled
 /// copy, so an older kit's save versions never stay next to the current ones.
 const REPLACED_SAVE_DIRS: &[&str] = &["prologue", "openworld"];
@@ -1233,11 +1214,11 @@ fn sync_kit_saves(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Syncs an installed Standard Kit from the bundled kit 4 folder. Skips results, zips, logs
+/// Syncs an installed kit from the bundled kit folder. Skips results, zips, logs
 /// and the other run folders, an existing queue.txt and the per-build folders under
 /// builds\<slug>\ (only the files directly in builds\ and builds\_auto\ are synced). Saves go
 /// through `sync_kit_saves`.
-fn sync_standard_kit_tree(src: &Path, dst: &Path) -> Result<(), String> {
+fn sync_kit_tree(src: &Path, dst: &Path) -> Result<(), String> {
     const SKIP_TOP: &[&str] = &["results", "zips", "gamelogs", "logs", "out", "failed_runs", "cache", "studio-logs"];
     fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {}", dst.display(), e))?;
     let entries = fs::read_dir(src).map_err(|e| format!("Could not read {}: {}", src.display(), e))?;
@@ -1260,11 +1241,11 @@ fn sync_standard_kit_tree(src: &Path, dst: &Path) -> Result<(), String> {
                         if bfrom.is_file() {
                             copy_if_changed(&bfrom, &bto)?;
                         } else if b.file_name() == "_auto" {
-                            sync_kit3_tree(&bfrom, &bto)?;
+                            sync_kit_subtree(&bfrom, &bto)?;
                         }
                     }
                 }
-                _ => sync_kit3_tree(&from, &to)?,
+                _ => sync_kit_subtree(&from, &to)?,
             }
         } else if name_text == "config.ps1" && to.is_file() {
             sync_kit_config(&from, &to)?;
@@ -1283,35 +1264,35 @@ fn sync_kit_config(src: &Path, dst: &Path) -> Result<(), String> {
     fs::write(dst, merged).map_err(|e| format!("Could not write {}: {}", dst.display(), e))
 }
 
-/// Recreates a missing Standard Kit folder from the bundled kit 4. Only folders Meridian owns
+/// Recreates a missing kit folder from the bundled kit. Only folders Meridian owns
 /// (under `<app data>\kits\`) are created; a missing linked kit elsewhere is left alone.
 /// Returns true when the folder was created and synced.
-fn ensure_standard_kit_root(root: &Path, assets: &Path) -> Result<bool, String> {
-    ensure_standard_kit_root_in(root, assets, &app_data_dir().join("kits"))
+fn ensure_kit_root(root: &Path, assets: &Path) -> Result<bool, String> {
+    ensure_kit_root_in(root, assets, &app_data_dir().join("kits"))
 }
 
-fn ensure_standard_kit_root_in(root: &Path, assets: &Path, kits_base: &Path) -> Result<bool, String> {
+fn ensure_kit_root_in(root: &Path, assets: &Path, kits_base: &Path) -> Result<bool, String> {
     if root.as_os_str().is_empty() || root.is_dir() || !root.starts_with(kits_base) {
         return Ok(false);
     }
-    if !assets.join(STANDARD_KIT_DIR).join("Start-Bench.ps1").is_file() {
+    if !assets.join(KIT_DIR).join("Start-Bench.ps1").is_file() {
         return Ok(false);
     }
     fs::create_dir_all(root).map_err(|e| format!("Could not create {}: {}", root.display(), e))?;
-    sync_standard_kit_from_assets(assets, root)?;
-    eprintln!("[kit-sync] Recreated the missing Save-Game Kit (kit4) folder {} from the bundled kit 4", root.display());
+    sync_kit_from_assets(assets, root)?;
+    eprintln!("[kit-sync] Recreated the missing Activity Kit folder {} from the bundled kit", root.display());
     Ok(true)
 }
 
-/// Syncs `root` from the bundled Standard Kit (kit 4) when the assets have one.
-fn sync_standard_kit_from_assets(assets: &Path, root: &Path) -> Result<(), String> {
-    let src = assets.join(STANDARD_KIT_DIR);
+/// Syncs `root` from the bundled kit when the assets have one.
+fn sync_kit_from_assets(assets: &Path, root: &Path) -> Result<(), String> {
+    let src = assets.join(KIT_DIR);
     if !src.join("Start-Bench.ps1").is_file() { return Ok(()); }
     // The kit next to the exe is used in place: never sync a folder onto itself.
     if let (Ok(a), Ok(b)) = (fs::canonicalize(&src), fs::canonicalize(root)) {
         if a == b { return Ok(()); }
     }
-    sync_standard_kit_tree(&src, root)
+    sync_kit_tree(&src, root)
 }
 
 fn resolve_build_folder(project: &Value, slug: &str, exe_path: &str, folder_override: &str) -> String {
@@ -1334,15 +1315,7 @@ fn resolve_build_folder(project: &Value, slug: &str, exe_path: &str, folder_over
     if slug.is_empty() || slug.contains(['/', '\\']) || slug == ".." {
         return String::new();
     }
-    let mut kit_roots: Vec<PathBuf> = Vec::new();
-    let root = project_root(project);
-    if !root.as_os_str().is_empty() {
-        kit_roots.push(root);
-    }
-    if let Some(kit3) = find_kit3_root(project) {
-        kit_roots.push(kit3);
-    }
-    for root in kit_roots {
+    for root in kit_roots(project) {
         let candidate = root.join("builds").join(slug);
         if candidate.is_dir() {
             return display_path(&candidate);
@@ -1351,16 +1324,11 @@ fn resolve_build_folder(project: &Value, slug: &str, exe_path: &str, folder_over
     String::new()
 }
 
-fn active_zips_dir(project: &Value) -> Option<PathBuf> {
-    let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
-    let root = if kit == "kit3" {
-        find_kit3_root(project)?
-    } else {
-        let root = project_root(project);
-        if root.as_os_str().is_empty() { return None; }
-        root
-    };
-    Some(root.join("zips"))
+/// The kit's zips folder. While it holds no zip, the one of an older kit that does.
+fn active_zips_dir(project: &Value) -> PathBuf {
+    let holds_zips = |dir: &PathBuf| fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| is_zip_path(&entry.path()));
+    kit_roots(project).iter().map(|root| root.join("zips")).find(holds_zips)
+        .unwrap_or_else(|| run_kit_root(project).join("zips"))
 }
 
 fn log_permission_reset_warning(message: impl AsRef<str>) {
@@ -1444,22 +1412,19 @@ fn reset_kit_permissions(paths: &[PathBuf]) {
 }
 
 /// Targets an elevated permission reset covers when the caller gives no explicit paths:
-/// the output folders of every configured kit root, plus the Standard Kit's builds folder
+/// the output folders of every kit folder, plus the builds folder of the project's kit
 /// (runner.json and the play scripts are read and rewritten around each run).
 fn permission_repair_targets() -> Vec<PathBuf> {
     let st = read_state();
     let project = active_project(&st);
     let mut targets: Vec<PathBuf> = Vec::new();
-    let standard = project_root(project);
-    if !standard.as_os_str().is_empty() {
-        targets.extend(kit_permission_reset_paths(false, &standard));
-        targets.push(standard.join("builds"));
+    let own = project_root(project);
+    if !own.as_os_str().is_empty() {
+        targets.push(own.join("builds"));
     }
-    if let Some(kit3) = find_kit3_root(project) {
-        targets.extend(kit_permission_reset_paths(true, &kit3));
-    }
+    targets.extend(kit_roots(project).iter().flat_map(|root| kit_permission_reset_paths(root)));
     // An error without a folder name can also come from these two, so add them when they are the locked ones.
-    targets.extend(locked_folders(&[standard, work_dir(project)]));
+    targets.extend(locked_folders(&[own, work_dir(project)]));
     targets
 }
 
@@ -1893,7 +1858,7 @@ fn remember_added_build(project: &mut Value, slug: &str, name: &str, source: &st
 fn queue_rows(project: &Value) -> Vec<Value> {
     project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default()
         .into_iter().map(|item| {
-            let kit_raw = item.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard");
+            let kit_raw = item.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY);
             let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
             let status = if paused {
                 "Paused".to_string()
@@ -2304,7 +2269,7 @@ struct PassData {
     summary: Value,
 }
 
-/// JSON read from one imported result ZIP or results folder (Alternate Kit or Standard Kit). Missing files stay Null.
+/// JSON read from one imported result ZIP or results folder of the kit. Missing files stay Null.
 #[derive(Default)]
 struct ResultZip {
     screen: Value,
@@ -2446,7 +2411,7 @@ fn order_result_passes(discovered: Vec<PassData>, run_summary: &Value) -> Vec<Pa
         }
         if !ordered.is_empty() { return ordered; }
     }
-    // The Standard Kit writes `passes` as a map of pass id to row, keyed by pass order.
+    // The kit writes `passes` as a map of pass id to row, keyed by pass order.
     if let Some(map) = run_summary.get("passes").and_then(|v| v.as_object()).filter(|map| !map.is_empty()) {
         let mut rows: Vec<(&String, &Value)> = map.iter().collect();
         rows.sort_by_key(|(_, row)| row.get("pass").and_then(|v| v.as_i64()).unwrap_or(i64::MAX));
@@ -2637,7 +2602,7 @@ fn result_run_preset(data: &ResultZip, stem: &str) -> String {
     preset_from_stem(stem)
 }
 
-/// When the run happened, as the ISO text stored in the ZIP (UTC for Alternate Kit, local time for the Standard Kit).
+/// When the run happened, as the ISO text stored in the ZIP (UTC or local time, by the kit that wrote it).
 fn result_run_date(data: &ResultZip) -> String {
     let finished = [
         data.screen.get("generatedUtc"),
@@ -2727,7 +2692,7 @@ fn summary_pass_row(name: &str, summary: &Value) -> Value {
 }
 
 /// Detail data in the results_screen.json shape for ZIPs without that file, built from the kit's pass summaries.
-/// Totals follow the Alternate Kit pass summaries: time-weighted average FPS, and the worst pass for Min, 1% and 0.1% Low.
+/// Totals follow the kit's pass summaries: time-weighted average FPS, and the worst pass for Min, 1% and 0.1% Low.
 fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
     let passes: Vec<Value> = data.passes.iter()
         .filter(|pass| !pass.summary.is_null())
@@ -2912,7 +2877,6 @@ fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("result");
     let has_screen = !data.screen.is_null();
     let has_summary = !data.summary.is_null() || !data.passes.is_empty();
-    let kit3 = has_screen || !data.gate.is_null() || !data.run_summary.is_null() || !data.metrics.is_empty() || !data.fair.is_null() || !data.passes.is_empty();
     let (build, version, commit) = result_run_build(data, stem);
     let profile = result_run_preset(data, stem);
     let screen = if has_screen || has_summary {
@@ -2932,7 +2896,7 @@ fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value
         "build": build,
         "version": version,
         "commit": commit,
-        "kit": if kit3 { "Alternate Kit" } else { "Save-Game Kit (kit4)" },
+        "kit": KIT_LABEL,
         "profile": profile,
         "date": result_run_date(data),
         "timestamp": file_modified_ms(path),
@@ -3060,7 +3024,7 @@ fn results_data(project: &Value) -> Value {
         let crashed = summary.get("crashed").and_then(|v| v.as_bool()).unwrap_or(false);
         let gate_overall = data.gate.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let held = data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool());
-        // The file's own retry metadata wins; a Standard Kit heap retry Meridian recorded in
+        // The file's own retry metadata wins; a heap retry Meridian recorded in
         // the project state fills the fields the results files never carry.
         let mut retry = data.retry_metadata();
         retry.merge(stored_heap_retry(project, &p));
@@ -3082,7 +3046,7 @@ fn results_data(project: &Value) -> Value {
         if seen_runs.insert(run_id.clone()) {
             let mut entry = result_run_entry(&run_id, &p, &data, &row);
             // result_run_entry recomputes retry metadata from the result files only; carry
-            // the merged view (a Meridian-recorded Standard Kit heap retry included) into it.
+            // the merged view (a heap retry Meridian recorded included) into it.
             entry["heap_retry_used"] = json!(retry.heap_retry_used.unwrap_or(false));
             entry["applied_nvidia_heap_mb"] = json!(retry.applied_nvidia_heap_mb);
             entry["initial_exit_code"] = json!(retry.initial_exit_code);
@@ -3124,8 +3088,7 @@ fn results_data(project: &Value) -> Value {
     })
 }
 
-/// Failed runs of both save-game kits, newest first: the Alternate Kit keeps a folder for each, the Save-Game Kit's
-/// are the ones Meridian recorded.
+/// Failed kit runs: the ones Meridian recorded, newest first, then those that kit 3 kept a folder for.
 fn failed_runs(project: &Value) -> Vec<Value> {
     let mut rows: Vec<Value> = project.get("failed_kit_runs").and_then(|v| v.as_array()).into_iter().flatten().rev().map(|run| json!({
         "name": format!("{} {}", json_text(run.get("build")), json_text(run.get("date"))),
@@ -3133,17 +3096,14 @@ fn failed_runs(project: &Value) -> Vec<Value> {
         "status": "FAILED", "failureKind": "FAILED", "codes": "-", "heap_retry_used": false,
         "applied_nvidia_heap_mb": null, "initial_exit_code": null,
     })).collect();
-    rows.extend(alternate_kit_failed_runs(project));
+    rows.extend(kept_failed_runs(&kit_roots(project)));
     for row in rows.iter_mut() { row["outcome"] = outcome::of_failed_run(row); }
     rows
 }
 
-fn alternate_kit_failed_runs(project: &Value) -> Vec<Value> {
-    let Some(kit_root) = find_kit3_root(project) else { return Vec::new(); };
-    let folder = kit_root.join("failed_runs");
-    let Ok(entries) = fs::read_dir(&folder) else { return Vec::new(); };
+fn kept_failed_runs(kit_roots: &[PathBuf]) -> Vec<Value> {
     let mut rows = Vec::new();
-    for entry in entries.flatten() {
+    for entry in kit_roots.iter().filter_map(|root| fs::read_dir(root.join("failed_runs")).ok()).flatten().flatten() {
         let path = entry.path();
         if !path.is_dir() { continue; }
         let summary = fs::read_to_string(path.join("CANCELLED.json")).ok()
@@ -3187,12 +3147,7 @@ fn alternate_kit_failed_runs(project: &Value) -> Vec<Value> {
 }
 
 fn settings_data(state: &Value, project: &Value) -> Value {
-    let kit3_kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard")) == "kit3";
-    let kit_root = if kit3_kit {
-        find_kit3_root(project).map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-    } else {
-        project_root(project).to_string_lossy().to_string()
-    };
+    let kit_root = project_root(project).to_string_lossy().to_string();
     let fields = [
         ("build_dir", "Build destination", "Build output folder"),
         ("game", "Game executable", "Benchmark game executable"),
@@ -3228,7 +3183,7 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         "fields": fields,
         "kitRoot": kit_root,
         "projectRoot": project.get("root").and_then(|v| v.as_str()).unwrap_or(""),
-        "testKit": kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard")),
+        "testKit": kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY)),
         "theme": current_theme_id(state, &themes),
         "themeOptions": theme_names,
         "background_image": background_image,
@@ -3245,11 +3200,14 @@ fn settings_data(state: &Value, project: &Value) -> Value {
     })
 }
 
+/// The folders of the kits that hold one folder for each run.
+fn kit_run_folders(kit_roots: &[PathBuf]) -> Vec<(PathBuf, &'static str)> {
+    kit_roots.iter().flat_map(|root| ["results", "logs", "failed_runs"].map(|sub| (root.join(sub), sub))).collect()
+}
+
 fn latest_live_gate(project: &Value) -> Value {
-    let Some(root) = find_kit3_root(project) else { return Value::Null; };
     let mut best: Option<(SystemTime, Value)> = None;
-    for sub in ["results", "logs", "failed_runs"] {
-        let base = root.join(sub);
+    for (base, sub) in kit_run_folders(&kit_roots(project)) {
         let Ok(entries) = fs::read_dir(&base) else { continue; };
         for entry in entries.flatten() {
             let dir = entry.path();
@@ -3312,12 +3270,9 @@ fn pass_sequence_from_run_summary(run_summary: &Value) -> Option<String> {
 }
 
 fn latest_run_summary_passes(project: &Value) -> Option<String> {
-    let root = find_kit3_root(project)?;
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let direct = root.join("run_summary.json");
-    if direct.is_file() { candidates.push(direct); }
-    for sub in ["results", "logs", "failed_runs"] {
-        let base = root.join(sub);
+    let roots = kit_roots(project);
+    let mut candidates: Vec<PathBuf> = roots.iter().map(|root| root.join("run_summary.json")).filter(|path| path.is_file()).collect();
+    for (base, _) in kit_run_folders(&roots) {
         let Ok(entries) = fs::read_dir(&base) else { continue; };
         for entry in entries.flatten() {
             let dir = entry.path();
@@ -3340,12 +3295,8 @@ fn latest_run_summary_passes(project: &Value) -> Option<String> {
 }
 
 fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Value {
-    let kit_key = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+    let kit_key = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
     let test_kit = kit_label(&kit_key);
-    let mut test_kit_options = vec!["Freecam (Default)", "Save-Game Kit (kit4)"];
-    if kit_key == "kit3" {
-        test_kit_options.push("Alternate Kit");
-    }
     json!({
         "project": {
             "name": project.get("name").and_then(|v| v.as_str()).unwrap_or("Meridian"),
@@ -3353,7 +3304,7 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
             "mode": project.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
             "testKit": test_kit,
             "testKitKey": kit_key,
-            "testKitOptions": test_kit_options,
+            "testKitOptions": ["Freecam (Default)", KIT_LABEL],
             "buildDir": project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""),
             "game": project.get("game").and_then(|v| v.as_str()).unwrap_or(""),
         },
@@ -3372,15 +3323,13 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
     })
 }
 
-/// SHA-256 of the Intel PresentMon 2.6.1 that both kits bundle and check for.
+/// SHA-256 of the Intel PresentMon 2.6.1 that the kit bundles and checks for.
 const PRESENTMON_SHA256: &str = "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a";
 
 /// Why the active kit could not record frame times, or None. Every run copies the bundled kit over the
 /// installed one, so the bundled PresentMon counts when there is one.
 fn presentmon_problem(project: &Value) -> Option<String> {
-    let kit3 = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard")) == "kit3";
-    let (folder, installed) = if kit3 { ("kit3", find_kit3_root(project)) } else { (STANDARD_KIT_DIR, Some(project_root(project))) };
-    let roots = [find_bundled_assets_root(project).map(|assets| assets.join(folder)), installed];
+    let roots = [find_bundled_assets_root(project).map(|assets| assets.join(KIT_DIR)), Some(run_kit_root(project))];
     let files: Vec<PathBuf> = roots.into_iter().flatten().map(|root| root.join("tools").join("PresentMon.exe")).collect();
     presentmon_file_problem(files.iter().find(|file| file.is_file()).or(files.first())?)
 }
@@ -3391,7 +3340,7 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
         return Some(format!("PresentMon is missing: {}. {}", display_path(file), fix));
     }
     if sha256_file(file) == PRESENTMON_SHA256 { return None; }
-    // Another version: the kits accept each 2.x by the first line of its help.
+    // Another version: the kit accepts each 2.x by the first line of its help.
     let help = no_window(Command::new(file).arg("--help").stdin(std::process::Stdio::null())).output();
     let is_2x = help.is_ok_and(|out| [out.stderr, out.stdout].iter().any(|text| {
         String::from_utf8_lossy(text).lines().find(|line| !line.trim().is_empty()).is_some_and(|line| line.starts_with("PresentMon 2."))
@@ -3489,7 +3438,7 @@ fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<V
                     theme_update = Some(resolve_theme_id(val, &themes));
                 }
                 "test_kit" => {
-                    let norm = normalize_kit(value.as_str().unwrap_or("standard"));
+                    let norm = normalize_kit(value.as_str().unwrap_or(KIT_KEY));
                     st["projects"][idx]["test_kit"] = json!(norm);
                     ok_msg = format!("Active kit: {}", kit_label(&norm));
                 }
@@ -3608,7 +3557,7 @@ fn list_kits() -> Value {
     let kits: Vec<Value> = st.get("projects").and_then(|v| v.as_array()).map(|arr| arr.iter().map(|p| json!({
         "name": p.get("name").and_then(|v| v.as_str()).unwrap_or("Kit"),
         "root": p.get("root").and_then(|v| v.as_str()).unwrap_or(""),
-        "testKit": kit_label(p.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard")),
+        "testKit": kit_label(p.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY)),
     })).collect()).unwrap_or_default();
     json!({"ok": true, "kits": kits, "active": active_index(&st)})
 }
@@ -3646,7 +3595,7 @@ fn add_builds_batch(text: String) -> Result<Value, String> {
     {
         let idx = active_index(&st);
         let project = &mut st["projects"][idx];
-        let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+        let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
         for entry in &entries {
             let (url, reference) = if let Some(pos) = entry.rfind('@') {
                 if pos > entry.find("://").map(|i| i + 3).unwrap_or(0) && !entry[pos + 1..].contains('/') {
@@ -3752,7 +3701,7 @@ fn import_local_build(path: String) -> Result<Value, String> {
     write_state(&st)?;
     let msg = format!("Local build registered: {}", slug);
     let proj = active_project(&st);
-    let kit = normalize_kit(proj.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+    let kit = normalize_kit(proj.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
     let item = json!({
         "id": next_id(), "slug": slug, "name": name, "revision": "local",
         "test_kit": kit, "source": "", "exe_path": exe.to_string_lossy(),
@@ -3992,9 +3941,7 @@ fn open_elevated_logs_folder() -> Value {
 fn open_kit_zips_folder() -> Value {
     let st = read_state();
     let project = active_project(&st);
-    let Some(dir) = active_zips_dir(project) else {
-        return json!({"ok": false, "message": "Active kit folder not found."});
-    };
+    let dir = active_zips_dir(project);
     if let Err(err) = fs::create_dir_all(&dir) {
         return json!({"ok": false, "message": format!("Could not create zips folder: {}", err)});
     }
@@ -4027,17 +3974,14 @@ fn add_kit(path: Option<String>) -> Result<Value, String> {
         return Ok(json!({"ok": false, "message": "Kit folder not found."}));
     }
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("Kit").to_string();
-    let is_kit3 = p.join("Start-Bench.ps1").is_file() && p.join("scripts").join("run_bench.ps1").is_file();
-    let kit_mode = if is_kit3 { "kit3" } else { "standard" };
     let mut st = read_state();
     let had_projects = st.get("projects").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
     let previous = active_project(&st).clone();
     let mut project = json!({
         "name": name, "root": p.to_string_lossy(), "mode": "activity",
         "build_dir": "", "game": "", "presentmon": "", "source": "", "ref": "", "code": "", "only": "",
-        "imports": [], "zip_output": "", "test_kit": kit_mode,
-        "run_queue": [], "local_builds": [], "build_registry": {},
-        "kit3_root": if is_kit3 { p.to_string_lossy().to_string() } else { String::new() }
+        "imports": [], "zip_output": "", "test_kit": KIT_KEY,
+        "run_queue": [], "local_builds": [], "build_registry": {}
     });
     if had_projects {
         saved_paths::fill_empty(&mut project, &previous);
@@ -4393,159 +4337,9 @@ fn patch_pack_run_results_dir_text(original: &str) -> String {
     if original.contains("\r\n") { text.replace('\n', "\r\n") } else { text }
 }
 
-fn kit3_wrapper_script() -> String {
-    let mut script = String::new();
-    script.push_str("param(\n    [string]$Runner = '',\n    [string]$KitRoot = '',\n    [Parameter(ValueFromRemainingArguments=$true)]\n    [string[]]$RunnerArgs = @()\n)\n$ErrorActionPreference = 'Continue'\n");
-    script.push_str(&format!(
-        "{} function\n{}\n{} function\n",
-        PERM_RESET_V3_BEGIN, RESET_KIT_PERMISSIONS_PS, PERM_RESET_V3_END
-    ));
-    script.push_str("$doraResetPaths = @((Join-Path $KitRoot 'results'), (Join-Path $KitRoot 'zips'), (Join-Path $KitRoot 'gamelogs'), (Join-Path $KitRoot 'studio-logs'))\n");
-    script.push_str(&format!(
-        "{} pre\ntry {{ Reset-KitPermissions $doraResetPaths }} catch {{ Write-Warning (\"Reset-KitPermissions failed: \" + $_.Exception.Message) }}\n{} pre\n",
-        PERM_RESET_V3_BEGIN, PERM_RESET_V3_END
-    ));
-    script.push_str(r#"function ConvertTo-DoraQuotedArgument([string]$Value) {
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('"')
-    $bs = 0
-    foreach ($ch in $Value.ToCharArray()) {
-        if ($ch -eq '\') { $bs++ }
-        elseif ($ch -eq '"') {
-            [void]$sb.Append('\', (2 * $bs) + 1)
-            [void]$sb.Append('"')
-            $bs = 0
-        } else {
-            if ($bs -gt 0) { [void]$sb.Append('\', $bs); $bs = 0 }
-            [void]$sb.Append($ch)
-        }
-    }
-    if ($bs -gt 0) { [void]$sb.Append('\', 2 * $bs) }
-    [void]$sb.Append('"')
-    return $sb.ToString()
-}
-$code = 1
-try {
-    $doraPowerShell = Join-Path $PSHOME 'powershell.exe'
-    if (-not (Test-Path -LiteralPath $doraPowerShell)) { $doraPowerShell = 'powershell.exe' }
-    $doraArgLine = New-Object System.Text.StringBuilder
-    [void]$doraArgLine.Append('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ')
-    [void]$doraArgLine.Append((ConvertTo-DoraQuotedArgument $Runner))
-    foreach ($doraArg in @($RunnerArgs)) {
-        [void]$doraArgLine.Append(' ')
-        [void]$doraArgLine.Append((ConvertTo-DoraQuotedArgument ([string]$doraArg)))
-    }
-    $doraPsi = New-Object System.Diagnostics.ProcessStartInfo
-    $doraPsi.FileName = $doraPowerShell
-    $doraPsi.Arguments = $doraArgLine.ToString()
-    $doraPsi.WorkingDirectory = [System.IO.Directory]::GetCurrentDirectory()
-    $doraPsi.UseShellExecute = $false
-    $doraPsi.CreateNoWindow = $true
-    $doraPsi.WindowStyle = 'Hidden'
-    $doraPsi.RedirectStandardOutput = $true
-    $doraPsi.RedirectStandardError = $true
-    $doraProc = [System.Diagnostics.Process]::Start($doraPsi)
-    $doraOutTask = $doraProc.StandardOutput.ReadLineAsync()
-    $doraErrTask = $doraProc.StandardError.ReadLineAsync()
-    while ($doraOutTask -or $doraErrTask) {
-        $doraWait = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
-        if ($doraOutTask) { [void]$doraWait.Add($doraOutTask) }
-        if ($doraErrTask) { [void]$doraWait.Add($doraErrTask) }
-        $doraIdx = [System.Threading.Tasks.Task]::WaitAny($doraWait.ToArray(), 100)
-        if ($doraIdx -lt 0) { continue }
-        $doraDone = $doraWait[$doraIdx]
-        if ($doraOutTask -and [object]::ReferenceEquals($doraDone, $doraOutTask)) {
-            $doraLine = $doraOutTask.GetAwaiter().GetResult()
-            if ($null -ne $doraLine) { [Console]::Out.WriteLine($doraLine); $doraOutTask = $doraProc.StandardOutput.ReadLineAsync() }
-            else { $doraOutTask = $null }
-        } elseif ($doraErrTask -and [object]::ReferenceEquals($doraDone, $doraErrTask)) {
-            $doraLine = $doraErrTask.GetAwaiter().GetResult()
-            if ($null -ne $doraLine) { [Console]::Error.WriteLine($doraLine); $doraErrTask = $doraProc.StandardError.ReadLineAsync() }
-            else { $doraErrTask = $null }
-        }
-    }
-    $doraProc.WaitForExit()
-    $global:LASTEXITCODE = $doraProc.ExitCode
-    $code = $LASTEXITCODE
-} catch {
-    Write-Warning ("Alternate Kit runner failed: " + $_.Exception.Message)
-    $code = 1
-} finally {
-"#);
-    script.push_str(&format!("    {} post\n", PERM_RESET_V3_BEGIN));
-    script.push_str("    $saved = $LASTEXITCODE\n    if ($null -eq $saved) { $saved = 0 }\n    try { Reset-KitPermissions $doraResetPaths } catch { Write-Warning (\"Reset-KitPermissions failed: \" + $_.Exception.Message) }\n    $global:LASTEXITCODE = $saved\n");
-    script.push_str(&format!("    {} post\n", PERM_RESET_V3_END));
-    script.push_str("}\nexit $code\n");
-    script
-}
-
-fn prepare_kit3_wrapper() -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join("DoraBench");
-    if let Err(err) = fs::create_dir_all(&dir) {
-        log_permission_reset_warning(format!("Could not create {}: {}; Alternate Kit will use Rust fallback", dir.display(), err));
-        return None;
-    }
-    let path = dir.join("run_kit3_reset_wrapper.ps1");
-    let tmp = dir.join(format!("run_kit3_reset_wrapper.{}.tmp", std::process::id()));
-    if let Err(err) = fs::write(&tmp, kit3_wrapper_script()) {
-        log_permission_reset_warning(format!("Could not write {}: {}; Alternate Kit will use Rust fallback", tmp.display(), err));
-        let _ = fs::remove_file(&tmp);
-        return None;
-    }
-    if let Err(err) = fs::rename(&tmp, &path) {
-        log_permission_reset_warning(format!("Could not replace {}: {}; Alternate Kit will use Rust fallback", path.display(), err));
-        let _ = fs::remove_file(&tmp);
-        return None;
-    }
-    eprintln!("[permission-reset] Alternate Kit: using generated wrapper {}", path.display());
-    Some(path)
-}
-
-fn strip_run1_kit3_patches(original: &str) -> String {
-    let normalized = strip_reset_blocks(&original.replace("\r\n", "\n"));
-    let mut cleaned = strip_run1_reset_function(&normalized);
-    for line in [
-        "$doraKitOutput = @((Join-Path $KitRoot 'logs'), (Join-Path $KitRoot 'out'), (Join-Path $KitRoot 'zips'), (Join-Path $KitRoot 'failed_runs'))\n",
-        "Reset-KitPermissions $doraKitOutput\n",
-        "$doraBenchCode = 0\n",
-        "    $doraBenchCode = $LASTEXITCODE\n",
-        "    Reset-KitPermissions $doraKitOutput\n",
-        "    $global:LASTEXITCODE = $doraBenchCode\n",
-    ] {
-        cleaned = cleaned.replace(line, "");
-    }
-    if original.contains("\r\n") { cleaned.replace('\n', "\r\n") } else { cleaned }
-}
-
-#[allow(dead_code)]
-fn strip_run1_kit3_runner_patch(path: &Path, assets_root: Option<&Path>) {
-    if !path.is_file() { return; }
-    if let Some(assets) = assets_root {
-        if let (Ok(runner_path), Ok(assets_path)) = (fs::canonicalize(path), fs::canonicalize(assets)) {
-            if runner_path.starts_with(&assets_path) {
-                return;
-            }
-        }
-    }
-    let original = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) => {
-            log_permission_reset_warning(format!("Could not read {}: {}", path.display(), err));
-            return;
-        }
-    };
-    let updated = strip_run1_kit3_patches(&original);
-    if updated != original {
-        match fs::write(path, updated) {
-            Ok(()) => eprintln!("[permission-reset] Stripped Run 1 permission blocks from {}", path.display()),
-            Err(err) => log_permission_reset_warning(format!("Could not strip Run 1 blocks from {}: {}", path.display(), err)),
-        }
-    }
-}
-
 fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
     let Some(assets) = assets_root else { return; };
-    let zip_path = assets.join("activity-bench-kit.zip");
+    let zip_path = assets.join(KIT_ZIP);
     if !zip_path.is_file() { return; }
     let file = match fs::File::open(&zip_path) {
         Ok(file) => file,
@@ -4562,10 +4356,10 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
         }
     };
     for name in [
-        "activity-bench-kit/universal/universal_fairkit.py",
-        "activity-bench-kit/universal/README.md",
+        "universal/universal_fairkit.py",
+        "universal/README.md",
     ] {
-        let mut entry = match archive.by_name(name) {
+        let mut entry = match archive.by_name(&format!("{KIT_DIR}/{name}")) {
             Ok(entry) => entry,
             Err(_) => continue,
         };
@@ -4575,7 +4369,7 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
             log_permission_reset_warning(format!("Could not read {} from kit ZIP: {}", name, err));
             continue;
         }
-        let dst = root.join(name.trim_start_matches("activity-bench-kit/"));
+        let dst = root.join(name);
         if fs::read(&dst).map(|existing| existing == bytes).unwrap_or(false) { continue; }
         if let Some(parent) = dst.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
@@ -4604,13 +4398,13 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
 }
 
 /// Refreshes an old kit's scripts\setup.ps1 and scripts\run_bench.ps1 from the bundled
-/// kit scripts. Linked kit folders are not synced like the Alternate Kit tree, so a kit
+/// kit scripts. A kit folder is only synced when it runs or builds, so a kit
 /// set up with an older Meridian keeps its original scripts forever: a victory-only scanner
 /// then skips builds the current kit runs fine (for example Dagorhir or funk-larp). The
 /// refresh only replaces a script that predates the current one, judged by a marker the
 /// current script carries, backs the old copy up first and logs what it did. A missing
 /// script is written from the bundled copy when the kit folder exists and is writable.
-fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &str) -> Vec<String> {
+fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>) -> Vec<String> {
     let mut write_errors = Vec::new();
     let Some(assets) = assets_root else { return write_errors; };
     let checks: &[(&str, &str)] = &[
@@ -4619,7 +4413,7 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &
     ];
     for (name, marker) in checks {
         let installed = root.join("scripts").join(name);
-        let bundled = assets.join(kit_dir).join("scripts").join(name);
+        let bundled = assets.join(KIT_DIR).join("scripts").join(name);
         if !bundled.is_file() { continue; }
         if !installed.exists() {
             if !root.is_dir() { continue; }
@@ -4662,19 +4456,19 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>, kit_dir: &
     write_errors
 }
 
-fn standard_setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: &[String]) -> String {
+fn setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: &[String]) -> String {
     if root.as_os_str().is_empty() {
-        return "Save-Game Kit (kit4) folder not found. Unzip the whole Meridian release and keep the kit4 folder next to the Meridian exe".to_string();
+        return "Activity Kit folder not found. Unzip the whole Meridian release and keep the activity-kit folder next to the Meridian exe".to_string();
     }
-    let mut message = format!("Save-Game Kit (kit4) setup.ps1 was not found in {}", root.display());
+    let mut message = format!("Activity Kit setup.ps1 was not found in {}", root.display());
     if !write_errors.is_empty() {
         message.push_str(&format!(". {}", write_errors.join(". ")));
     } else if assets_root.is_none() {
         message.push_str(". The bundled kit assets were not found, so the kit could not be restored. Check the [assets] lines in the Meridian log");
     } else if !root.is_dir() {
         message.push_str(". The folder does not exist and is not under the Meridian kits folder, so it was not recreated");
-    } else if !assets_root.map(|a| a.join(STANDARD_KIT_DIR).join("scripts").join("setup.ps1").is_file()).unwrap_or(false) {
-        message.push_str(". The bundled kit 4 has no scripts\\setup.ps1 to restore it from");
+    } else if !assets_root.map(|a| a.join(KIT_DIR).join("scripts").join("setup.ps1").is_file()).unwrap_or(false) {
+        message.push_str(". The bundled kit has no scripts\\setup.ps1 to restore it from");
     }
     message
 }
@@ -4783,7 +4577,7 @@ fn push_bench_profile_list_arg(cmd: &mut tokio::process::Command, flag: &str, va
     }
 }
 
-fn kit_permission_reset_paths(_use_kit3: bool, root: &Path) -> Vec<PathBuf> {
+fn kit_permission_reset_paths(root: &Path) -> Vec<PathBuf> {
     let dirs: &[&str] = &["results", "zips", "gamelogs", "studio-logs"];
     dirs.iter().map(|dir| root.join(dir)).collect()
 }
@@ -4824,7 +4618,7 @@ struct BlockedFolder {
 }
 
 /// Probe-writes a small temp file in `path`, or makes a folder in its deepest existing parent, and removes
-/// it again, mirroring the Alternate Kit's Test-KitFolderWritable preflight. Returns the
+/// it again, like the kit's own Test-KitFolderWritable check. Returns the
 /// folder that was probed, or a structured `BlockedFolder` naming the blocked folder.
 /// `what` says what the folder is needed for, for the error message.
 fn probe_folder_writable_detailed(path: &Path, what: &str) -> Result<PathBuf, BlockedFolder> {
@@ -4870,9 +4664,7 @@ fn probe_folder_writable(path: &Path, what: &str) -> Result<PathBuf, String> {
     probe_folder_writable_detailed(path, what).map_err(|blocked| blocked.message)
 }
 
-/// Pre-flight write-permission checks before the first write of a Standard Kit run or
-/// before runner.json writes. The Alternate Kit checks these folders inside its
-/// run_bench.ps1; the Standard Kit's runner is user-supplied, so Meridian checks them here.
+/// Pre-flight write-permission checks before the first write of a kit run or before runner.json writes.
 /// `wants` pairs each probed path with what it is needed for, for the error message.
 fn check_folders_writable(wants: &[(&'static str, PathBuf)]) -> Result<(), String> {
     check_folders_writable_detailed(wants).map_err(|blocked| blocked_stop_message(&blocked))
@@ -4909,7 +4701,7 @@ fn blocked_stop_message(blocked: &[BlockedFolder]) -> String {
     text
 }
 
-/// The paths the Standard Kit setup pre-flight must be able to write to: the kit's
+/// The paths the kit setup pre-flight must be able to write to: the kit's
 /// builds folder (runner.json, catalog, queue.txt), the kit folder itself (queue.txt
 /// is written directly there, so the folder is probed, never the file), and the work
 /// folder the build's <slug>-src clone is created in.
@@ -4921,13 +4713,11 @@ fn setup_write_targets(root: &Path, work_dir: &Path, slug: &str) -> Vec<(&'stati
     ]
 }
 
-/// True when a failed Standard Kit run may be re-run once with a forced 2048 MB NVIDIA
-/// shader heap. The Alternate Kit retries inside its run_bench.ps1, so its runs are
-/// never retried here. A run that was aborted, cancelled, disk-guard stopped or handed
+/// True when a failed kit run may be re-run once with a forced 2048 MB NVIDIA
+/// shader heap. A run that was aborted, cancelled, disk-guard stopped or handed
 /// off to an elevated window is not retried, nor is a run whose build already offered
 /// or defaulted to a 2048 MB heap profile, and only one retry happens per run.
-fn standard_heap_retry_eligible(
-    use_kit3: bool,
+fn heap_retry_eligible(
     exit_code: i32,
     configured_heap_mb: Option<u32>,
     aborted: bool,
@@ -4940,13 +4730,13 @@ fn standard_heap_retry_eligible(
     // The heap profile is an NVIDIA driver setting: the kit skips it on other GPUs, so a
     // retry there would only repeat the same failed run.
     if !nvidia_gpu { return false; }
-    if use_kit3 || already_retried || aborted || cancelled || exit_code == 0 { return false; }
+    if already_retried || aborted || cancelled || exit_code == 0 { return false; }
     if guard_reason.is_some() || elevated_handoff.is_some() { return false; }
     configured_heap_mb.unwrap_or(0) < 2048
 }
 
-/// Persists one Standard Kit heap retry in the project state so the Results screen can
-/// badge it: the Standard Kit's own result files carry no heap retry fields. The record
+/// Persists one kit heap retry in the project state so the Results screen can
+/// badge it: the kit's own result files carry no heap retry fields. The record
 /// is keyed by the results ZIP path the retry produced, when it produced one.
 fn record_heap_retry_metadata(zip_path: Option<&Path>, initial_exit_code: i32) {
     let entry = json!({
@@ -5046,7 +4836,7 @@ fn choose_run_item(project: &Value, slug: Option<String>, queue_mode: bool) -> R
             "slug": requested,
             "name": requested,
             "revision": "latest",
-            "test_kit": project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"),
+            "test_kit": project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY),
             "exe_path": ""
         }));
     }
@@ -5063,7 +4853,7 @@ fn choose_run_item(project: &Value, slug: Option<String>, queue_mode: bool) -> R
 
 fn item_kit(project: &Value, item: &Value) -> String {
     let raw = item.get("test_kit").and_then(|v| v.as_str())
-        .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or("standard");
+        .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or(KIT_KEY);
     normalize_kit(raw)
 }
 
@@ -5077,7 +4867,7 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
 }
 
 /// `heap_override` replaces the build's own NVIDIA heap profile for this run: the
-/// Standard Kit heap retry re-runs a failed build once with a forced 2048 MB profile.
+/// heap retry re-runs a failed build once with a forced 2048 MB profile.
 fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: Option<u32>) -> Result<PreparedRun, String> {
     let st = read_state();
     let idx = active_index(&st);
@@ -5092,7 +4882,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     }
     let exe_path = resolve_executable_path(&project, &item, &target_slug);
     let kit_raw = item.get("test_kit").and_then(|v| v.as_str())
-        .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or("standard");
+        .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or(KIT_KEY);
     let game_exe = project.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let bench_profile = resolve_bench_profile(&project, &item, &target_slug);
     let build_config = resolve_build_config(&project, &item, &target_slug);
@@ -5129,160 +4919,80 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     if let Some(id) = item_id.as_deref() {
         set_queue_status(Some(id), "running", "");
     }
-    let standard_root = project_root(&project);
+    let own_root = project_root(&project);
     let assets_root = find_bundled_assets_root(&project);
-    if normalize_kit(kit_raw) != "kit3" {
-        if let Some(assets) = &assets_root {
-            if let Err(err) = ensure_standard_kit_root(&standard_root, assets) {
-                return prepare_fail(item_id.as_deref(), format!("Could not recreate the Save-Game Kit (kit4) folder: {}", err));
-            }
+    if let Some(assets) = &assets_root {
+        if let Err(err) = ensure_kit_root(&own_root, assets) {
+            return prepare_fail(item_id.as_deref(), format!("Could not recreate the Activity Kit folder: {}", err));
         }
     }
-    let use_kit3 = normalize_kit(kit_raw) == "kit3" || !standard_root.join("Start-Bench.ps1").is_file();
-    let guard_stop_root;
-    let mut pre_run_notes: Vec<String>;
-    let mut command = if use_kit3 {
-        let Some(source_root) = assets_root.as_ref().map(|assets| assets.join("kit3")).filter(|p| p.is_dir())
-            .or_else(|| find_kit3_root(&project)) else {
-            return prepare_fail(item_id.as_deref(), "Alternate Kit folder not found.".to_string());
-        };
-        let root = app_data_dir().join("kits").join("kit3");
-        if let Err(err) = sync_kit3_tree(&source_root, &root) {
-            return prepare_fail(item_id.as_deref(), format!("Could not sync Alternate Kit from bundled assets: {}", err));
+    let root = run_kit_root(&project);
+    reset_kit_permissions(&kit_permission_reset_paths(&root));
+    // Pre-flight write checks, before the runner or Meridian's runner.json update writes
+    // anything: this build's folder in the kit (runner.json and the play scripts are
+    // read and rewritten around the run). The results folder is handled below so an
+    // Access is denied (os error 5) results folder falls back instead of blocking.
+    if let Err(message) = check_folders_writable(&[
+        ("the build's folder in the kit", root.join("builds").join(&target_slug)),
+    ]) {
+        return prepare_fail(item_id.as_deref(), message);
+    }
+    if let Some(assets) = &assets_root {
+        if let Err(err) = sync_kit_from_assets(assets, &root) {
+            return prepare_fail(item_id.as_deref(), format!("Could not sync the Activity Kit from bundled assets: {}", err));
         }
-        reset_kit_permissions(&kit_permission_reset_paths(true, &root));
-        refresh_stale_kit_scripts(&root, assets_root.as_deref(), ALTERNATE_KIT_DIR);
-        repair_activity_kit_scripts(&root);
-        refresh_kit_universal_files(&root, assets_root.as_deref());
-        guard_stop_root = root.clone();
-        let runner = root.join("Start-Bench.ps1");
-        if !runner.is_file() {
-            return prepare_fail(item_id.as_deref(), "Alternate Kit Start-Bench.ps1 not found.".to_string());
-        }
-        eprintln!(
-            "[permission-reset] Alternate Kit Start-Bench.ps1: script reset {}; wrapper/Rust reset always runs ({})",
-            if script_has_permission_reset(&runner) { "active" } else { "unavailable" },
-            runner.display()
-        );
-        let wrapper = prepare_kit3_wrapper();
-        if wrapper.is_none() {
-            eprintln!("[permission-reset] Alternate Kit: generated wrapper unavailable; using Rust fallback");
-        }
-        let mut cmd = tokio::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]);
-        hide_powershell_console(&mut cmd);
-        apply_family_env(&mut cmd, family);
-        if let Some(wrapper_path) = wrapper {
-            cmd.arg(wrapper_path)
-               .arg("-Runner").arg(&runner)
-               .arg("-KitRoot").arg(&root);
-        } else {
-            cmd.arg(&runner);
-        }
-        if !target_slug.is_empty() {
-            let mut runner_args = vec!["-Only".to_string(), target_slug.clone()];
-            append_nvidia_heap_args(&mut runner_args, build_config.nvidia_heap_mb);
-            cmd.args(&runner_args);
-        }
-        if let Some(profile_key) = explicit_profile.as_deref() {
-            cmd.env("BENCH_PROFILE", profile_key);
-        }
-        let extra_existing = std::env::var("BENCH_EXTRA_ENV").unwrap_or_default();
-        cmd.env("BENCH_BUILD_EXE", &exe_path)
-           .env("BENCH_GAME_EXE", &game_exe)
-           .env("BENCH_BUILD_NAME", &name)
-           .env("BENCH_BUILD_SLUG", &target_slug)
-           .env("BENCH_COMMIT_ID", &revision)
-           .env("BENCH_EXTRA_ENV", kit_extra_env(&extra_existing));
-        if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
-            cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
-        }
-        cmd.env("BENCH_BUILD_DIR", work_dir(&project));
-        if allow_no_etw(&project) {
-            cmd.env("BENCH_ALLOW_NO_ETW", "1");
-        }
-        // The kit's own pre-flight runs inside run_bench.ps1, so give it a writable results
-        // root here when the kit's results folder is write-denied (os error 5).
-        let (results_root, notes) = resolve_results_root(&root, &project);
-        if let ResultsRoot::Blocked(message) = &results_root {
-            return prepare_fail(item_id.as_deref(), message.clone());
-        }
-        if let ResultsRoot::Fallback(fallback) = &results_root {
-            cmd.env("BENCH_RESULTS_DIR", fallback.to_string_lossy().to_string());
-        }
-        pre_run_notes = notes;
-        cmd.current_dir(&root);
-        cmd
-    } else {
-        let root = standard_root.clone();
-        reset_kit_permissions(&kit_permission_reset_paths(false, &root));
-        // Pre-flight write checks, before the runner or Meridian's runner.json update writes
-        // anything: this build's folder in the kit (runner.json and the play scripts are
-        // read and rewritten around the run). The results folder is handled below so an
-        // Access is denied (os error 5) results folder falls back instead of blocking.
-        if let Err(message) = check_folders_writable(&[
-            ("the build's folder in the kit", root.join("builds").join(&target_slug)),
-        ]) {
-            return prepare_fail(item_id.as_deref(), message);
-        }
-        if let Some(assets) = &assets_root {
-            if let Err(err) = sync_standard_kit_from_assets(assets, &root) {
-                return prepare_fail(item_id.as_deref(), format!("Could not sync the Save-Game Kit (kit4) from bundled assets: {}", err));
-            }
-            let src_zip = assets.join("activity-bench-kit.zip");
-            if src_zip.is_file() {
-                let dst_zip = app_data_dir().join("kits").join("activity-bench-kit.zip");
-                if let Err(err) = copy_if_changed(&src_zip, &dst_zip) {
-                    return prepare_fail(item_id.as_deref(), format!("Could not sync Alternate Kit ZIP from bundled assets: {}", err));
-                }
-            }
-        }
-        refresh_stale_kit_scripts(&root, assets_root.as_deref(), STANDARD_KIT_DIR);
-        repair_activity_kit_scripts(&root);
-        refresh_kit_universal_files(&root, assets_root.as_deref());
+    }
+    refresh_stale_kit_scripts(&root, assets_root.as_deref());
+    repair_activity_kit_scripts(&root);
+    refresh_kit_universal_files(&root, assets_root.as_deref());
+    // The kit in app data has no queue of the project: Start-Bench.ps1 adds the build to it.
+    if root == own_root {
         if let Err(err) = kit_runner::enqueue_installed(&root, &project, &target_slug) {
             return prepare_fail(item_id.as_deref(), err);
         }
-        guard_stop_root = root.clone();
-        let runner = root.join("Start-Bench.ps1");
-        eprintln!(
-            "[permission-reset] Start-Bench.ps1: script reset {}; Rust fallback reset always runs ({})",
-            if script_has_permission_reset(&runner) { "active" } else { "unavailable" },
-            runner.display()
-        );
-        let mut cmd = tokio::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner);
-        cmd.args(runner_args_for_build(&target_slug, build_config.nvidia_heap_mb));
-        hide_powershell_console(&mut cmd);
-        apply_family_env(&mut cmd, family);
-        // Pass selected build paths through environment; Start-Bench.ps1 reads them.
-        if let Some(profile_key) = explicit_profile.as_deref() {
-            cmd.env("BENCH_PROFILE", profile_key);
-        }
-        let extra_existing = std::env::var("BENCH_EXTRA_ENV").unwrap_or_default();
-        cmd.env("BENCH_BUILD_EXE", &exe_path)
-           .env("BENCH_GAME_EXE", &game_exe)
-           .env("BENCH_BUILD_DIR", work_dir(&project))
-           .env("BENCH_BUILD_NAME", &name)
-           .env("BENCH_BUILD_SLUG", &target_slug)
-           .env("BENCH_COMMIT_ID", &revision)
-           .env("BENCH_EXTRA_ENV", kit_extra_env(&extra_existing));
-        if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
-            cmd.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
-        }
-        let (results_root, notes) = resolve_results_root(&root, &project);
-        if let ResultsRoot::Blocked(message) = &results_root {
-            return prepare_fail(item_id.as_deref(), message.clone());
-        }
-        if let ResultsRoot::Fallback(fallback) = &results_root {
-            cmd.env("BENCH_RESULTS_DIR", fallback.to_string_lossy().to_string());
-        }
-        pre_run_notes = notes;
-        cmd.current_dir(&root);
-        cmd
-    };
+    }
+    let runner = root.join("Start-Bench.ps1");
+    if !runner.is_file() {
+        return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole Meridian release and keep the activity-kit folder next to the Meridian exe.".to_string());
+    }
+    eprintln!(
+        "[permission-reset] Start-Bench.ps1: script reset {}; Rust fallback reset always runs ({})",
+        if script_has_permission_reset(&runner) { "active" } else { "unavailable" },
+        runner.display()
+    );
+    let mut command = tokio::process::Command::new("powershell");
+    command.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner);
+    command.args(runner_args_for_build(&target_slug, build_config.nvidia_heap_mb));
+    hide_powershell_console(&mut command);
+    apply_family_env(&mut command, family);
+    // Pass selected build paths through environment; Start-Bench.ps1 reads them.
+    if let Some(profile_key) = explicit_profile.as_deref() {
+        command.env("BENCH_PROFILE", profile_key);
+    }
+    let extra_existing = std::env::var("BENCH_EXTRA_ENV").unwrap_or_default();
+    command.env("BENCH_BUILD_EXE", &exe_path)
+        .env("BENCH_GAME_EXE", &game_exe)
+        .env("BENCH_BUILD_DIR", work_dir(&project))
+        .env("BENCH_BUILD_NAME", &name)
+        .env("BENCH_BUILD_SLUG", &target_slug)
+        .env("BENCH_COMMIT_ID", &revision)
+        .env("BENCH_EXTRA_ENV", kit_extra_env(&extra_existing));
+    if let Some(mb) = normalize_nvidia_heap_mb(build_config.nvidia_heap_mb) {
+        command.env("BENCH_NVIDIA_HEAP_MB", mb.to_string());
+    }
+    if allow_no_etw(&project) {
+        command.env("BENCH_ALLOW_NO_ETW", "1");
+    }
+    let (results_root, mut pre_run_notes) = resolve_results_root(&root, &project);
+    if let ResultsRoot::Blocked(message) = &results_root {
+        return prepare_fail(item_id.as_deref(), message.clone());
+    }
+    if let ResultsRoot::Fallback(fallback) = &results_root {
+        command.env("BENCH_RESULTS_DIR", fallback.to_string_lossy().to_string());
+    }
+    command.current_dir(&root);
     command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    if let Some(problem) = game_path_problem(&game_exe, &guard_stop_root) {
+    if let Some(problem) = game_path_problem(&game_exe, &root) {
         return prepare_fail(item_id.as_deref(), problem);
     }
     pre_run_notes.insert(0, format!("Build family: {}", family));
@@ -5294,18 +5004,18 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     // Notes only: a finding never changes or stops a kit run.
     pre_run_notes.extend(freecam_run::pre_run_findings(Path::new(&exe_path), Path::new(&game_exe), family)
         .into_iter().map(|finding| format!("Pre-check: {}", finding.message)));
-    let mut guard_paths = vec![guard_stop_root.clone(), work_dir(&project)];
+    let mut guard_paths = vec![root.clone(), work_dir(&project)];
     if let Some(path) = project.get("cache_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
         guard_paths.push(PathBuf::from(path));
     }
     let guard_roots = normalize_guard_roots(guard_paths);
-    let reset_paths = kit_permission_reset_paths(use_kit3, &guard_stop_root);
+    let reset_paths = kit_permission_reset_paths(&root);
     Ok(PreparedRun {
         command, item_id, name, kit_label: kit_label(kit_raw),
         pass_sequence: latest_run_summary_passes(&project),
         disk_guard_gb: project_disk_guard_gb(&project),
-        guard_roots, guard_stop_root, reset_paths,
-        use_kit3, configured_heap_mb, target_slug,
+        guard_roots, guard_stop_root: root, reset_paths,
+        configured_heap_mb, target_slug,
         pre_run_notes, game_names,
     })
 }
@@ -5479,7 +5189,7 @@ fn kit_stop_reason(line: &str) -> Option<String> {
     line.starts_with("STOP: ").then(|| line.to_string())
 }
 
-/// Keeps a failed Save-Game Kit run for the Results page: the kit packs no ZIP for it.
+/// Keeps a failed kit run for the Results page: the kit packs no ZIP for it.
 fn record_failed_kit_run(project: &mut Value, slug: &str, reason: &str, folder: &Path, date: &str) {
     if !project.get("failed_kit_runs").is_some_and(|v| v.is_array()) { project["failed_kit_runs"] = json!([]); }
     if let Some(list) = project["failed_kit_runs"].as_array_mut() {
@@ -5709,7 +5419,7 @@ struct SetupRefresh {
 }
 
 fn stale_setup(prepared: &PreparedRun, run_slug: Option<String>, queue_mode: bool) -> Option<SetupRefresh> {
-    if prepared.use_kit3 || prepared.target_slug.is_empty() { return None; }
+    if prepared.target_slug.is_empty() { return None; }
     let st = read_state();
     let info_path = build_info_path(&work_dir(active_project(&st)), &prepared.target_slug);
     let info_text = fs::read_to_string(&info_path).ok()?;
@@ -5896,12 +5606,11 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             let _ = failed_runs(active_project(&st));
             let _ = ctx.app.emit("run:completed", json!({"cancelled": marker, "ok": false}));
         }
-        // Standard Kit heap retry: when the first attempt failed without a heap profile
-        // configured, re-run it once with a forced 2048 MB profile. The Alternate Kit's
-        // runner owns its own retry inside run_bench.ps1, so its runs are left alone.
+        // Heap retry: when the first attempt failed without a heap profile
+        // configured, re-run it once with a forced 2048 MB profile.
         let mut heap_retried = false;
-        if standard_heap_retry_eligible(
-            prepared.use_kit3, finished.exit_code, prepared.configured_heap_mb,
+        if heap_retry_eligible(
+            finished.exit_code, prepared.configured_heap_mb,
             aborted, had_cancel, guard_reason.as_deref(), elevated_handoff.as_deref(), false,
             nvidia_gpu_detected(),
         ) {
@@ -5993,7 +5702,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             "waiting" => record.finish("interrupted", "The run goes on in an elevated window."),
             _ => record.finish("failed", guard_reason.as_deref().or(kit_reason.as_deref()).unwrap_or("The run failed.")),
         }
-        if final_status == "error" && !prepared.use_kit3 && !had_zip {
+        if final_status == "error" && !had_zip {
             let reason = guard_reason.clone().or_else(|| kit_reason.clone())
                 .unwrap_or_else(|| format!("The run failed with exit {}. The Live Console and the log folder show more.", finished.exit_code));
             let mut st = read_state();
@@ -6429,7 +6138,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
     let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+    let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
     if queue_has_build(&queue, &project, &slug, &kit) {
         let msg = "Build already in queue".to_string();
         let active = active_project(&st);
@@ -6475,7 +6184,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
 }
 
 
-/// Brings a Standard Kit setup.ps1's source-fetch step up to the Alternate Kit's clone
+/// Gives the source-fetch step of an older kit's setup.ps1 the current clone
 /// safety before Meridian ports it into `.dora-build-<slug>.ps1`: clone into
 /// `<build>-src.tmp`, remove a stale temp clone, rename into place only after
 /// `git clone` exits 0, rename an invalid `<build>-src` to `<build>-src.broken-<stamp>`
@@ -6490,7 +6199,7 @@ fn patch_setup_source_safety(original: &str) -> String {
         text = text.replace(old_fetch, new_fetch);
     }
     let onedrive_anchor = "if (-not [Environment]::Is64BitOperatingSystem) { Fail 'This needs 64-bit Windows 10 or 11.' }\n";
-    let onedrive_block = "if (-not [Environment]::Is64BitOperatingSystem) { Fail 'This needs 64-bit Windows 10 or 11.' }\nif ($Kit -like '*\\OneDrive\\*') {\n    Warn 'The kit path is under OneDrive. Cloud sync can lock .git files and cause incomplete clones.'\n    Warn 'Move the kit to a normal local folder, for example C:\\activity-bench-kit, before Setup.'\n}\n";
+    let onedrive_block = "if (-not [Environment]::Is64BitOperatingSystem) { Fail 'This needs 64-bit Windows 10 or 11.' }\nif ($Kit -like '*\\OneDrive\\*') {\n    Warn 'The kit path is under OneDrive. Cloud sync can lock .git files and cause incomplete clones.'\n    Warn 'Move the kit to a normal local folder, for example C:\\activity-kit, before Setup.'\n}\n";
     if !text.contains("*\\OneDrive\\*") && text.contains(onedrive_anchor) {
         text = text.replacen(onedrive_anchor, onedrive_block, 1);
     }
@@ -6630,36 +6339,27 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     let assets_root_opt = find_bundled_assets_root(&project);
     let setup_path = root.join("scripts").join("setup.ps1");
     if let Some(assets) = assets_root_opt.as_deref() {
-        if let Err(err) = ensure_standard_kit_root(&root, assets) {
-            return Ok(json!({"ok": false, "message": format!("Could not recreate the Save-Game Kit (kit4) folder: {}", err)}));
+        if let Err(err) = ensure_kit_root(&root, assets) {
+            return Ok(json!({"ok": false, "message": format!("Could not recreate the Activity Kit folder: {}", err)}));
         }
         if root.is_dir() {
-            if let Err(err) = sync_standard_kit_from_assets(assets, &root) {
-                return Ok(json!({"ok": false, "message": format!("Could not sync the Save-Game Kit (kit4) from bundled assets: {}", err)}));
+            if let Err(err) = sync_kit_from_assets(assets, &root) {
+                return Ok(json!({"ok": false, "message": format!("Could not sync the Activity Kit from bundled assets: {}", err)}));
             }
         }
     }
-    let refresh_errors = refresh_stale_kit_scripts(&root, assets_root_opt.as_deref(), STANDARD_KIT_DIR);
+    let refresh_errors = refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
     if !setup_path.is_file() {
-        return Ok(json!({"ok": false, "message": standard_setup_missing_message(&root, assets_root_opt.as_deref(), &refresh_errors)}));
+        return Ok(json!({"ok": false, "message": setup_missing_message(&root, assets_root_opt.as_deref(), &refresh_errors)}));
     }
-    if let Some(assets) = assets_root_opt.as_ref() {
-        let src_zip = assets.join("activity-bench-kit.zip");
-        if src_zip.is_file() {
-            let dst_zip = app_data_dir().join("kits").join("activity-bench-kit.zip");
-            if let Err(err) = copy_if_changed(&src_zip, &dst_zip) {
-                return Ok(json!({"ok": false, "message": format!("Could not sync Alternate Kit ZIP from bundled assets: {}", err)}));
-            }
-        }
-    }
-    reset_kit_permissions(&kit_permission_reset_paths(false, &root));
+    reset_kit_permissions(&kit_permission_reset_paths(&root));
     // Pre-flight write checks before Setup writes the catalog, the build helper script and
     // later runner.json: the kit's builds folder (runner.json, catalog, queue.txt) and the
     // work folder the build's <slug>-src clone is created in.
     if let Err(message) = check_folders_writable(&setup_write_targets(&root, &work_dir, &slug)) {
         return Ok(json!({"ok": false, "message": message}));
     }
-    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref(), STANDARD_KIT_DIR);
+    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
     repair_activity_kit_scripts(&root);
     refresh_kit_universal_files(&root, assets_root_opt.as_deref());
     let catalog_path = root.join("builds").join("catalog.txt");
@@ -6707,8 +6407,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         }
     }
     let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
-    // Clone safety comes from the Alternate Kit's setup.ps1; the Standard Kit's own
-    // setup.ps1 gets the same fixes applied while Meridian ports it into the build script.
+    // An older kit's setup.ps1 gets the clone safety fixes while Meridian ports it into the build script.
     let effective_setup_source = patch_setup_source_safety(&effective_setup_source);
     let script_body = match setup_script::unattended(&effective_setup_source, has_viper) {
         Ok(text) => text,
@@ -7034,6 +6733,7 @@ pub fn run() {
     if select_freecam_on_launch(&mut startup) {
         let _ = write_state(&startup);
     }
+    if let Some(dir) = exe_dir() { carry_over_kit_settings(&dir); }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -7154,74 +6854,124 @@ mod tests {
     }
 
     #[test]
-    fn embedded_kits_unpack_kit4_as_standard_and_kit3_as_alternate() {
+    fn the_embedded_kit_unpacks() {
         let tmp = TestDir::new("embedded-assets");
-        let root = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_KIT3_ZIP).expect("unpack");
-        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
-            for rel in ["Start-Bench.ps1", "scripts/setup.ps1", "scripts/run_bench.ps1", "tools/PresentMon.exe", "tools/PresentMon-LICENSE.txt"] {
-                assert!(root.join(kit).join(rel).is_file(), "missing {}/{}", kit, rel);
-            }
+        let root = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP).expect("unpack");
+        for rel in ["Start-Bench.ps1", "scripts/setup.ps1", "scripts/run_bench.ps1", "scripts/memguard.ps1", "tools/PresentMon.exe", "tools/PresentMon-LICENSE.txt"] {
+            assert!(root.join(KIT_DIR).join(rel).is_file(), "missing {}", rel);
         }
-        assert!(root.join(STANDARD_KIT_DIR).join("scripts").join("memguard.ps1").is_file(), "kit 4 is the Standard Kit");
-        assert!(!root.join(ALTERNATE_KIT_DIR).join("scripts").join("memguard.ps1").exists(), "kit 3 is the Alternate Kit");
-        assert!(root.join("activity-bench-kit.zip").is_file());
-        let again = unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP, EMBEDDED_KIT3_ZIP).expect("reuse");
-        assert_eq!(root, again);
+        assert!(root.join(KIT_ZIP).is_file());
+        assert_eq!(root, unpack_embedded_assets(tmp.path(), EMBEDDED_KIT_ZIP).expect("reuse"));
+    }
+
+    #[test]
+    fn the_folders_of_older_kits_are_still_read() {
+        let tmp = TestDir::new("old-kits");
+        let (exe_dir, kits) = (tmp.path().join("Meridian"), tmp.path().join("kits"));
+        let own = exe_dir.join(KIT_DIR);
+        let linked = tmp.path().join("my-kit");
+        let folders = [&own, &linked, &exe_dir.join("kit4"), &exe_dir.join("kit3"), &kits.join("kit3"), &kits.join("activity-bench-kit")];
+        for folder in folders { fs::create_dir_all(folder.join("results")).unwrap(); }
+        fs::write(own.join("Start-Bench.ps1"), "# kit").unwrap();
+        let project = json!({"root": own.to_string_lossy(), "test_kit": "kit3", "kit3_root": linked.to_string_lossy()});
+        let roots = kit_roots_in(&project, Some(&exe_dir), &kits);
+        assert_eq!(roots.iter().collect::<Vec<_>>(), folders, "each folder once, the one that runs use first");
+
+        let failed = exe_dir.join("kit3").join("failed_runs").join("20260101-090200");
+        fs::create_dir_all(&failed).unwrap();
+        fs::write(failed.join("run_summary.json"), r#"{"overallStatus":"FAILED","stopReason":"it closed"}"#).unwrap();
+        assert_eq!(kept_failed_runs(&roots)[0]["reason"], "it closed");
+        assert_eq!(kit_run_folders(&roots).len(), roots.len() * 3);
+
+        let project = json!({"root": linked.to_string_lossy()});
+        fs::write(linked.join("Start-Bench.ps1"), "# kit").unwrap();
+        fs::create_dir_all(linked.join("zips")).unwrap();
+        fs::write(linked.join("zips").join("run-ss.zip"), "PK").unwrap();
+        assert_eq!(active_zips_dir(&project), linked.join("zips"));
+    }
+
+    #[test]
+    fn an_update_keeps_the_game_and_work_folder_of_kit_4() {
+        let tmp = TestDir::new("carry-over");
+        for dir in [KIT_DIR, "kit4"] { fs::create_dir_all(tmp.path().join(dir)).unwrap(); }
+        let new = tmp.path().join(KIT_DIR).join("config.ps1");
+        fs::copy(repo_assets().join(KIT_DIR).join("config.ps1"), &new).unwrap();
+        fs::write(tmp.path().join("kit4").join("config.ps1"), "$GameExe = 'D:\\g.exe'\r\n$BuildsDir = 'E:\\work'\r\n").unwrap();
+        carry_over_kit_settings(tmp.path());
+        let text = fs::read_to_string(&new).unwrap();
+        assert_eq!(kit_config_value(&text, "GameExe").as_deref(), Some("D:\\g.exe"));
+        assert_eq!(kit_config_value(&text, "BuildsDir").as_deref(), Some("E:\\work"));
+        fs::write(&new, "$GameExe = 'F:\\new.exe'\n$BuildsDir = ''\n").unwrap();
+        carry_over_kit_settings(tmp.path());
+        assert_eq!(kit_config_value(&fs::read_to_string(&new).unwrap(), "GameExe").as_deref(), Some("F:\\new.exe"), "a newer choice stays");
+    }
+
+    /// What the Activity Kit takes over from kit 3.
+    #[test]
+    fn the_kit_has_the_fixes_of_kit_3() {
+        let read = |file: &str| fs::read_to_string(repo_assets().join(KIT_DIR).join(file)).unwrap();
+        let catalog = read("builds/catalog.txt");
+        assert!(!catalog.contains("/example/"));
+        for row in [
+            "jaxe|JAXE|https://git.gtahub.st/MrEikka/jaxe|", "darner|Darner|https://git.gtahub.st/TrustNo1/Darner|",
+            "hyphen|hyphen|https://github.com/fxceless/victory-fork|", "victory-xmem|VIctory-xmem|https://github.com/lobomfz/VIctory-xmem|",
+            "revictory|ReVIctory|https://github.com/ReTerryDavis/ReVIctory|", "victory-bogdy|VIctory Bogdy|https://github.com/ByBogdy/victory-bogdy|",
+        ] {
+            assert_eq!(catalog.lines().filter(|line| line.starts_with(row)).count(), 1, "{row}");
+        }
+        assert!(read("Start-Bench.ps1").contains("'dilih', 'game_scarlett_master'"));
+        assert!(!read("scripts/setup.ps1").contains("game.exe"));
+        let bench = read("scripts/bench.ps1");
+        let cleanup = &bench[bench.find("} finally {\n    Remove-Item (Join-Path $Kit 'memguard.pid')").unwrap()..];
+        assert!(cleanup.find("Stop-Process -Id $pm.Id").unwrap() < cleanup.find("Clear-OrphanBenchEtwSessions").unwrap());
+        assert!(bench.contains("$pm.PriorityClass = 'High'"), "kit 4's own fix stays");
     }
 
     /// Setup makes the Git address by adding `.git` to the page address. GitLab hosts answer
     /// `<page>/.git` with their sign-in page, so a slash at the end must not reach it.
     #[test]
     fn setup_drops_a_slash_at_the_end_of_a_build_address() {
-        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
-            let setup = fs::read_to_string(repo_assets().join(kit).join("scripts/setup.ps1")).unwrap();
-            assert!(setup.contains("Url = $f[2].Trim().TrimEnd('/');"), "{kit}");
-        }
+        let setup = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/setup.ps1")).unwrap();
+        assert!(setup.contains("Url = $f[2].Trim().TrimEnd('/');"));
     }
 
     /// The Series S's own upscaler needs AMD's FSR files; ReVIve draws a black picture without them.
     /// The bench reads fps and draws from the window title, where ReVIve has them only when asked.
     #[test]
     fn victory_env_has_what_revive_needs() {
-        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
-            let env = fs::read_to_string(repo_assets().join(kit).join("builds/_auto/victory-env.ps1")).unwrap();
-            assert!(env.contains("Set-BuildEnv FIDELITYFX_DIR (Join-Path $Runtimes 'fsr')"), "{kit}");
-            assert!(env.contains("$env:LARP_CAPTION_DIAG = '1'"), "{kit}");
-        }
+        let env = fs::read_to_string(repo_assets().join(KIT_DIR).join("builds/_auto/victory-env.ps1")).unwrap();
+        assert!(env.contains("Set-BuildEnv FIDELITYFX_DIR (Join-Path $Runtimes 'fsr')"));
+        assert!(env.contains("$env:LARP_CAPTION_DIAG = '1'"));
     }
 
     #[test]
-    fn bundled_zips_match_their_kit_folders() {
-        for (zip_name, prefix, kit) in [("activity-bench-kit.zip", "activity-bench-kit/", STANDARD_KIT_DIR), ("kit3.zip", "kit3/", ALTERNATE_KIT_DIR)] {
-            let mut archive = zip::ZipArchive::new(fs::File::open(repo_assets().join(zip_name)).unwrap()).unwrap();
-            let kit_root = repo_assets().join(kit);
-            let mut on_disk = 0;
-            for entry in walkdir::WalkDir::new(&kit_root) {
-                let entry = entry.unwrap();
-                if !entry.file_type().is_file() || entry.file_name() == ".gitignore" { continue; }
-                on_disk += 1;
-                let rel = entry.path().strip_prefix(&kit_root).unwrap().to_string_lossy().replace('\\', "/");
-                let mut zipped = Vec::new();
-                archive.by_name(&format!("{}{}", prefix, rel)).unwrap_or_else(|_| panic!("{} lacks {}", zip_name, rel))
-                    .read_to_end(&mut zipped).unwrap();
-                assert_eq!(zipped, fs::read(entry.path()).unwrap(), "{} differs from {}/{}", zip_name, kit, rel);
-            }
-            assert_eq!(archive.len(), on_disk, "{} has extra entries", zip_name);
+    fn the_bundled_zip_matches_the_kit_folder() {
+        let mut archive = zip::ZipArchive::new(fs::File::open(repo_assets().join(KIT_ZIP)).unwrap()).unwrap();
+        let kit_root = repo_assets().join(KIT_DIR);
+        let mut on_disk = 0;
+        for entry in walkdir::WalkDir::new(&kit_root) {
+            let entry = entry.unwrap();
+            if !entry.file_type().is_file() || entry.file_name() == ".gitignore" { continue; }
+            on_disk += 1;
+            let rel = entry.path().strip_prefix(&kit_root).unwrap().to_string_lossy().replace('\\', "/");
+            let mut zipped = Vec::new();
+            archive.by_name(&format!("{}/{}", KIT_DIR, rel)).unwrap_or_else(|_| panic!("{} lacks {}", KIT_ZIP, rel))
+                .read_to_end(&mut zipped).unwrap();
+            assert_eq!(zipped, fs::read(entry.path()).unwrap(), "{} differs from the folder: {}", KIT_ZIP, rel);
         }
+        assert_eq!(archive.len(), on_disk, "{} has extra entries", KIT_ZIP);
     }
 
     #[test]
     fn bench_loop_start_time_is_set_before_it_is_read() {
-        for kit in [STANDARD_KIT_DIR, ALTERNATE_KIT_DIR] {
-            let source = fs::read_to_string(repo_assets().join(kit).join("scripts").join("bench.ps1")).unwrap();
-            let first = source.lines().find(|l| l.contains("$loopStart")).unwrap();
-            assert!(first.starts_with("$loopStart = Get-Date"), "{}: {}", kit, first);
-        }
+        let source = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts").join("bench.ps1")).unwrap();
+        let first = source.lines().find(|l| l.contains("$loopStart")).unwrap();
+        assert!(first.starts_with("$loopStart = Get-Date"), "{}", first);
     }
 
     #[test]
-    fn ported_kit4_setup_accepts_the_default_work_folder() {
-        let source = fs::read_to_string(repo_assets().join("kit4").join("scripts").join("setup.ps1")).unwrap();
+    fn ported_setup_accepts_the_default_work_folder() {
+        let source = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts").join("setup.ps1")).unwrap();
         assert!(source.contains("Press Enter to use $BuildsDir, or type another folder"));
         let ported = setup_script::unattended(&source, false).unwrap();
         let at = ported.find("function Read-Line(").unwrap();
@@ -7246,7 +6996,7 @@ mod tests {
     #[test]
     fn kit_builds_dir_follows_project_then_config_then_drive_default() {
         let tmp = TestDir::new("kit-builds-dir");
-        let kit = tmp.path().join("kit4");
+        let kit = tmp.path().join("kit");
         fs::create_dir_all(&kit).unwrap();
         let root = kit.ancestors().last().unwrap().to_path_buf();
         assert_eq!(kit_builds_dir(&json!({}), &kit), root.join("activity-bench-work"));
@@ -7261,7 +7011,7 @@ mod tests {
 
     #[test]
     fn kit_sync_keeps_the_game_and_work_folder_setup_saved() {
-        let bundled = fs::read_to_string(repo_assets().join("kit4").join("config.ps1")).unwrap();
+        let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("config.ps1")).unwrap();
         let installed = "$GameExe = 'D:\\it''s\\game.exe'\r\n$BuildsDir = 'E:\\work'\r\n";
         let merged = merge_kit_config(&bundled, installed);
         assert_eq!(kit_config_value(&merged, "GameExe").as_deref(), Some("D:\\it's\\game.exe"));
@@ -7273,7 +7023,7 @@ mod tests {
     #[test]
     fn builds_are_found_without_a_build_folder_setting() {
         let tmp = TestDir::new("default-work");
-        let kit = tmp.path().join("kit4");
+        let kit = tmp.path().join("kit");
         let work = tmp.path().join("work");
         fs::create_dir_all(work.join("build-info")).unwrap();
         fs::create_dir_all(work.join("a-run")).unwrap();
@@ -7287,43 +7037,43 @@ mod tests {
     }
 
     #[test]
-    fn kit4_next_to_the_exe_is_used_in_place() {
-        let tmp = TestDir::new("kit4-in-place");
+    fn the_kit_next_to_the_exe_is_used_in_place() {
+        let tmp = TestDir::new("kit-in-place");
         let release = tmp.path().join("Meridian");
-        assert!(standard_kit_in(&release).is_none());
-        let kit = release.join("kit4");
+        assert!(kit_in(&release).is_none());
+        let kit = release.join(KIT_DIR);
         fs::create_dir_all(kit.join("scripts")).unwrap();
-        fs::write(kit.join("Start-Bench.ps1"), "# kit 4\n").unwrap();
+        fs::write(kit.join("Start-Bench.ps1"), "# kit\n").unwrap();
         fs::write(kit.join("scripts").join("setup.ps1"), "# setup\n").unwrap();
-        assert_eq!(standard_kit_in(&release), Some(kit.clone()));
+        assert_eq!(kit_in(&release), Some(kit.clone()));
 
         // The exe folder is the assets root and the kit root at once: the sync is a no-op.
-        sync_standard_kit_from_assets(&release, &kit).unwrap();
+        sync_kit_from_assets(&release, &kit).unwrap();
         assert_eq!(fs::read_to_string(kit.join("scripts").join("setup.ps1")).unwrap(), "# setup\n");
 
-        let message = standard_setup_missing_message(Path::new(""), None, &[]);
-        assert!(message.contains("kit4 folder next to the Meridian exe"));
+        let message = setup_missing_message(Path::new(""), None, &[]);
+        assert!(message.contains("activity-kit folder next to the Meridian exe"));
     }
 
     #[test]
-    fn missing_standard_kit_folder_is_recreated_from_kit4() {
+    fn a_missing_kit_folder_is_recreated() {
         let tmp = TestDir::new("missing-kit-root");
         let kits_base = tmp.path().join("kits");
         let root = kits_base.join("2541b490fa3e4d5094092dd190fcc8d5");
         assert!(!root.exists());
-        assert!(ensure_standard_kit_root_in(&root, &repo_assets(), &kits_base).unwrap());
+        assert!(ensure_kit_root_in(&root, &repo_assets(), &kits_base).unwrap());
         for rel in ["Start-Bench.ps1", "scripts/setup.ps1", "scripts/run_bench.ps1", "scripts/memguard.ps1", "queue.txt", "builds/catalog.txt"] {
             assert!(root.join(rel).is_file(), "missing {}", rel);
         }
         assert_eq!(fs::read(root.join("scripts/setup.ps1")).unwrap(),
-            fs::read(repo_assets().join(STANDARD_KIT_DIR).join("scripts/setup.ps1")).unwrap());
+            fs::read(repo_assets().join(KIT_DIR).join("scripts/setup.ps1")).unwrap());
         // An existing folder is left to the normal sync.
-        assert!(!ensure_standard_kit_root_in(&root, &repo_assets(), &kits_base).unwrap());
+        assert!(!ensure_kit_root_in(&root, &repo_assets(), &kits_base).unwrap());
         // A missing folder outside Meridian's kits folder (a linked kit) is never created.
         let linked = tmp.path().join("elsewhere").join("my-kit");
-        assert!(!ensure_standard_kit_root_in(&linked, &repo_assets(), &kits_base).unwrap());
+        assert!(!ensure_kit_root_in(&linked, &repo_assets(), &kits_base).unwrap());
         assert!(!linked.exists());
-        assert!(!ensure_standard_kit_root_in(Path::new(""), &repo_assets(), &kits_base).unwrap());
+        assert!(!ensure_kit_root_in(Path::new(""), &repo_assets(), &kits_base).unwrap());
     }
 
     #[cfg(windows)]
@@ -7348,19 +7098,19 @@ mod tests {
     }
 
     #[test]
-    fn standard_kit_sync_takes_kit4_but_keeps_run_and_build_files() {
+    fn kit_sync_keeps_run_and_build_files() {
         let tmp = TestDir::new("standard-sync");
-        let src = tmp.path().join("kit4");
+        let src = tmp.path().join("bundled");
         let dst = tmp.path().join("installed");
         for dir in ["scripts", "builds/_auto", "builds/shadder", "saves/prologue/v6", "saves/city/v1", "results"] {
             fs::create_dir_all(src.join(dir)).unwrap();
         }
-        fs::write(src.join("Start-Bench.ps1"), "kit4 runner").unwrap();
+        fs::write(src.join("Start-Bench.ps1"), "new runner").unwrap();
         fs::write(src.join("scripts/memguard.ps1"), "watchdog").unwrap();
-        fs::write(src.join("builds/catalog.txt"), "kit4 catalog").unwrap();
-        fs::write(src.join("builds/_auto/larp-env.ps1"), "kit4 auto").unwrap();
-        fs::write(src.join("builds/shadder/play.ps1"), "kit4 shadder").unwrap();
-        fs::write(src.join("saves/prologue/v6/0"), "kit4 save").unwrap();
+        fs::write(src.join("builds/catalog.txt"), "new catalog").unwrap();
+        fs::write(src.join("builds/_auto/larp-env.ps1"), "new auto").unwrap();
+        fs::write(src.join("builds/shadder/play.ps1"), "new shadder").unwrap();
+        fs::write(src.join("saves/prologue/v6/0"), "new save").unwrap();
         fs::write(src.join("saves/city/v1/0"), "bundled city").unwrap();
         fs::write(src.join("queue.txt"), "bundled queue").unwrap();
         fs::write(src.join("results/x.json"), "bundled result").unwrap();
@@ -7368,7 +7118,7 @@ mod tests {
         for dir in ["scripts", "builds/dagorhir", "builds/shadder", "saves/prologue/v133", "saves/city/v9", "results"] {
             fs::create_dir_all(dst.join(dir)).unwrap();
         }
-        fs::write(dst.join("Start-Bench.ps1"), "kit3 runner").unwrap();
+        fs::write(dst.join("Start-Bench.ps1"), "old runner").unwrap();
         fs::write(dst.join("queue.txt"), "my queue").unwrap();
         fs::write(dst.join("builds/dagorhir/play.ps1"), "my build").unwrap();
         fs::write(dst.join("builds/shadder/play.ps1"), "my shadder").unwrap();
@@ -7376,26 +7126,26 @@ mod tests {
         fs::write(dst.join("saves/city/v9/0"), "my city").unwrap();
         fs::write(dst.join("results/run.json"), "my result").unwrap();
 
-        sync_standard_kit_tree(&src, &dst).unwrap();
+        sync_kit_tree(&src, &dst).unwrap();
 
         let read = |rel: &str| fs::read_to_string(dst.join(rel)).unwrap();
-        assert_eq!(read("Start-Bench.ps1"), "kit4 runner");
+        assert_eq!(read("Start-Bench.ps1"), "new runner");
         assert_eq!(read("scripts/memguard.ps1"), "watchdog");
-        assert_eq!(read("builds/catalog.txt"), "kit4 catalog");
-        assert_eq!(read("builds/_auto/larp-env.ps1"), "kit4 auto");
+        assert_eq!(read("builds/catalog.txt"), "new catalog");
+        assert_eq!(read("builds/_auto/larp-env.ps1"), "new auto");
         assert_eq!(read("queue.txt"), "my queue", "an existing queue.txt is kept");
         assert_eq!(read("builds/dagorhir/play.ps1"), "my build", "per-build files are kept");
         assert_eq!(read("builds/shadder/play.ps1"), "my shadder", "per-build files are kept");
         assert_eq!(read("results/run.json"), "my result");
         assert!(!dst.join("results/x.json").exists(), "results are never synced");
-        assert_eq!(read("saves/prologue/v6/0"), "kit4 save");
+        assert_eq!(read("saves/prologue/v6/0"), "new save");
         assert!(!dst.join("saves/prologue/v133").exists(), "old save versions are removed");
         assert_eq!(read("saves/city/v9/0"), "my city", "other save folders are only filled in");
         assert_eq!(read("saves/city/v1/0"), "bundled city");
 
         // A second sync with matching saves leaves them alone.
         let stamp = fs::metadata(dst.join("saves/prologue/v6/0")).unwrap().modified().unwrap();
-        sync_standard_kit_tree(&src, &dst).unwrap();
+        sync_kit_tree(&src, &dst).unwrap();
         assert_eq!(fs::metadata(dst.join("saves/prologue/v6/0")).unwrap().modified().unwrap(), stamp);
     }
 
@@ -7410,8 +7160,7 @@ mod tests {
         assert!(!kit_has_memory_watchdog(&kit), "the watchdog needs its limits file too");
         fs::write(kit.join("fair").join("memory.json"), "{}").unwrap();
         assert!(kit_has_memory_watchdog(&kit));
-        assert!(kit_has_memory_watchdog(&repo_assets().join(STANDARD_KIT_DIR)), "kit 4 brings its own watchdog");
-        assert!(!kit_has_memory_watchdog(&repo_assets().join(ALTERNATE_KIT_DIR)), "kit 3 has none, so Meridian's guard runs");
+        assert!(kit_has_memory_watchdog(&repo_assets().join(KIT_DIR)), "the bundled kit brings its own watchdog");
     }
 
     #[test]
@@ -7498,7 +7247,7 @@ mod tests {
         assert_eq!(amd_memory_mb_for(&amd[..1], None), Some(24576.0));
     }
 
-    /// A Standard Kit style result ZIP: `passes` is an id-keyed map, the pass JSON summaries carry
+    /// A kit 4 style result ZIP: `passes` is an id-keyed map, the pass JSON summaries carry
     /// only null FPS, and the real PresentMon numbers live in `metrics_pass*.json`.
     fn write_fairbench_style_zip(path: &Path, with_screen: bool) {
         let row = |n: i64, name: &str| json!({
@@ -7659,7 +7408,7 @@ mod tests {
         fs::write(&game, "MZ").unwrap();
         fs::write(work.join("build-info/demo.json"), r#"{"runExe":"demo.cmd","prep":"precompile","envPrefix":"RAFX"}"#).unwrap();
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        for bundled in ["kit3", "kit4"] {
+        for bundled in [KIT_DIR] {
             let kit = tmp.path().join(bundled);
             for file in ["config.ps1", "scripts/launch_env.ps1", "builds/_auto/larp-env.ps1", "builds/_auto/larp-prep.ps1"] {
                 fs::create_dir_all(kit.join(file).parent().unwrap()).unwrap();
@@ -7716,7 +7465,7 @@ mod tests {
         fs::copy(system.join("whoami.exe"), &file).unwrap();
         assert!(presentmon_file_problem(&file).unwrap().contains("is not Intel PresentMon 2"));
         // The same program with another hash, as a newer 2.x would have.
-        let mut newer = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kit4/tools/PresentMon.exe")).unwrap();
+        let mut newer = fs::read(repo_assets().join(KIT_DIR).join("tools/PresentMon.exe")).unwrap();
         newer.push(0);
         fs::write(&file, newer).unwrap();
         assert_eq!(presentmon_file_problem(&file), None);
@@ -7736,9 +7485,9 @@ mod tests {
     #[test]
     fn a_pass_without_frames_stops_the_kit_with_a_plain_message() {
         let tmp = TestDir::new("no-frames");
-        let kit4 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/kit4");
+        let bundled = repo_assets().join(KIT_DIR);
         let part = |file: &str, from: &str, to: &str| {
-            let text = fs::read_to_string(kit4.join(file)).unwrap().replace("\r\n", "\n");
+            let text = fs::read_to_string(bundled.join(file)).unwrap().replace("\r\n", "\n");
             let start = text.find(from).unwrap();
             text[start..start + text[start..].find(to).unwrap()].to_string()
         };
@@ -7826,7 +7575,7 @@ mod tests {
         assert_eq!(game_path_problem(&game.to_string_lossy(), kit), None);
         fs::write(kit.join("config.ps1"), format!("$GameExe = '{}'", game.display())).unwrap();
         assert_eq!(game_path_problem("", kit), None, "the kit's own choice");
-        for bundled in ["kit3", "kit4"] {
+        for bundled in [KIT_DIR] {
             let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets").join(bundled);
             assert!(game_path_problem("", &kit).is_some(), "{bundled}");
         }
@@ -8021,18 +7770,18 @@ mod tests {
         let tmp = TestDir::new("kit-refresh");
         let assets = tmp.path().join("assets");
         let root = tmp.path().join("kit");
-        fs::create_dir_all(assets.join("kit3").join("scripts")).unwrap();
+        fs::create_dir_all(assets.join(KIT_DIR).join("scripts")).unwrap();
         fs::create_dir_all(root.join("scripts")).unwrap();
         let new_setup = "# current multi-family scanner\nif ($pkg -in 'larp','victory') {}\n# Any other build (12 Dec)\n";
         let new_run = "$resultsRoot = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR }\n";
-        fs::write(assets.join("kit3").join("scripts").join("setup.ps1"), new_setup).unwrap();
-        fs::write(assets.join("kit3").join("scripts").join("run_bench.ps1"), new_run).unwrap();
+        fs::write(assets.join(KIT_DIR).join("scripts").join("setup.ps1"), new_setup).unwrap();
+        fs::write(assets.join(KIT_DIR).join("scripts").join("run_bench.ps1"), new_run).unwrap();
         // An old victory-only scanner setup.ps1 and an already-current run_bench.ps1.
         let old_setup = "if ($pkg -ne 'victory') { throw 'no VIctory-family program found in its source' }\n";
         fs::write(root.join("scripts").join("setup.ps1"), old_setup).unwrap();
         fs::write(root.join("scripts").join("run_bench.ps1"), new_run).unwrap();
 
-        refresh_stale_kit_scripts(&root, Some(&assets), ALTERNATE_KIT_DIR);
+        refresh_stale_kit_scripts(&root, Some(&assets));
 
         assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), new_setup,
             "an outdated setup.ps1 must be replaced by the bundled one");
@@ -8050,7 +7799,7 @@ mod tests {
             "the backup must hold the replaced old script");
 
         // A second refresh is a no-op: the refreshed setup now carries the marker.
-        refresh_stale_kit_scripts(&root, Some(&assets), ALTERNATE_KIT_DIR);
+        refresh_stale_kit_scripts(&root, Some(&assets));
         assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), new_setup);
         assert_eq!(backup_names(&root.join("scripts")).len(), 1, "no extra backups without a new refresh");
     }
@@ -8059,20 +7808,20 @@ mod tests {
     fn refresh_stale_kit_scripts_writes_missing_scripts_only_into_existing_kit() {
         let tmp = TestDir::new("kit-refresh-missing");
         let assets = tmp.path().join("assets");
-        fs::create_dir_all(assets.join("kit3").join("scripts")).unwrap();
-        fs::write(assets.join("kit3").join("scripts").join("setup.ps1"), "# Any other build\n").unwrap();
-        fs::write(assets.join("kit3").join("scripts").join("run_bench.ps1"), "# BENCH_RESULTS_DIR\n").unwrap();
+        fs::create_dir_all(assets.join(KIT_DIR).join("scripts")).unwrap();
+        fs::write(assets.join(KIT_DIR).join("scripts").join("setup.ps1"), "# Any other build\n").unwrap();
+        fs::write(assets.join(KIT_DIR).join("scripts").join("run_bench.ps1"), "# BENCH_RESULTS_DIR\n").unwrap();
 
         // Kit folder exists but has no scripts folder yet: both scripts are written.
         let root = tmp.path().join("kit");
         fs::create_dir_all(&root).unwrap();
-        refresh_stale_kit_scripts(&root, Some(&assets), ALTERNATE_KIT_DIR);
+        refresh_stale_kit_scripts(&root, Some(&assets));
         assert_eq!(fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap(), "# Any other build\n");
         assert_eq!(fs::read_to_string(root.join("scripts").join("run_bench.ps1")).unwrap(), "# BENCH_RESULTS_DIR\n");
 
         // A kit folder that does not exist is never created.
         let absent = tmp.path().join("no-such-kit");
-        refresh_stale_kit_scripts(&absent, Some(&assets), ALTERNATE_KIT_DIR);
+        refresh_stale_kit_scripts(&absent, Some(&assets));
         assert!(!absent.exists());
     }
 
@@ -8080,28 +7829,28 @@ mod tests {
     fn setup_missing_message_names_the_write_error_or_missing_assets() {
         let tmp = TestDir::new("kit-refresh-error");
         let assets = tmp.path().join("assets");
-        fs::create_dir_all(assets.join("kit4").join("scripts")).unwrap();
-        fs::write(assets.join("kit4").join("scripts").join("setup.ps1"), "# Any other build\n").unwrap();
+        fs::create_dir_all(assets.join(KIT_DIR).join("scripts")).unwrap();
+        fs::write(assets.join(KIT_DIR).join("scripts").join("setup.ps1"), "# Any other build\n").unwrap();
 
         // A file named "scripts" blocks the folder, so the write fails and the error comes back.
         let root = tmp.path().join("kit");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("scripts"), "not a folder").unwrap();
-        let errors = refresh_stale_kit_scripts(&root, Some(&assets), STANDARD_KIT_DIR);
+        let errors = refresh_stale_kit_scripts(&root, Some(&assets));
         assert_eq!(errors.len(), 1);
         assert!(errors[0].starts_with("Could not write missing scripts\\setup.ps1"));
-        let message = standard_setup_missing_message(&root, Some(&assets), &errors);
-        assert!(message.starts_with("Save-Game Kit (kit4) setup.ps1 was not found in "));
+        let message = setup_missing_message(&root, Some(&assets), &errors);
+        assert!(message.starts_with("Activity Kit setup.ps1 was not found in "));
         assert!(message.contains(&errors[0]));
 
-        let message = standard_setup_missing_message(&root, None, &[]);
+        let message = setup_missing_message(&root, None, &[]);
         assert!(message.contains("bundled kit assets were not found"));
     }
 
     #[test]
     fn setup_write_targets_probe_folders_not_queue_txt_file() {
         let tmp = TestDir::new("write-preflight-helper");
-        let root = tmp.path().join("activity-bench-kit");
+        let root = tmp.path().join("kit");
         let work_dir = tmp.path().join("work");
         fs::create_dir_all(&root).expect("create kit folder");
         fs::create_dir_all(&work_dir).expect("create work folder");
@@ -8133,30 +7882,28 @@ mod tests {
     }
 
     #[test]
-    fn standard_heap_retry_rules_allow_one_shot_2048() {
-        let retry = |use_kit3: bool, exit: i32, heap: Option<u32>, aborted: bool, cancelled: bool,
+    fn heap_retry_rules_allow_one_shot_2048() {
+        let retry = |exit: i32, heap: Option<u32>, aborted: bool, cancelled: bool,
                      guard: bool, handoff: bool, already: bool| {
-            standard_heap_retry_eligible(
-                use_kit3, exit, heap, aborted, cancelled,
+            heap_retry_eligible(
+                exit, heap, aborted, cancelled,
                 guard.then_some("disk guard"), handoff.then_some("elevated"), already, true,
             )
         };
-        // A failed Standard Kit run with the default heap profile is retried once.
-        assert!(retry(false, 1, None, false, false, false, false, false));
+        // A failed kit run with the default heap profile is retried once.
+        assert!(retry(1, None, false, false, false, false, false));
         // A build offering 1024 MB is still retried (up to 2048), 2048 MB is not.
-        assert!(retry(false, 1, Some(1024), false, false, false, false, false));
-        assert!(!retry(false, 1, Some(2048), false, false, false, false, false));
-        // Alternate Kit runs retry inside their own runner, not here.
-        assert!(!retry(true, 1, None, false, false, false, false, false));
+        assert!(retry(1, Some(1024), false, false, false, false, false));
+        assert!(!retry(1, Some(2048), false, false, false, false, false));
         // A successful, aborted, cancelled, guarded, handed-off or already-retried run is not retried.
-        assert!(!retry(false, 0, None, false, false, false, false, false));
-        assert!(!retry(false, 1, None, true, false, false, false, false));
-        assert!(!retry(false, 1, None, false, true, false, false, false));
-        assert!(!retry(false, 1, None, false, false, true, false, false));
-        assert!(!retry(false, 1, None, false, false, false, true, false));
-        assert!(!retry(false, 1, None, false, false, false, false, true));
+        assert!(!retry(0, None, false, false, false, false, false));
+        assert!(!retry(1, None, true, false, false, false, false));
+        assert!(!retry(1, None, false, true, false, false, false));
+        assert!(!retry(1, None, false, false, true, false, false));
+        assert!(!retry(1, None, false, false, false, true, false));
+        assert!(!retry(1, None, false, false, false, false, true));
         // No NVIDIA GPU: the kit skips the heap profile, so the run is not repeated.
-        assert!(!standard_heap_retry_eligible(false, 1, None, false, false, None, None, false, false));
+        assert!(!heap_retry_eligible(1, None, false, false, None, None, false, false));
     }
 
     #[test]
@@ -8174,8 +7921,8 @@ mod tests {
     fn heap_retry_skips_runs_that_already_defaulted_to_2048() {
         // A run whose unset profile defaulted to 2048 MB already ran at the retry size.
         let effective = effective_nvidia_heap_mb(None, true);
-        assert!(!standard_heap_retry_eligible(
-            false, 1, effective, false, false, None, None, false, true,
+        assert!(!heap_retry_eligible(
+            1, effective, false, false, None, None, false, true,
         ));
     }
 
@@ -8240,22 +7987,14 @@ mod tests {
 
 
     #[test]
-    fn normalize_kit_round_trips_activity_and_standard_values() {
+    fn every_old_kit_name_is_the_activity_kit() {
         for value in [
-            "Kit 3", "kit3", "kit-3", "kit3-kit", "Activity Kit", "activity kit",
-            "activity-kit", "activitykit", "activity-kit-kit", "fairbench",
-            "fairbench-kit", "fairbench_v1", "Alternate Kit", "alternate kit",
-            "alternate-kit", "alternatekit",
+            "Activity Kit", "activity-kit", "activitykit", "activity", "Kit 3", "kit3", "kit-3", "kit3-kit", "fairbench",
+            "fairbench_v1", "actiVIty FAIRkit", "Alternate Kit", "alternate-kit", "Standard Kit", "Save-Game Kit (kit4)",
+            "save-game-kit", "kit4", "standard", "Standard",
         ] {
-            assert_eq!(normalize_kit(value), "kit3", "activity kit value: {}", value);
-            assert_eq!(kit_label(value), "Alternate Kit", "kit label: {}", value);
-        }
-        for value in [
-            "Standard Kit", "Save-Game Kit (kit4)", "save-game-kit-(kit4)", "save-game-kit",
-            "kit4", "standard", "standard-kit", "Standard",
-        ] {
-            assert_eq!(normalize_kit(value), "standard", "standard kit value: {}", value);
-            assert_eq!(kit_label(value), "Save-Game Kit (kit4)", "standard kit label: {}", value);
+            assert_eq!(normalize_kit(value), KIT_KEY, "{value}");
+            assert_eq!(kit_label(value), "Activity Kit", "{value}");
         }
         for value in [
             "Freecam (Default)", "freecam", "freecam-(default)", "Freecam", "freecam-v2",
@@ -8264,11 +8003,10 @@ mod tests {
             assert_eq!(normalize_kit(value), "freecam", "freecam kit value: {}", value);
             assert_eq!(kit_label(value), "Freecam (Default)", "freecam kit label: {}", value);
         }
-        assert_eq!(normalize_kit("activity"), "standard", "mode 'activity' must not collide with kit3");
     }
 
     #[test]
-    fn launch_selection_switches_non_kit3_projects_to_freecam() {
+    fn launch_selection_switches_projects_to_freecam() {
         let mut state = json!({
             "projects": [
                 {"test_kit": "standard"},
@@ -8279,12 +8017,10 @@ mod tests {
             ],
         });
         state["projects"][0]["run_queue"] = json!([{"id": "a", "test_kit": "standard", "status": "queued"}, {"id": "b"}]);
+        state["projects"][2]["run_queue"] = json!([{"id": "c", "test_kit": "kit3"}]);
         assert!(select_freecam_on_launch(&mut state));
-        assert_eq!(state["projects"][0]["test_kit"], json!("freecam"));
-        assert_eq!(state["projects"][1]["test_kit"], json!("freecam"));
-        assert_eq!(state["projects"][2]["test_kit"], json!("kit3"));
-        assert_eq!(state["projects"][3]["test_kit"], json!("Alternate Kit"));
-        assert_eq!(state["projects"][4]["test_kit"], json!("freecam"));
+        for project in state["projects"].as_array().unwrap() { assert_eq!(project["test_kit"], json!("freecam")); }
+        assert_eq!(state["projects"][2]["run_queue"][0]["test_kit"], json!("kit3"), "a build queued for kit 3 stays on the kit");
         assert_eq!(state["projects"][0]["run_queue"], json!([{"id": "a", "test_kit": "freecam", "status": "queued"}, {"id": "b", "test_kit": "freecam"}]));
         assert!(!select_freecam_on_launch(&mut state), "second pass changes nothing");
         state["projects"][0]["run_queue"][0]["test_kit"] = json!("standard");
@@ -8345,7 +8081,7 @@ mod tests {
         let item = choose_run_item(&project, Some("game".into()), false).unwrap();
         assert_eq!((item_kit(&project, &item).as_str(), &item["id"], &item["exe_path"]), ("freecam", &json!(""), &json!("D:/g.exe")));
         assert_eq!(choose_run_item(&project, Some("both".into()), false).unwrap()["id"], json!("c"));
-        assert_eq!(item_kit(&project, &choose_run_item(&project, Some("a".into()), false).unwrap()), "standard", "a chosen row keeps its kit");
+        assert_eq!(item_kit(&project, &choose_run_item(&project, Some("a".into()), false).unwrap()), KIT_KEY, "a chosen row keeps its kit");
     }
 
     #[test]
@@ -8394,15 +8130,13 @@ mod tests {
     #[test]
     fn freecam_kit_keeps_kit_paths_and_state_options_in_place() {
         let tmp = TestDir::new("freecam-kit-paths");
-        let root = tmp.path().join("kit4");
+        let root = tmp.path().join("kit");
         fs::create_dir_all(root.join("zips")).unwrap();
         let root_text = root.to_string_lossy().to_string();
         let freecam = json!({"root": root_text, "test_kit": "freecam"});
         let standard = json!({"root": root_text, "test_kit": "standard"});
         assert_eq!(project_root(&freecam), root);
         assert_eq!(project_root(&standard), root);
-        assert_eq!(active_zips_dir(&freecam), Some(root.join("zips")));
-        assert_eq!(active_zips_dir(&freecam), active_zips_dir(&standard));
 
         let state = json!({"projects": [freecam.clone()]});
         let screen = full_state(&freecam, &state, json!({}), "Idle");
@@ -8410,26 +8144,16 @@ mod tests {
         assert_eq!(screen["project"]["testKitKey"], json!("freecam"));
         assert_eq!(
             screen["project"]["testKitOptions"],
-            json!(["Freecam (Default)", "Save-Game Kit (kit4)"])
+            json!(["Freecam (Default)", "Activity Kit"])
         );
 
         let state = json!({"projects": [standard.clone()]});
         let screen = full_state(&standard, &state, json!({}), "Idle");
-        assert_eq!(screen["project"]["testKit"], json!("Save-Game Kit (kit4)"));
-        assert_eq!(screen["project"]["testKitKey"], json!("standard"));
+        assert_eq!(screen["project"]["testKit"], json!("Activity Kit"));
+        assert_eq!(screen["project"]["testKitKey"], json!(KIT_KEY));
         assert_eq!(
             screen["project"]["testKitOptions"],
-            json!(["Freecam (Default)", "Save-Game Kit (kit4)"])
-        );
-
-        let alternate = json!({"root": root_text, "test_kit": "kit3", "kit3_root": root_text});
-        let state = json!({"projects": [alternate.clone()]});
-        let screen = full_state(&alternate, &state, json!({}), "Idle");
-        assert_eq!(screen["project"]["testKit"], json!("Alternate Kit"));
-        assert_eq!(screen["project"]["testKitKey"], json!("kit3"));
-        assert_eq!(
-            screen["project"]["testKitOptions"],
-            json!(["Freecam (Default)", "Save-Game Kit (kit4)", "Alternate Kit"])
+            json!(["Freecam (Default)", "Activity Kit"])
         );
     }
 
@@ -8556,11 +8280,11 @@ mod tests {
     }
 
     fn unpatched_start_bench() -> String {
-        let zip_path = repo_assets().join("activity-bench-kit.zip");
-        let file = fs::File::open(&zip_path).expect("open activity-bench-kit.zip");
-        let mut archive = zip::ZipArchive::new(file).expect("read activity-bench-kit.zip");
+        let zip_path = repo_assets().join(KIT_ZIP);
+        let file = fs::File::open(&zip_path).expect("open the kit zip");
+        let mut archive = zip::ZipArchive::new(file).expect("read the kit zip");
         let mut entry = archive
-            .by_name("activity-bench-kit/Start-Bench.ps1")
+            .by_name(&format!("{KIT_DIR}/Start-Bench.ps1"))
             .expect("Start-Bench.ps1 in kit zip");
         let mut text = String::new();
         entry.read_to_string(&mut text).expect("read Start-Bench.ps1");
@@ -8634,146 +8358,6 @@ mod tests {
         assert_eq!(missing_anchor, before, "missing anchor must leave script unchanged");
         fs::write(out.join("Start-Bench.no-anchor.ps1"), &missing_anchor).expect("write no-anchor Start-Bench");
         let _ = apply_runtime_start_bench_patches(&source);
-    }
-
-    #[test]
-    fn kit3_wrapper_has_pre_post_reset_and_exit_code_restore() {
-        let wrapper = kit3_wrapper_script();
-        assert!(text_has_permission_reset(&wrapper));
-        assert_eq!(wrapper.matches("# dora-perm-reset v3 begin").count(), 3);
-        assert_eq!(wrapper.matches("# dora-perm-reset v3 end").count(), 3);
-        let admin_pos = wrapper.find("if (-not $me.IsInRole(").expect("Administrator gate");
-        let takeown_pos = wrapper.find("takeown.exe /F $folder /R /A /D Y").expect("takeown");
-        let icacls_pos = wrapper.find("icacls.exe $folder /reset").expect("icacls");
-        assert!(admin_pos < takeown_pos && admin_pos < icacls_pos, "reset must be gated on Administrator role");
-        let pre_pos = wrapper.find("try { Reset-KitPermissions $doraResetPaths }").expect("pre reset");
-        let child_pos = wrapper.find("$doraPsi = New-Object System.Diagnostics.ProcessStartInfo").expect("child process start");
-        let runner_pos = child_pos;
-        assert!(wrapper.contains("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "));
-        assert!(wrapper.contains("$doraPsi.CreateNoWindow = $true"));
-        assert!(wrapper.contains("$doraPsi.WindowStyle = 'Hidden'"));
-        assert!(!wrapper.contains("@RunnerArgs"), "array splatting breaks named binding");
-        let finally_pos = wrapper.find("} finally {").expect("finally block");
-        let post_rel = wrapper[finally_pos..]
-            .find("Reset-KitPermissions $doraResetPaths")
-            .expect("post reset inside finally");
-        let post_pos = finally_pos + post_rel;
-        let restore_pos = wrapper.find("$global:LASTEXITCODE = $saved").expect("exit code restore");
-        assert!(pre_pos < runner_pos, "pre-reset must run before runner");
-        assert!(runner_pos < finally_pos, "runner call must be before finally");
-        assert!(finally_pos < post_pos, "post-reset must be inside finally");
-        assert!(post_pos < restore_pos, "exit code must be saved before reset and restored after");
-        assert!(wrapper.contains("$code = $LASTEXITCODE"), "exit code saved right after child call");
-        assert!(wrapper.trim_end().ends_with("exit $code"), "no exit inside finally");
-        let out = ps_check_dir();
-        fs::write(out.join("kit3-wrapper.ps1"), &wrapper).expect("write wrapper");
-
-        let runner_path = repo_assets().join("kit3").join("scripts").join("run_bench.ps1");
-        let runner_text = fs::read_to_string(&runner_path).expect("read bundled Activity Kit script read-only");
-        assert!(!runner_text.trim().is_empty());
-        let _ = strip_run1_kit3_patches(&runner_text);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn kit3_wrapper_preserves_arguments_and_exit_codes() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("repo root")
-            .join("target")
-            .join("run4-ps-check");
-        fs::create_dir_all(&dir).expect("create run4-ps-check dir");
-        let kit_root = dir.join("kit");
-        for sub in ["results", "zips", "gamelogs", "studio-logs"] {
-            fs::create_dir_all(kit_root.join(sub)).unwrap();
-        }
-        let runner = dir.join("dummy-runner.ps1");
-        let runner_text = r#"[CmdletBinding()]
-param(
-    [Parameter(Mandatory)][string]$ExePath,
-    [string]$GameExe = 'DEFAULTGAME',
-    [ValidateSet('a','b')][string]$Profile = 'a',
-    [string]$BuildName = 'DEFAULTNAME',
-    [string]$CommitId = 'DEFAULTCOMMIT',
-    [switch]$AllowNoEtw,
-    [switch]$NoLegacyFamilyDefaults,
-    [string]$Mode = 'normal'
-)
-Write-Output ("ExePath=<" + $ExePath + ">")
-Write-Output ("GameExe=<" + $GameExe + ">")
-Write-Output ("Profile=<" + $Profile + ">")
-Write-Output ("BuildName=<" + $BuildName + ">")
-Write-Output ("CommitId=<" + $CommitId + ">")
-Write-Output ("AllowNoEtw=" + [bool]$AllowNoEtw)
-Write-Output ("NoLegacyFamilyDefaults=" + [bool]$NoLegacyFamilyDefaults)
-Write-Output ("Mode=<" + $Mode + ">")
-Write-Output ("Cwd=<" + (Get-Location).Path + ">")
-if ($Mode -eq 'exit7') { exit 7 }
-if ($Mode -eq 'throw') { throw 'run4 dummy failure' }
-exit 0
-"#;
-        fs::write(&runner, runner_text).unwrap();
-        let wrapper = dir.join("kit3-wrapper.ps1");
-        fs::write(&wrapper, kit3_wrapper_script()).unwrap();
-
-        let runner_args: Vec<String> = vec![
-            "-ExePath".to_string(),
-            r"C:\Program Files\Build With Spaces\game.exe".to_string(),
-            "-GameExe".to_string(),
-            "".to_string(),
-            "-BuildName".to_string(),
-            "Name \"Quoted\" Value".to_string(),
-            "-CommitId".to_string(),
-            "abc123".to_string(),
-            "-Profile".to_string(),
-            "b".to_string(),
-            "-NoLegacyFamilyDefaults".to_string(),
-            "-AllowNoEtw".to_string(),
-        ];
-        for (mode, expected_code) in [("exit7", 7), ("normal", 0), ("throw", 1)] {
-            let mut wrapper_cmd = Command::new("powershell");
-            wrapper_cmd.current_dir(&kit_root)
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(&wrapper)
-                .arg("-Runner").arg(&runner)
-                .arg("-KitRoot").arg(&kit_root);
-            let mut direct_cmd = Command::new("powershell");
-            direct_cmd.current_dir(&kit_root)
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(&runner);
-            for arg in &runner_args {
-                wrapper_cmd.arg(arg);
-                direct_cmd.arg(arg);
-            }
-            wrapper_cmd.arg("-Mode").arg(mode);
-            direct_cmd.arg("-Mode").arg(mode);
-            let wrapper_out = wrapper_cmd.output().expect("run wrapper");
-            let direct_out = direct_cmd.output().expect("run direct runner");
-            let wrapper_stdout = String::from_utf8_lossy(&wrapper_out.stdout).replace("\r\n", "\n");
-            let direct_stdout = String::from_utf8_lossy(&direct_out.stdout).replace("\r\n", "\n");
-            assert_eq!(
-                wrapper_out.status.code(),
-                Some(expected_code),
-                "wrapper exit code for {}: stderr={}",
-                mode,
-                String::from_utf8_lossy(&wrapper_out.stderr)
-            );
-            assert_eq!(
-                direct_out.status.code(),
-                Some(expected_code),
-                "direct exit code for {}: stderr={}",
-                mode,
-                String::from_utf8_lossy(&direct_out.stderr)
-            );
-            assert_eq!(wrapper_stdout, direct_stdout, "wrapper output for {}", mode);
-            assert!(wrapper_stdout.contains(r"ExePath=<C:\Program Files\Build With Spaces\game.exe>"));
-            assert!(wrapper_stdout.contains("GameExe=<>"));
-            assert!(wrapper_stdout.contains("Profile=<b>"));
-            assert!(wrapper_stdout.contains("BuildName=<Name \"Quoted\" Value>"));
-            assert!(wrapper_stdout.contains("AllowNoEtw=True"));
-            assert!(wrapper_stdout.contains("NoLegacyFamilyDefaults=True"));
-            assert!(wrapper_stdout.contains(&format!("Mode=<{}>", mode)));
-        }
     }
 
     #[test]
@@ -9052,13 +8636,13 @@ exit 0
 
     #[cfg(windows)]
     #[test]
-    fn kit3_scripts_define_functions_before_top_level_calls() {
+    fn kit_scripts_define_functions_before_top_level_calls() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("repo root");
-        let kit_root = repo_root.join("assets").join("kit3");
-        assert!(kit_root.is_dir(), "missing kit3 directory: {}", kit_root.display());
-        let dir = repo_root.join("target").join("kit3-ast-order-test");
+        let kit_root = repo_root.join("assets").join(KIT_DIR);
+        assert!(kit_root.is_dir(), "missing kit folder: {}", kit_root.display());
+        let dir = repo_root.join("target").join("kit-ast-order-test");
         fs::create_dir_all(&dir).expect("create ast order test dir");
         let script = dir.join("check-top-level-order.ps1");
         let script_text = r#"param([Parameter(Mandatory)][string]$KitRoot)
@@ -9120,7 +8704,7 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "kit3 top-level call-before-definition check failed:\n{}\n{}",
+            "kit top-level call-before-definition check failed:\n{}\n{}",
             stdout,
             stderr
         );
@@ -9220,7 +8804,7 @@ exit 0
 
     #[test]
     fn start_bench_nvidia_heap_patch_accepts_and_forwards_argument_idempotently() {
-        let path = repo_assets().join("kit3").join("Start-Bench.ps1");
+        let path = repo_assets().join(KIT_DIR).join("Start-Bench.ps1");
         let base = fs::read_to_string(&path).expect("read bundled Start-Bench.ps1");
         let with_permissions = apply_runtime_start_bench_patches(&base);
         let patched = patch_start_bench_nvidia_heap_text(&with_permissions);

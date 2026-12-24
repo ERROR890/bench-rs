@@ -1,7 +1,7 @@
 //! The results ZIP of a freecam flight: `<freecam folder>\zips\<flight>.zip`.
 //!
 //! Every flight gets one, also a failed or cancelled one. It holds what Meridian and VIrage wrote about
-//! the flight, flat at the ZIP root like the Save-Game Kit's results ZIP, plus `build-info.json`
+//! the flight, flat at the ZIP root like the Activity Kit's results ZIP, plus `build-info.json`
 //! and `pc-info.json` so upload bots can tell the build and the PC. The files of the game itself
 //! (its data folder, virage.dll, memory dumps) stay out. Account names and the like are taken out
 //! of the copies in the ZIP, because users share it.
