@@ -8184,26 +8184,30 @@ mod tests {
         let locked = |kit: &Path| {
             fs::create_dir_all(kit).unwrap();
             icacls(kit, &["/inheritance:r", "/grant", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-3-4:(OI)(CI)F"]);
-            // Written afterwards, as a run does: not every Windows takes rights away from files that are there already.
+            // Written afterwards, as a run does.
             fs::create_dir_all(kit.join("scripts")).unwrap();
             fs::write(kit.join("scripts/bench.ps1"), "x").unwrap();
         };
-        let account = own_account().unwrap();
-        let named = |path: &Path| icacls(path, &[]).contains(&format!("{}:", account.to_lowercase()));
+        // The Windows group Users stands for the user: the account of the test may have rights of its own here.
+        const USERS: &str = "*S-1-5-32-545";
+        let named = |path: &Path| icacls(path, &["/findsid", USERS]).contains(&path.to_string_lossy().to_lowercase());
+        let rights = |path: &Path| icacls(path, &[]);
         let (kit, outside) = (kits.join("one"), tmp.path().join("mine"));
         for folder in [&kit, &outside] {
             locked(folder);
-            assert!(!named(&folder.join("scripts/bench.ps1")));
+            let file = folder.join("scripts").join("bench.ps1");
+            assert!(!named(&file), "{}", rights(&file));
         }
 
-        assert_eq!(share_own_kit(&kit, &kits, Some(&account)), Ok(()));
-        assert!(named(&kit) && named(&kit.join("scripts/bench.ps1")), "also a file that was there");
-        fs::write(kit.join("scripts/new.ps1"), "x").unwrap();
-        assert!(named(&kit.join("scripts/new.ps1")));
+        assert_eq!(share_own_kit(&kit, &kits, Some(USERS)), Ok(()));
+        let (old, new) = (kit.join("scripts").join("bench.ps1"), kit.join("scripts").join("new.ps1"));
+        fs::write(&new, "x").unwrap();
+        for path in [&kit, &old, &new] { assert!(named(path), "{}", rights(path)); }
 
-        assert_eq!(share_own_kit(&outside, &kits, Some(&account)), Ok(()));
-        assert!(!named(&outside), "a folder Meridian does not own stays as it is");
-        assert_eq!(share_own_kit(&kits, &kits, Some(&account)), Ok(()));
+        assert_eq!(share_own_kit(&outside, &kits, Some(USERS)), Ok(()));
+        assert!(!named(&outside), "a folder Meridian does not own stays as it is: {}", rights(&outside));
+        assert_eq!(share_own_kit(&kits, &kits, Some(USERS)), Ok(()));
+        assert!(!named(&kits), "{}", rights(&kits));
         assert!(share_own_kit(&kit, &kits, None).is_err());
     }
 
