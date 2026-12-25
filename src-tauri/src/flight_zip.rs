@@ -230,7 +230,7 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
         }
         for (name, body) in &points {
             zip.start_file(name.as_str(), SimpleFileOptions::default())?;
-            if name.ends_with(".json") { zip.write_all(crate::issue_report::clean_copy(body).as_bytes())?; } else { zip.write_all(body.as_bytes())?; }
+            if !name.ends_with(".csv") { zip.write_all(crate::issue_report::clean_copy(body).as_bytes())?; } else { zip.write_all(body.as_bytes())?; }
         }
         for file in files(flight, &mut unread) {
             let name = file.strip_prefix(flight).unwrap_or(&file).to_string_lossy().replace('\\', "/");

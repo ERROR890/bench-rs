@@ -75,6 +75,13 @@ pub(crate) fn of(flight: &Path, summary: &Value) -> Vec<(String, String)> {
         ("fair.json".to_string(), pretty(&fair(summary))),
         ("site.json".to_string(), pretty(&site(summary, &passes))),
     ];
+    // One start of the game flies all zones of a round, so its log goes with the first one.
+    for (round, warm) in [("warmup", true), ("measured", false)] {
+        let Some(first) = passes.iter().find(|pass| pass.warm == warm) else { continue };
+        for (name, ending) in [("game-stdout.txt", "game.log"), ("game-stderr.txt", "game.err.log")] {
+            if let Ok(log) = fs::read(flight.join(round).join("run").join(name)) { files.push((format!("{}.{ending}", first.tag), String::from_utf8_lossy(&log).into_owned())); }
+        }
+    }
     for pass in passes {
         files.push((format!("{}.json", pass.tag), pretty(&pass.summary)));
         files.extend(pass.files.into_iter().map(|(ending, text)| (format!("{}.{ending}", pass.tag), text)));
@@ -435,6 +442,7 @@ mod tests {
         frame("0xA", 15_000, 3000);
         for at in 0..12 { frame("0xA", 20_000 + at * 250 + 1, 250); }
         fs::write(run.join("frames.csv"), frames).unwrap();
+        fs::write(run.join("game-stdout.txt"), "gpu  a card\n").unwrap();
         let zone = |name: &str, frames: u64, seconds: f64| json!({"name": name, "status": "ok", "reason": null, "seconds": seconds, "capture": {"frames": frames, "low_1pct_fps": 3.96}});
         fs::write(run.join("result.json"), json!({"schema": 1, "status": "ok", "zones": [zone("coast", 20, 2.0), zone("fair", 12, 3.0)]}).to_string()).unwrap();
         if with_load {
@@ -478,6 +486,7 @@ mod tests {
         let gpu = made(&files, "coast.gpu.csv");
         assert_eq!(gpu.lines().nth(1).unwrap(), "0,65,2048,12227,nvml,2600,14001,106,41,");
         assert!(gpu.lines().all(|line| line.split(',').count() == 10), "{gpu}");
+        assert_eq!((made(&files, "coast.game.log").as_str(), files.iter().filter(|(name, _)| name.contains(".game.")).count()), ("gpu  a card\n", 1));
         // A zone cannot take the name of another file.
         assert_eq!(made_json(&files, "zone-2.json")["total_frames"], json!(12));
         assert_eq!(made_json(&files, "fair.json")["fps"], json!(240));
