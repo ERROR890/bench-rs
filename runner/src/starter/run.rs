@@ -298,6 +298,11 @@ impl Run<'_> {
         loop {
             self.tick()?;
             let at_s = self.at_s();
+            if image.is_none() {
+                for new in self.game.look_around() {
+                    self.note(&format!("the build has started {new}"));
+                }
+            }
             compiler.see(at_s, self.game.cpu_seconds().ok());
             if let Some(mins) = compiler.should_report(at_s, t.compile_report_s) {
                 self.enter("loading", &format!("compiling shaders ({mins} min since start)"));
@@ -306,11 +311,19 @@ impl Run<'_> {
             if image.is_none() && at_s - looked >= 0.5 {
                 looked = at_s;
                 let printed = std::fs::read_to_string(&printed).unwrap_or_default();
-                // The list can't be read while the process is still starting.
-                image = match look::find_image(&self.game, self.job.target.image, &printed) {
-                    Err(e) if e.starts_with("more than one") => return Err(Stop::Failed(e)),
-                    other => other.unwrap_or(None),
-                };
+                image = look::find_game(&mut self.game, self.job.target.image, &printed)
+                    .map_err(Stop::Failed)?;
+                if image.is_some() {
+                    let (game, started) = (self.game.text(), self.game.members()[0].pid);
+                    self.note(&if self.game.is_tree() {
+                        format!(
+                            "the game is {game}: it has loaded the title, and it comes from the \
+                             started process {started}"
+                        )
+                    } else {
+                        format!("the game is the started {game}")
+                    });
+                }
             }
             // Its pages may not all be there at first.
             let world = image.as_ref().and_then(|i| look::world(&self.game, i).ok());

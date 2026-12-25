@@ -14,7 +14,7 @@ Common options:
 
 | Option | Meaning |
 |---|---|
-| `--build <exe>` | the build, `victory.exe` or `larp.exe` |
+| `--build <exe>` | the build, `victory.exe` or `larp.exe`. It may be a program that starts the game as a second process, see "Builds that start the game as a second process" |
 | `--game <exe>` | the title's exe |
 | `--console <id>` | `series-s` or `series-x`, passed on as `--console <id>` |
 | `--prefix <NAME_>` | front part of the build's settings names (`VICTORY_`, `LARP_`), may be given more than once |
@@ -30,7 +30,7 @@ Common options:
 
 ## Input while it runs
 
-One command per line on stdin: `stop` (end early, give the camera back, close the game the normal way). A closed stdin is not a stop. If the caller kills the runner, the DLL gives the camera back by itself.
+One command per line on stdin: `stop` (end early, give the camera back, close the game the normal way). A closed stdin is not a stop. If the caller kills the runner, the DLL gives the camera back by itself. If the build has started the game as a second process, Windows ends both instead.
 
 ## Output
 
@@ -110,6 +110,19 @@ Seconds, metres and degrees. Yaw 0 is +Y and a left turn is positive. `t` starts
 - `max_heading_error_deg` is the yaw error over all frames of the runner's camera.
 - `progress` stays at 1 after the route. `stop` has no effect while the game is closing.
 - `frames.csv` can be missing when no frame was shown.
+
+### Builds that start the game as a second process
+
+Some builds do not load the title in the program of `--build`. That program starts another one, and this child is the game.
+
+- The runner looks at the started process first. If it has loaded the title, it is the game, and everything is as before.
+- Otherwise the game is the process of the started tree that has loaded the title: a module with the title's hash in its name and the right PE timestamp. The name of the program does not count. Two such processes fail the flight.
+- Only processes that this start has created count. Windows keeps the list of them in a job object, so a process ID that was given out again is no danger.
+- The keys, the DLL, the capture, the check for shader compilation, the watch for the end, the closing and `game_exit_code` all belong to the game process. `report.txt` names it.
+- If the build has started other processes and none of them has the title yet, no key is sent. If that stays so to the end, `game_exit_code` is `null`, and `reason` or `report.txt` has the build's own exit code.
+- `result.json` keeps its keys. `build` is the program of `--build`.
+- After the game's end the other processes get 10 s to end by themselves. Then the runner ends them by force. It also ends the game by force if it does not close within 60 s of being asked. If the runner ends or is killed, Windows ends the whole tree.
+- A build that is its own game process is never ended by force. One case is new: if the runner is killed before the title is loaded, Windows ends the build too, because nobody can know yet which kind it is.
 
 ## Recorder (step 2)
 

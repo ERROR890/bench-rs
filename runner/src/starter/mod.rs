@@ -4,7 +4,9 @@
 //! new one, closes the game the normal way and writes the results.
 //!
 //! It runs with the user's own rights. It installs nothing, uses no network,
-//! never ends the game by force, and touches only the process it started.
+//! and touches only the process it started and what that one starts. It never
+//! ends a build by force that is the game itself; if the build starts the game
+//! as another process, nothing of both stays behind.
 
 pub mod capture;
 pub mod evidence;
@@ -16,6 +18,7 @@ pub mod record;
 pub mod result;
 pub mod run;
 pub mod start_screens;
+mod tree;
 pub mod window;
 pub mod window_process;
 
@@ -51,10 +54,11 @@ const REFUSED: i32 = 2;
 
 /// Programs that must not run beside a measurement: games, benchmarks,
 /// compilers. The names' starts, in lower case.
-const BUSY: [&str; 15] = [
+const BUSY: [&str; 16] = [
     "mothercore",
     "oreo",
     "victory",
+    "revive",
     "larp",
     "soncore",
     "game_scarlett",

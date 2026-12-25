@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The started process, seen from outside: memory, modules, windows, and the
+//! The started build and its game process, seen from outside: memory, modules, windows, and the
 //! remote threads that load the DLL and call it (CreateRemoteThread with
 //! LoadLibraryW, as Microsoft documents both).
 
 use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
+use std::ops::Deref;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
@@ -32,14 +32,17 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateRemoteThread, GetCurrentProcess, GetExitCodeThread, GetProcessTimes,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateRemoteThread, GetCurrentProcess, GetExitCodeProcess,
+    GetExitCodeThread, GetProcessTimes, OpenProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    PROCESS_VM_WRITE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
     PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
 };
 
+use super::tree::Tree;
 use crate::shared::Shared;
 
 /// What the build prints goes into these files.
@@ -95,7 +98,7 @@ fn text(buffer: &[u16]) -> String {
     String::from_utf16_lossy(&buffer[..end])
 }
 
-fn last_error(what: &str) -> String {
+pub(super) fn last_error(what: &str) -> String {
     // SAFETY: no arguments.
     format!("{what}: Windows error {}", unsafe { GetLastError() })
 }
@@ -122,9 +125,37 @@ pub fn processes() -> Result<Vec<Process>, String> {
     if found.is_empty() { Err("the process list is empty".into()) } else { Ok(found) }
 }
 
-pub struct Game {
-    child: Child,
+/// One process of the started tree. While it is open here, Windows does not
+/// give its process ID to another one.
+pub struct Member {
+    handle: OwnedHandle,
     pub pid: u32,
+    /// The path of its program, which Windows no longer tells after its end.
+    path: String,
+    /// Its window was asked to close.
+    asked: bool,
+}
+
+/// The started build, and which process of its tree is the game: the started
+/// one, or one that it has started. All that is done to "the game" goes to
+/// that process ([`Deref`]).
+pub struct Game {
+    tree: Tree,
+    /// The started process, then the others that were seen in its tree.
+    members: Vec<Member>,
+    /// How many processes the tree had had at the last look.
+    looked: u32,
+    /// Which of them is the game, once it is known.
+    game: Option<usize>,
+}
+
+impl Deref for Game {
+    type Target = Member;
+
+    /// The started process, as long as the game is not known.
+    fn deref(&self) -> &Member {
+        &self.members[self.game.unwrap_or(0)]
+    }
 }
 
 impl Game {
@@ -143,23 +174,103 @@ impl Game {
         c.stdin(std::process::Stdio::null());
         c.stdout(file(STDOUT)?).stderr(file(STDERR)?);
         // Its own hidden console: a Ctrl+C for the runner is not one for it.
-        c.creation_flags(CREATE_NO_WINDOW);
-        let child =
-            c.spawn().map_err(|e| format!("{} did not start: {e}", target.exe.display()))?;
-        Ok(Game { pid: child.id(), child })
+        // It runs only once it is in the job, so that no child is missed.
+        c.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let failed = |e: String| format!("{} did not start: {e}", target.exe.display());
+        let mut child = c.spawn().map_err(|e| failed(e.to_string()))?;
+        let started = Tree::of(&child).and_then(|tree| {
+            let handle = child.as_handle().try_clone_to_owned().map_err(|e| e.to_string())?;
+            Ok((tree, Member::new(handle, child.id())))
+        });
+        match started {
+            Ok((tree, member)) => Ok(Game { tree, members: vec![member], looked: 0, game: None }),
+            Err(e) => {
+                let _ = child.kill();
+                Err(failed(e))
+            }
+        }
     }
 
-    fn handle(&self) -> HANDLE {
-        self.child.as_raw_handle()
+    /// The build has started other processes, and none of them all is known as
+    /// the game yet.
+    pub fn is_unclear(&self) -> bool {
+        self.game.is_none() && self.members.len() > 1
     }
 
-    /// The exit code, once the process has ended.
+    /// The started process is not the game, or may not be.
+    pub fn is_tree(&self) -> bool {
+        self.game.map_or_else(|| self.is_unclear(), |i| i > 0)
+    }
+
+    /// Opens the processes that are new in the tree, and answers with them.
+    /// Windows adds a console host to a console program, and its crash reporter
+    /// to one that crashes. They do not count: the build has not started them.
+    pub fn look_around(&mut self) -> Vec<String> {
+        let mut new = vec![];
+        let ever = self.tree.ever();
+        if ever == self.looked {
+            return new;
+        }
+        self.looked = ever;
+        for pid in self.tree.pids() {
+            if self.members.iter().all(|m| m.pid != pid)
+                && let Some(member) = Member::open(pid)
+                && self.tree.holds(member.handle())
+                && !member.is_from_windows()
+            {
+                new.push(member.text());
+                self.members.push(member);
+            }
+        }
+        new
+    }
+
+    /// The started process first.
+    pub fn members(&self) -> &[Member] {
+        &self.members
+    }
+
+    /// The process that is the game from now on. If it is the started one, the
+    /// tree no longer ends with the runner.
+    pub fn is(&mut self, member: usize) -> Result<(), String> {
+        self.game = Some(member);
+        if member == 0 { self.let_go() } else { Ok(()) }
+    }
+
+    /// Whatever still runs stays when the runner ends.
+    pub fn let_go(&self) -> Result<(), String> {
+        self.tree.ends_with_us(false)
+    }
+
+    /// Whether a process of the tree runs.
+    pub fn runs(&mut self) -> bool {
+        self.look_around();
+        self.members.iter().any(|m| m.exit_code().is_none())
+    }
+
+    /// Ends the whole tree by force.
+    pub fn end_tree(&self) {
+        self.tree.end();
+    }
+
+    /// The exit code, once the game has ended. As long as nobody knows which
+    /// process is the game, the whole tree must have ended, and the code is
+    /// that of the started process.
     pub fn ended(&mut self) -> Option<u32> {
-        self.child.try_wait().ok().flatten().and_then(|s| s.code()).map(|c| c as u32)
+        let code = self.exit_code()?;
+        // Looked at after its end: it can start nothing more.
+        if self.game.is_none() && self.runs() { None } else { Some(code) }
     }
 
-    /// Total kernel + user CPU time of the game process in seconds.
+    /// Total kernel + user CPU time of the game process in seconds, and of the
+    /// whole tree as long as the game is not known.
     pub fn cpu_seconds(&self) -> Result<f64, String> {
+        if self.is_unclear() {
+            return self
+                .tree
+                .cpu_seconds()
+                .ok_or_else(|| last_error("reading the tree's CPU time"));
+        }
         let mut created: FILETIME = unsafe { zeroed() };
         let mut exited: FILETIME = unsafe { zeroed() };
         let mut kernel: FILETIME = unsafe { zeroed() };
@@ -174,6 +285,65 @@ impl Game {
         let ticks =
             |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
         Ok((ticks(kernel) + ticks(user)) as f64 * 1e-7)
+    }
+}
+
+impl Member {
+    fn new(handle: OwnedHandle, pid: u32) -> Member {
+        let mut path = [0; 1024];
+        let mut size = path.len() as u32;
+        // SAFETY: a valid handle; writes at most `size` characters.
+        unsafe {
+            QueryFullProcessImageNameW(handle.as_raw_handle(), 0, path.as_mut_ptr(), &mut size)
+        };
+        Member { handle, pid, path: text(&path), asked: false }
+    }
+
+    fn open(pid: u32) -> Option<Member> {
+        let rights = PROCESS_QUERY_INFORMATION
+            | PROCESS_SYNCHRONIZE
+            | PROCESS_VM_OPERATION
+            | PROCESS_VM_READ
+            | PROCESS_VM_WRITE
+            | PROCESS_CREATE_THREAD
+            | PROCESS_DUP_HANDLE;
+        // SAFETY: the handle is our own if there is one.
+        unsafe {
+            let handle = OpenProcess(rights, 0, pid);
+            let handle = (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))?;
+            Some(Member::new(handle, pid))
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.handle.as_raw_handle()
+    }
+
+    /// The exit code, once this process has ended.
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0;
+        // SAFETY: a valid handle; writes one number.
+        let ended = unsafe {
+            WaitForSingleObject(self.handle(), 0) == WAIT_OBJECT_0
+                && GetExitCodeProcess(self.handle(), &mut code) != 0
+        };
+        ended.then_some(code)
+    }
+
+    fn is_from_windows(&self) -> bool {
+        let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        ["conhost.exe", "WerFault.exe"]
+            .iter()
+            .any(|name| self.path.eq_ignore_ascii_case(&format!(r"{root}\System32\{name}")))
+    }
+
+    /// The file name of its program.
+    pub fn name(&self) -> &str {
+        self.path.rsplit('\\').next().unwrap_or_default()
+    }
+
+    pub fn text(&self) -> String {
+        format!("process {} ({})", self.pid, self.name())
     }
 
     pub fn read(&self, at: u64, buffer: &mut [u8]) -> Result<(), String> {
@@ -246,7 +416,9 @@ impl Game {
         // An empty list proves nothing about our DLL.
         if found.is_empty() { Err("the module list is empty".into()) } else { Ok(found) }
     }
+}
 
+impl Game {
     pub fn dll(&self) -> Result<Option<Module>, String> {
         let modules = self.modules()?;
         Ok(modules.into_iter().find(|m| m.name.eq_ignore_ascii_case(DLL_NAME)))
@@ -354,17 +526,33 @@ impl Game {
         if ok == 0 { Err(last_error("sharing memory with the game")) } else { Ok(theirs as u64) }
     }
 
-    /// The game's main window: its largest visible one.
+    /// The game's main window: its largest visible one. There is none as long
+    /// as it is unclear which process is the game.
     pub fn window(&self) -> Option<HWND> {
-        largest_window(self.pid)
+        if self.is_unclear() { None } else { largest_window(self.pid) }
     }
 
-    /// Asks the game's main window to close, as its close button does.
-    pub fn ask_to_close(&self) -> Result<(), String> {
-        let window = self.window().ok_or("the game has no visible window")?;
-        // SAFETY: a message without pointers.
-        let ok = unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0) };
-        if ok == 0 { Err(last_error("asking the window to close")) } else { Ok(()) }
+    /// Asks the game's main window to close, as its close button does, once.
+    /// As long as it is unclear which process is the game, all are asked.
+    pub fn ask_to_close(&mut self) -> Result<(), String> {
+        let game = self.game.unwrap_or(0);
+        if self.game.is_none() {
+            self.look_around();
+        }
+        let unclear = self.is_unclear();
+        for (_, m) in self.members.iter_mut().enumerate().filter(|(i, _)| unclear || *i == game) {
+            if !m.asked
+                && let Some(window) = largest_window(m.pid)
+            {
+                // SAFETY: a message without pointers.
+                if unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0) } == 0 {
+                    return Err(last_error("asking the window to close"));
+                }
+                m.asked = true;
+            }
+        }
+        let asked = self.members.iter().any(|m| m.asked);
+        if asked { Ok(()) } else { Err("the game has no visible window".into()) }
     }
 }
 

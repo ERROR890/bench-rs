@@ -4,6 +4,7 @@
 //! involved, and no key is sent to the desktop. The tests run side by side.
 
 mod bench;
+mod launched;
 mod recordings;
 mod tracks;
 

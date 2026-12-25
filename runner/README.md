@@ -5,7 +5,7 @@ Flies the camera along a route or a multi-zone track in the running game, measur
 One flight (`fly --route <file.json>` or `fly --track <file.json>`):
 
 1. All files, the right to capture, and whether another game or build runs are checked before the game starts. Tracks that ask for unsupported scene controls (`riot`, `gang_war`, `enemies`) are refused here.
-2. The build is started. From 25 s on, Enter is pressed every 12 s until the game world runs, only while the game's own window is in front. **Nobody should use the PC during this time.**
+2. The build is started. If its program starts the game as a second process, the runner finds that process by the title that it has loaded, and works with it. From 25 s on, Enter is pressed every 12 s until the game world runs, only while the game's own window is in front. **Nobody should use the PC during this time.**
 3. `runner_camera.dll` is loaded into the game. It waits until loading is over, holds time of day and weather, and puts the camera at the start of the route.
 4. For each zone of a track: any supported scene controls (`invincible`, `no_wanted`, `traffic`) are applied, the player is teleported to the zone's `place` if given, the camera moves to the start, waits for steady frames and `settle_s`, measures the camera lag, flies the route (applying any `clock_changes`), and gives everything back before the next zone.
 5. PresentMon captures only this game's process; for a track, `result.json` reports each zone and pools all route frames together at the top level.
@@ -41,6 +41,7 @@ Pass `--config` rather than setting `RUSTFLAGS`, because `RUSTFLAGS` replaces th
 ## Good to know
 
 - Capturing needs the Windows group "Performance Log Users". The runner never asks for administrator rights.
-- The runner uses no network, installs nothing and never ends the game by force.
+- The runner uses no network and installs nothing. It does not end a build by force that is the game itself, unless the runner is killed before the title is loaded. If the build starts the game as a second process, no process of both stays behind: what does not close is ended by force.
+- `report.txt` says which process is the game.
 - `camera.log` holds every frame of the camera; `src\log.rs` describes its lines.
 - Sources of all numbers are in `SOURCES.md`, credits in `CREDITS.md`. License: `GPL-3.0-only`.

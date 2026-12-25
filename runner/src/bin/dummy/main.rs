@@ -18,9 +18,12 @@
 //! before there is a window), and with a number of
 //! camera puts (or of engine frames for `outside`) after which it happens:
 //! stick= taken= pause= inside= outside= sky=
+//! silent=1 does not tell where the image is, and deaf=1 never closes.
 //!
-//! With `--session_name` it is PresentMon, see `present_mon.rs`.
+//! With `--session_name` it is PresentMon, see `present_mon.rs`. With `launch=`
+//! it is a build that starts the game as a second process, see `launcher.rs`.
 
+mod launcher;
 mod present_mon;
 
 use std::ffi::c_void;
@@ -840,6 +843,9 @@ fn exit_code() -> i32 {
 }
 
 unsafe extern "system" fn window(w: HWND, message: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    if message == WM_CLOSE && number("deaf", 0) == 1 {
+        return 0;
+    }
     if message == WM_CLOSE {
         std::process::exit(exit_code());
     }
@@ -859,13 +865,20 @@ fn main() {
     if let Some(session) = present_mon::after("--session_name") {
         std::process::exit(present_mon::run(&session));
     }
+    launcher::mark();
+    if let Some(kind) = option("launch") {
+        std::process::exit(launcher::run(&kind));
+    }
+    launcher::load();
     // SAFETY: a window of our own that never takes the focus.
     unsafe {
         // A wanted crash must not reach Windows error reporting.
         SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
         BASE.store(lay_out(), SeqCst);
         // Decimal, so that the starter reads it without a prefix.
-        println!("image {}", BASE.load(SeqCst));
+        if number("silent", 0) == 0 {
+            println!("image {} {}", BASE.load(SeqCst), std::process::id());
+        }
         std::thread::spawn(play);
 
         std::thread::spawn(|| {

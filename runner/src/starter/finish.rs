@@ -16,6 +16,8 @@ use crate::route::Route;
 use crate::track::Track;
 
 const ACCESS_VIOLATION: u32 = 0xC000_0005;
+/// After the game's end, the build's other processes end within this time.
+const OTHERS_END: Duration = Duration::from_secs(10);
 
 impl Run<'_> {
     /// Closes the game if it still runs, collects the evidence and judges.
@@ -39,15 +41,29 @@ impl Run<'_> {
                 Err(e) => failed.push(e),
             }
         }
-        report.game_exit_code = exit;
+        // Without a known game process its exit code is not known either.
+        let unclear = self.game.is_unclear();
+        report.game_exit_code = exit.filter(|_| !unclear);
         if let Some(code) = exit {
-            self.note(&format!("the game's exit code is {code:#x}"));
+            let (who, whose) = if unclear {
+                ("the build, of which no process was seen with the title,", "the build's")
+            } else {
+                ("the game", "the game's")
+            };
+            self.note(&format!("{whose} exit code is {code:#x}"));
             if by_itself {
-                failed.push(format!("the game ended by itself with exit code {code:#x}"));
+                failed.push(format!("{who} ended by itself with exit code {code:#x}"));
             } else if code != 0 {
-                failed.push(format!("the game's exit code is {code:#x} instead of 0"));
+                failed.push(format!("{whose} exit code is {code:#x} instead of 0"));
             }
-            failed.extend(self.no_second_process().err());
+        }
+        if self.game.is_tree() {
+            failed.extend(self.leave_tree(exit.is_some()).err());
+        } else {
+            failed.extend(self.game.let_go().err());
+            if exit.is_some() {
+                failed.extend(self.no_second_process().err());
+            }
         }
 
         let (crash, more) = self.evidence(exit);
@@ -130,7 +146,8 @@ impl Run<'_> {
         (None, failed)
     }
 
-    /// Asks the game to close and waits for its end. Never ends it by force.
+    /// Asks the game to close and waits for its end. This never ends it by
+    /// force; for a game that the build has started, [`Self::leave_tree`] does.
     fn close(&mut self) -> Result<u32, String> {
         self.enter("closing", "asking the game to close");
         let from = Instant::now();
@@ -141,17 +158,46 @@ impl Run<'_> {
             }
             std::thread::sleep(Duration::from_millis(50));
             self.refuse_lines();
-            // Right after the start there may be no window yet.
-            if asked.is_err() {
+            // Right after the start there may be no window yet, or only that of
+            // a process that is not the game.
+            if asked.is_err() || self.game.is_unclear() {
                 asked = self.game.ask_to_close();
             }
         }
+        let next = if self.game.is_tree() {
+            "The runner ends it by force, with everything else that the build has started"
+        } else {
+            "Close it by hand; the runner does not end it by force"
+        };
         Err(format!(
-            "the game still runs after {} s of asking it to close ({}). Close it by hand; the \
-             runner does not end it by force",
+            "the game still runs after {} s of asking it to close ({}). {next}",
             self.job.times.close_limit_s,
             asked.err().unwrap_or("it was asked".into())
         ))
+    }
+
+    /// Nothing of a tree stays behind. After the game's own end the others get
+    /// some time to end by themselves. Fails if the game was started again.
+    fn leave_tree(&mut self, wait: bool) -> Result<(), String> {
+        let from = Instant::now();
+        while wait && self.game.runs() && from.elapsed() < OTHERS_END {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.game.look_around();
+        let game = self.game.name().to_string();
+        let mut again = None;
+        for (i, m) in self.game.members().iter().enumerate() {
+            if let Some(code) = m.exit_code() {
+                self.note(&format!("{} has ended with exit code {code:#x}", m.text()));
+                continue;
+            }
+            self.note(&format!("{} still runs and is ended by force", m.text()));
+            if wait && i > 0 && m.name().eq_ignore_ascii_case(&game) {
+                again = Some(m.text());
+            }
+        }
+        self.game.end_tree();
+        again.map_or(Ok(()), |m| Err(format!("the build started the game again as {m}")))
     }
 
     /// The build did not start itself again (QFV can do that).
@@ -163,7 +209,7 @@ impl Run<'_> {
                 |p: &&game::Process| p.parent == self.game.pid && p.name.eq_ignore_ascii_case(&exe);
             let running = game::processes()?;
             let Some(child) = running.iter().find(ours) else { return Ok(()) };
-            if from.elapsed() > Duration::from_secs(10) {
+            if from.elapsed() > OTHERS_END {
                 return Err(format!(
                     "the build started itself again as process {}. Close it by hand",
                     child.pid

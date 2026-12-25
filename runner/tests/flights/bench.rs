@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use runner_camera::flight::Timing;
 use runner_camera::log::{Log, TrackLog};
@@ -16,6 +16,8 @@ use runner_camera::starter::run::{Job, Task, Times, run};
 use runner_camera::starter::start_screens::{Desktop, Front};
 use runner_camera::track::Track;
 use serde_json::Value;
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN};
 
@@ -103,6 +105,28 @@ pub fn dll() -> PathBuf {
     found.into_iter().max().expect("the DLL is not built").1
 }
 
+/// None of the processes runs any more that were started for the test in
+/// `out`. Windows needs a moment to end one.
+#[track_caller]
+pub fn nothing_runs(out: &Path) {
+    let from = Instant::now();
+    while marked(out) {
+        assert!(from.elapsed() < Duration::from_secs(5), "a process has stayed behind");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether one of them runs.
+pub fn marked(out: &Path) -> bool {
+    let name = format!("Local\\{}\0", out.file_name().unwrap().display());
+    let name: Vec<u16> = name.encode_utf16().collect();
+    // SAFETY: a name that ends with 0; the handle is closed.
+    unsafe {
+        let mutex = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+        !mutex.is_null() && CloseHandle(mutex) != 0
+    }
+}
+
 /// One test's flight, before it starts.
 pub struct Test {
     pub name: &'static str,
@@ -159,13 +183,15 @@ impl Test {
         self.run(Task::Track { track, presentmon: dummy(), session: &session })
     }
 
+    /// The dummy's command line. Its mark is the name of the folder.
+    pub fn args(&self) -> Vec<String> {
+        let mark = format!("mark={}", self.out.file_name().unwrap().display());
+        self.options.iter().map(|o| o.to_string()).chain([mark]).collect()
+    }
+
     pub fn run(&self, task: Task) -> Flown {
-        let target = Target {
-            exe: dummy().into(),
-            args: self.options.iter().map(|o| o.to_string()).collect(),
-            env: vec![],
-            image: Image::Printed,
-        };
+        let target =
+            Target { exe: dummy().into(), args: self.args(), env: vec![], image: Image::Printed };
         let notes = Mutex::new(vec![]);
         let mut report = Report::new();
         match &task {

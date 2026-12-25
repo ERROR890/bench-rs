@@ -4,7 +4,7 @@
 
 use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY};
 
-use super::game::{Game, Image, Module};
+use super::game::{Game, Image, Member, Module};
 use crate::title;
 
 /// The first digits of the title's BLAKE3 stand in the image's name.
@@ -13,7 +13,7 @@ fn is_image_name(name: &str) -> bool {
 }
 
 /// The PE timestamp and image size at `base`.
-fn header(game: &Game, base: u64) -> Result<(u32, u32), String> {
+fn header(game: &Member, base: u64) -> Result<(u32, u32), String> {
     let pe = base + u64::from(game.read_u32(base + 0x3c)?);
     if game.read_u32(pe)? != 0x4550 {
         return Err(format!("there is no PE header at {base:#x}"));
@@ -23,10 +23,13 @@ fn header(game: &Game, base: u64) -> Result<(u32, u32), String> {
 
 /// The title's image in the process, or none while it is not there yet. More
 /// than one image that fits is an error: we would not know which one runs.
-pub fn find_image(game: &Game, how: Image, printed: &str) -> Result<Option<Module>, String> {
+pub fn find_image(game: &Member, how: Image, printed: &str) -> Result<Option<Module>, String> {
     if how == Image::Printed {
-        let base = printed.lines().find_map(|l| l.strip_prefix("image "));
-        let base = base.and_then(|b| b.trim().parse().ok());
+        // The address, and the process that has the image.
+        let base = printed.lines().find_map(|l| {
+            let (base, pid) = l.strip_prefix("image ")?.trim().split_once(' ')?;
+            (pid.parse() == Ok(game.pid)).then(|| base.parse().ok())?
+        });
         let size = title::MIN_IMAGE_SIZE as u64;
         return Ok(base.map(|base| Module { name: "dummy-image".into(), base, size }));
     }
@@ -40,6 +43,34 @@ pub fn find_image(game: &Game, how: Image, printed: &str) -> Result<Option<Modul
         0 | 1 => Ok(fit.pop()),
         _ => Err(format!("more than one image fits: {fit:?}")),
     }
+}
+
+/// Finds the process of the started tree that has loaded the title's image,
+/// and takes it as the game from then on. The started process comes first: a
+/// build that loads the title itself is its own game, whatever it starts.
+pub fn find_game(game: &mut Game, how: Image, printed: &str) -> Result<Option<Module>, String> {
+    let mut fit = vec![];
+    for (i, member) in game.members().iter().enumerate() {
+        if member.exit_code().is_some() {
+            continue;
+        }
+        match find_image(member, how, printed) {
+            Ok(Some(image)) => fit.push((i, image)),
+            Err(e) if e.starts_with("more than one") => return Err(e),
+            // The list can't be read while a process is still starting.
+            Ok(None) | Err(_) => {}
+        }
+        if i == 0 && !fit.is_empty() {
+            break;
+        }
+    }
+    if fit.len() > 1 {
+        let who: Vec<String> = fit.iter().map(|(i, _)| game.members()[*i].text()).collect();
+        return Err(format!("more than one process has loaded the title: {}", who.join(", ")));
+    }
+    let Some((member, image)) = fit.pop() else { return Ok(None) };
+    game.is(member)?;
+    Ok(Some(image))
 }
 
 /// Do the four entries hold the title's script routine?

@@ -149,6 +149,8 @@ All pages are below `https://learn.microsoft.com/en-us/windows/win32/`. The date
 | Bring the game's window to the front, and when Windows refuses that | `SetForegroundWindow` 2025-10-07 |
 | Press Enter; other keys that are down can interfere | `SendInput` 2025-07-01 |
 | May this account capture? | `CheckTokenMembership` 2025-07-01: only an enabled group counts |
+| The processes that a build starts belong to one job object, which ends them with the runner | `CreateJobObjectW`, `AssignProcessToJobObject`, `IsProcessInJob`, `QueryInformationJobObject`, `JOBOBJECT_BASIC_LIMIT_INFORMATION` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and `CREATE_SUSPENDED` in "Process Creation Flags" (from memory of these pages, no date noted) |
+| Windows puts the console host of a console program into the same job | seen in our own test with the dummy |
 | Process CPU time while compiling shaders | `GetProcessTimes` (`processthreadsapi`): 100 ns kernel + user ticks |
 
 ## 8. How the builds are started: `src\starter\options.rs`
