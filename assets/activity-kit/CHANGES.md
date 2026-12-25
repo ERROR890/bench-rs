@@ -1,5 +1,11 @@
 # What changed
 
+## 25 Dec 2026: builds added by hand start again
+
+- `queue.txt` now has the name of the program that runs (`larp`), not the build's own name (`larp-6a9850`). Before, the
+  bench waited 5 minutes for a program that never came and ended with "the game did not start", and the memory watchdog
+  did not watch the build. Rows that earlier versions wrote are corrected at the next run.
+
 ## 25 Dec 2026: Linux test version, and a gap in the fairness check closed
 
 - **No game log, no "held":** when a pass left no game log, `fair.json` still said that the console values held. Now it
