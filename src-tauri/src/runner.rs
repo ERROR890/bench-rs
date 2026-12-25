@@ -1,6 +1,6 @@
-//! The second backend of freecam: `meridian-runner`, Meridian's own program. It flies one route file and measures the
+//! The optional custom-route backend of freecam: `meridian-runner`, Meridian's own program. It flies one route file and measures the
 //! frames with PresentMon, so it can also measure builds that use Vulkan. `CONTRACT.md` of that program describes its
-//! options, its exit codes and its `result.json`. VIrage stays the default (`freecam_backend`).
+//! options, its exit codes and its `result.json`. Meridian's built-in flight runner (`native`) is the default (`freecam_backend`).
 use super::*;
 use crate::flight_backend::{FlightBackend, Landed};
 use crate::freecam::{self, Pass, Report, Tool};
@@ -10,9 +10,6 @@ const EXE: &str = "meridian-runner.exe";
 const OUT: &str = "run";
 /// The game's own saves and settings. `flight_zip` leaves a folder of this name out.
 const DATA: &str = "data";
-
-/// Which program flies: the project setting `freecam_backend`. Anything but "runner" means VIrage.
-pub(crate) fn chosen(project: &Value) -> bool { project["freecam_backend"] == "runner" }
 
 pub(crate) struct Runner {
     tool: Tool,
@@ -157,14 +154,6 @@ mod tests {
     }
 
     #[test]
-    fn virage_flies_unless_the_runner_is_chosen() {
-        for project in [json!({}), json!({"freecam_backend": ""}), json!({"freecam_backend": "virage"}), json!({"freecam_backend": "other"})] {
-            assert!(!chosen(&project), "{project}");
-        }
-        assert!(chosen(&json!({"freecam_backend": "runner"})));
-    }
-
-    #[test]
     fn it_needs_all_its_files_and_a_route_to_fly() {
         let dir = build_repairs::ScratchFolder::new("runner-find").unwrap();
         let program = dir.0.join("Meridian.exe");
@@ -228,7 +217,7 @@ mod tests {
 
     #[test]
     fn a_summary_names_the_runner_and_its_route() {
-        let mut summary = json!({"complete": true, "comparable": false, "track": freecam::TRACK, "zones": freecam::ZONES});
+        let mut summary = json!({"complete": true, "comparable": false, "track": freecam::TRACK, "zones": 6});
         runner().describe(&mut summary);
         assert_eq!(summary, json!({"complete": true, "comparable": true, "track": "pier", "zones": 1, "backend": "meridian-runner"}));
     }

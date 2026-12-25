@@ -3,6 +3,7 @@
 //! `meridian-audit` checks the receipt files a flight left behind. It does not start a flight
 //! and does not assume a gate passed when the receipt holds no evidence for it.
 
+use crate::console::Track;
 use crate::freecam::Console;
 use crate::pc_info::{self, ReportedGpu};
 use crate::receipt::{self, Verdict};
@@ -748,7 +749,7 @@ fn check_g0_runner(result: &Value) -> GateResult {
     }
 }
 
-fn check_g0_virage(freecam: &Value, run: &Value) -> GateResult {
+pub(crate) fn check_g0_virage(freecam: &Value, run: &Value) -> GateResult {
     let mut reasons = Vec::new();
     if run.get("schema").and_then(Value::as_u64) != Some(2) {
         reasons.push("run.json schema is not 2".to_string());
@@ -851,11 +852,46 @@ fn check_g0_virage(freecam: &Value, run: &Value) -> GateResult {
             reasons.push("freecam.json measured.track_sha256 does not match run.json track.sha256".to_string());
         }
     }
+    reasons.extend(check_track(freecam, run));
     if reasons.is_empty() {
         GateResult::pass("freecam.json and run.json provenance hashes and versions match")
     } else {
         GateResult::fail(reasons.join("; "))
     }
+}
+
+/// A track that Meridian knows has one digest and one number of zones, and both files must agree with them. A digest
+/// that no known track has can still be a valid receipt, but not one that claims to be comparable.
+fn check_track(freecam: &Value, run: &Value) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let count = |value: &Value| value.as_array().map_or(0, Vec::len);
+    for (file, name, sha256, zones) in [
+        ("freecam.json", text_at(freecam, &["track"]), text_at(freecam, &["measured", "track_sha256"]), freecam["zones"].as_u64().unwrap_or(0) as usize),
+        ("run.json", text_at(run, &["track", "name"]), text_at(run, &["track", "sha256"]), count(&run["passes"])),
+    ] {
+        let named = name.and_then(Track::named);
+        let flown = sha256.and_then(Track::with_sha256);
+        // A name that is not recorded is no mismatch: G6 holds for it.
+        if let (Some(name), Some(sha256), true) = (name, sha256, named != flown) {
+            reasons.push(format!("{file} track '{name}' does not belong to the track SHA-256 {sha256}"));
+        }
+        if let Some(track) = named.filter(|track| track.zones != zones) {
+            reasons.push(format!("{file} has {zones} zones, but track '{}' has {}", track.name, track.zones));
+        }
+    }
+    if let Some(track) = text_at(freecam, &["track"]).and_then(Track::named) {
+        let passes = count(&freecam["measured"]["passes"]);
+        if passes != track.zones { reasons.push(format!("freecam.json measured has {passes} zones, but track '{}' has {}", track.name, track.zones)); }
+    }
+    let known = text_at(freecam, &["measured", "track_sha256"]).and_then(Track::with_sha256);
+    if known.is_none() && freecam.get("comparable").and_then(Value::as_bool) == Some(true) {
+        reasons.push("freecam.json comparable is true for a track that Meridian does not know".to_string());
+    }
+    let reference = freecam.get("reference_track").and_then(Value::as_bool);
+    if reference == Some(true) && known != Some(Track::default_track()) {
+        reasons.push("freecam.json reference_track is true for another track".to_string());
+    }
+    reasons
 }
 
 struct FrameAudit {
@@ -1432,7 +1468,7 @@ fn check_g6_virage(freecam: &Value, run: &Value, docs: &[&Value], dirs: &[PathBu
         reasons.push("freecam.json reference_track is false for the reference track".to_string());
     }
     match (text_at(freecam, &["track"]), text_at(run, &["track", "name"])) {
-        (Some(ft), Some(rt)) if ft == rt => {}
+        (Some(ft), Some(rt)) if ft == rt => notes.push(format!("track {ft}")),
         (Some(ft), Some(rt)) => reasons.push(format!("track mismatch: freecam.json '{ft}' vs run.json '{rt}'")),
         _ => holds.push("track name not recorded in both freecam.json and run.json".to_string()),
     }
@@ -1539,6 +1575,10 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         list.iter().map(|arg| arg.to_string()).collect()
     }
 
+    fn zones(count: usize) -> Value {
+        Value::Array((1..=count).map(|index| json!({"index": index, "status": "complete"})).collect())
+    }
+
     fn virage_fixture(dir: &TestDir, settings_ini: Option<&str>, run_console: &str, freecam_console: &str) -> ReceiptPaths {
         dir.write("pc-info.json", pc_info_one_gpu());
         dir.write("frames.csv", &format!("{PRESENTMON_HEADER}\n{PRESENTMON_ROWS}"));
@@ -1560,10 +1600,11 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
             "comparable": true,
             "reference_track": true,
             "track": crate::freecam::TRACK,
+            "zones": 6,
             "virage_version": "0.1.0+dora.1",
             "tool": {"exe": "virage.exe", "version": "0.1.0+dora.1", "verified": true},
             "closest_values": [],
-            "measured": {"status": "complete", "complete": true, "frames": 3, "track_sha256": track}
+            "measured": {"status": "complete", "complete": true, "frames": 3, "track_sha256": track, "passes": zones(6)}
         });
         let run = json!({
             "schema": 2,
@@ -1579,6 +1620,7 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
             "boot_dll_sha256": HASH_C,
             "title_settings_sha256": HASH_D,
             "track": {"name": crate::freecam::TRACK, "sha256": track},
+            "passes": zones(6),
             "launch": {"args": ["--console", run_console]},
             "summary": {"samples": 3}
         });
@@ -1761,6 +1803,71 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
             let gate = verify_receipts(&paths).gates["G6"].clone();
             assert_eq!(gate.status, GateStatus::Hold, "{file} {key}: {}", gate.detail);
             assert!(gate.detail.contains(key), "{file} {key}: {}", gate.detail);
+        }
+    }
+
+    /// G0 of a clean receipt after `change` to its freecam.json and run.json.
+    fn g0_after(change: impl Fn(&mut Value, &mut Value)) -> GateResult {
+        let dir = TestDir::new("g0-track");
+        let paths = virage_fixture(&dir, Some(&picture_ini("1920x1080")), "series-s", "series-s");
+        let read = |path: &Option<PathBuf>| -> Value { serde_json::from_str(&fs::read_to_string(path.as_ref().unwrap()).unwrap()).unwrap() };
+        let (mut freecam, mut run) = (read(&paths.freecam), read(&paths.run));
+        change(&mut freecam, &mut run);
+        dir.write("freecam.json", &freecam.to_string());
+        dir.write("run.json", &run.to_string());
+        let report = verify_receipts(&paths);
+        if report.gates["G0"].status == GateStatus::Pass {
+            assert_eq!(report.gates["G6"].status, GateStatus::Pass, "{:?}", report.gates["G6"]);
+        }
+        report.gates["G0"].clone()
+    }
+
+    fn fly(track: &Track, freecam: &mut Value, run: &mut Value) {
+        freecam["track"] = json!(track.name);
+        freecam["zones"] = json!(track.zones);
+        freecam["reference_track"] = json!(track == Track::default_track());
+        freecam["measured"]["track_sha256"] = json!(track.sha256);
+        freecam["measured"]["passes"] = zones(track.zones);
+        run["track"] = json!({"name": track.name, "sha256": track.sha256});
+        run["passes"] = zones(track.zones);
+    }
+
+    #[test]
+    fn every_known_track_passes_with_its_own_digest_and_zones() {
+        for track in &crate::console::TRACKS {
+            let gate = g0_after(|freecam, run| fly(track, freecam, run));
+            assert_eq!(gate.status, GateStatus::Pass, "{}: {}", track.name, gate.detail);
+        }
+    }
+
+    #[test]
+    fn a_track_with_another_digest_or_another_number_of_zones_fails() {
+        let [v1, v2] = &crate::console::TRACKS;
+        type Change<'a> = Box<dyn Fn(&mut Value, &mut Value) + 'a>;
+        let cases: Vec<(&str, Change)> = vec![
+            ("freecam.json track 'virage-reference-v2' does not belong", Box::new(|f, r| { fly(v1, f, r); f["track"] = json!(v2.name); })),
+            ("run.json track 'virage-reference' does not belong", Box::new(|f, r| { fly(v2, f, r); r["track"]["name"] = json!(v1.name); })),
+            ("measured.track_sha256 does not match run.json", Box::new(|f, r| { fly(v2, f, r); f["measured"]["track_sha256"] = json!(v1.sha256); })),
+            ("track 'virage-reference-v2' does not belong", Box::new(|f, r| {
+                fly(v2, f, r);
+                f["measured"]["track_sha256"] = json!(HASH_A);
+                r["track"]["sha256"] = json!(HASH_A);
+            })),
+            ("track that Meridian does not know", Box::new(|f, r| {
+                f["track"] = json!("my-track");
+                f["measured"]["track_sha256"] = json!(HASH_A);
+                r["track"] = json!({"name": "my-track", "sha256": HASH_A});
+            })),
+            ("freecam.json has 6 zones, but track 'virage-reference-v2' has 7", Box::new(|f, r| { fly(v2, f, r); f["zones"] = json!(6); })),
+            ("run.json has 6 zones", Box::new(|f, r| { fly(v2, f, r); r["passes"] = zones(6); })),
+            ("freecam.json measured has 8 zones", Box::new(|f, r| { fly(v2, f, r); f["measured"]["passes"] = zones(8); })),
+            ("run.json has 7 zones, but track 'virage-reference' has 6", Box::new(|_, r| r["passes"] = zones(7))),
+            ("reference_track is true for another track", Box::new(|f, r| { fly(v2, f, r); f["reference_track"] = json!(true); })),
+        ];
+        for (word, change) in cases {
+            let gate = g0_after(change);
+            assert_eq!(gate.status, GateStatus::Fail, "{word}: {}", gate.detail);
+            assert!(gate.detail.contains(word), "{word}: {}", gate.detail);
         }
     }
 

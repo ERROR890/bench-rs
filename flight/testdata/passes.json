@@ -1,0 +1,739 @@
+{
+ "virage-reference": {
+  "sha256": "2bac4a4037b3751c0e63d00b4e2539532c882459bea67dd40f024c6a37cb428c",
+  "expected": "Expected duration: about 10 min, of which 7 min 29 s of measured flight",
+  "passes": [
+   {
+    "report": {
+     "index": 1,
+     "name": "day-night",
+     "id": "camera-flyover-v1",
+     "requested_seconds": 60,
+     "route": {
+      "start": [
+       -6322.322,
+       -6898.066,
+       17.42
+      ],
+      "end": [
+       -6031.066,
+       -6969.968,
+       17.01
+      ],
+      "hour": 12,
+      "step_ms": 50,
+      "motion": "camera",
+      "target_speed_mps": 5.000003423332166,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 5.0,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2
+     },
+     "part": "abismo-key-road",
+     "part_sha256": "29acd913e95417a970691f7dcf025bed1f1ec50eff81cdbf42896ecb2672bbd2",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P1_SCENARIO_SECONDS": "60",
+     "BENCHMARK_P1_FLIGHT_START": "-6322.322 -6898.066 17.42",
+     "BENCHMARK_P1_FLIGHT_END": "-6031.066 -6969.968 17.01",
+     "BENCHMARK_P1_FLIGHT_TRACE": "0",
+     "BENCHMARK_P1_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P1_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P1_FLIGHT_INPUT": "0",
+     "BENCHMARK_P1_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P1_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P1_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P1_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P1_FLIGHT_HOUR": "12",
+     "BENCHMARK_P1_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P1_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P1_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P1_FLIGHT_STEP_MS": "50"
+    }
+   },
+   {
+    "report": {
+     "index": 2,
+     "name": "day-night",
+     "id": "camera-flyover-v1",
+     "requested_seconds": 60,
+     "route": {
+      "start": [
+       -765.245,
+       -810.482,
+       15.82
+      ],
+      "end": [
+       -710.06,
+       -515.601,
+       15.82
+      ],
+      "hour": 12,
+      "step_ms": 50,
+      "motion": "camera",
+      "target_speed_mps": 5.000005232941706,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 5.0,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2
+     },
+     "part": "vice-city-downtown-1",
+     "part_sha256": "03d5bcfa74f676be5eec11c37a2630d56249d3331020cfa10785e8890a4bafa2",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P2_SCENARIO_SECONDS": "60",
+     "BENCHMARK_P2_FLIGHT_START": "-765.245 -810.482 15.82",
+     "BENCHMARK_P2_FLIGHT_END": "-710.06 -515.601 15.82",
+     "BENCHMARK_P2_FLIGHT_TRACE": "0",
+     "BENCHMARK_P2_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P2_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P2_FLIGHT_INPUT": "0",
+     "BENCHMARK_P2_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P2_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P2_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P2_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P2_FLIGHT_HOUR": "12",
+     "BENCHMARK_P2_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P2_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P2_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P2_FLIGHT_STEP_MS": "50"
+    }
+   },
+   {
+    "report": {
+     "index": 3,
+     "name": "day-night",
+     "id": "camera-flyover-v1",
+     "requested_seconds": 60,
+     "route": {
+      "start": [
+       2183.743,
+       1087.094,
+       14.36
+      ],
+      "end": [
+       2108.629,
+       796.65,
+       14.36
+      ],
+      "hour": 12,
+      "step_ms": 50,
+      "motion": "camera",
+      "target_speed_mps": 4.99999528144222,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 5.0,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2
+     },
+     "part": "atlantic-coast",
+     "part_sha256": "31b683d8ea8afb2f1df7ae4ae89439ea0c1805d4baee4d5e4a14216fb7d8d62d",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P3_SCENARIO_SECONDS": "60",
+     "BENCHMARK_P3_FLIGHT_START": "2183.743 1087.094 14.36",
+     "BENCHMARK_P3_FLIGHT_END": "2108.629 796.65 14.36",
+     "BENCHMARK_P3_FLIGHT_TRACE": "0",
+     "BENCHMARK_P3_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P3_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P3_FLIGHT_INPUT": "0",
+     "BENCHMARK_P3_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P3_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P3_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P3_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P3_FLIGHT_HOUR": "12",
+     "BENCHMARK_P3_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P3_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P3_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P3_FLIGHT_STEP_MS": "50"
+    }
+   },
+   {
+    "report": {
+     "index": 4,
+     "name": "day-night",
+     "id": "camera-flyover-v1",
+     "requested_seconds": 51,
+     "route": {
+      "start": [
+       -6638.154,
+       4243.032,
+       35.35
+      ],
+      "end": [
+       -6567.779,
+       4000.799,
+       22.43
+      ],
+      "hour": 12,
+      "step_ms": 50,
+      "motion": "camera",
+      "target_speed_mps": 4.952538807884159,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 5.0,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2
+     },
+     "part": "port-gellhorn-road",
+     "part_sha256": "a6febc8bfa4f2c6d64e376b5e01eff2294e462bfcdc25ccd8882787cb86c60d0",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P4_SCENARIO_SECONDS": "51",
+     "BENCHMARK_P4_FLIGHT_START": "-6638.154 4243.032 35.35",
+     "BENCHMARK_P4_FLIGHT_END": "-6567.779 4000.799 22.43",
+     "BENCHMARK_P4_FLIGHT_TRACE": "0",
+     "BENCHMARK_P4_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P4_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P4_FLIGHT_INPUT": "0",
+     "BENCHMARK_P4_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P4_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P4_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P4_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P4_FLIGHT_HOUR": "12",
+     "BENCHMARK_P4_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P4_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P4_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P4_FLIGHT_STEP_MS": "50"
+    }
+   },
+   {
+    "report": {
+     "index": 5,
+     "name": "day-night",
+     "id": "camera-path-v1",
+     "requested_seconds": 46,
+     "route": {
+      "start": [
+       -2351.807,
+       -5524.023,
+       7.664
+      ],
+      "end": [
+       -2355.065,
+       -5520.848,
+       6.608
+      ],
+      "hour": 12,
+      "step_ms": 500,
+      "motion": "camera",
+      "target_speed_mps": 1.0316412163269326,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2,
+      "path": {
+       "sha256": "f0812d07b1c8c2e5098877aca73aee67ae378965cf83a5bdfb8d5858ca6a30cd",
+       "samples": 383
+      }
+     },
+     "part": "jason-house",
+     "part_sha256": "45dd403550e1e24c12b4b2466358a3dc40fc8b0e20568bb4bf22f30b395c67fa",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P5_SCENARIO_SECONDS": "46",
+     "BENCHMARK_P5_FLIGHT_START": "-2351.807 -5524.023 7.664",
+     "BENCHMARK_P5_FLIGHT_END": "-2355.065 -5520.848 6.608",
+     "BENCHMARK_P5_FLIGHT_TRACE": "0",
+     "BENCHMARK_P5_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P5_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P5_FLIGHT_INPUT": "0",
+     "BENCHMARK_P5_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P5_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P5_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P5_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P5_FLIGHT_HOUR": "12",
+     "BENCHMARK_P5_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P5_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P5_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P5_FLIGHT_STEP_MS": "500",
+     "BENCHMARK_P5_FLIGHT_PATH": "<run>\\p5-path.csv"
+    }
+   },
+   {
+    "report": {
+     "index": 6,
+     "name": "day-night",
+     "id": "camera-path-v1",
+     "requested_seconds": 172,
+     "route": {
+      "start": [
+       -2054.644,
+       -5476.835,
+       16.679
+      ],
+      "end": [
+       -396.149,
+       2315.714,
+       32.024
+      ],
+      "hour": 12,
+      "step_ms": 500,
+      "motion": "camera",
+      "target_speed_mps": 49.912651042210584,
+      "via": [],
+      "weather": "sunny",
+      "hour_changes": [
+       [
+        30,
+        22
+       ],
+       [
+        60,
+        12
+       ],
+       [
+        90,
+        22
+       ]
+      ],
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2,
+      "path": {
+       "sha256": "9d9be73d01c19b1d08efd457cd5cc86343762b43ec9752ab596a2fb28965601d",
+       "samples": 1718
+      }
+     },
+     "part": "fast-drive",
+     "part_sha256": "126c20ebe6871e66eebaac5c8042ee76e2023e636a2e8bba0ca957d44698e958",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P6_SCENARIO_SECONDS": "172",
+     "BENCHMARK_P6_FLIGHT_START": "-2054.644 -5476.835 16.679",
+     "BENCHMARK_P6_FLIGHT_END": "-396.149 2315.714 32.024",
+     "BENCHMARK_P6_FLIGHT_TRACE": "0",
+     "BENCHMARK_P6_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P6_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P6_FLIGHT_INPUT": "0",
+     "BENCHMARK_P6_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P6_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P6_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P6_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P6_FLIGHT_HOUR": "12",
+     "BENCHMARK_P6_FLIGHT_HOUR_AFTER_HALF": "12",
+     "BENCHMARK_P6_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P6_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P6_FLIGHT_STEP_MS": "500",
+     "BENCHMARK_P6_FLIGHT_HOUR_CHANGES": "30000:22;60000:12;90000:22",
+     "BENCHMARK_P6_FLIGHT_PATH": "<run>\\p6-path.csv"
+    }
+   }
+  ]
+ },
+ "virage-reference-v2": {
+  "sha256": "2d8d943d06bdfc0ef27e7195dda781d7503f6a240e3b6ce55ac0dab10abba02e",
+  "expected": "Expected duration: about 13 min, of which 10 min 23 s of measured flight",
+  "passes": [
+   {
+    "report": {
+     "index": 1,
+     "name": "day-night",
+     "id": "camera-flyover-v1",
+     "requested_seconds": 60,
+     "route": {
+      "start": [
+       -6322.322,
+       -6898.066,
+       17.42
+      ],
+      "end": [
+       -6031.066,
+       -6969.968,
+       17.01
+      ],
+      "hour": 12,
+      "step_ms": 50,
+      "motion": "camera",
+      "target_speed_mps": 5.000003423332166,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 5.0,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2
+     },
+     "part": "abismo-key-road",
+     "part_sha256": "29acd913e95417a970691f7dcf025bed1f1ec50eff81cdbf42896ecb2672bbd2",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P1_SCENARIO_SECONDS": "60",
+     "BENCHMARK_P1_FLIGHT_START": "-6322.322 -6898.066 17.42",
+     "BENCHMARK_P1_FLIGHT_END": "-6031.066 -6969.968 17.01",
+     "BENCHMARK_P1_FLIGHT_TRACE": "0",
+     "BENCHMARK_P1_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P1_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P1_FLIGHT_INPUT": "0",
+     "BENCHMARK_P1_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P1_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P1_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P1_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P1_FLIGHT_HOUR": "12",
+     "BENCHMARK_P1_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P1_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P1_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P1_FLIGHT_STEP_MS": "50"
+    }
+   },
+   {
+    "report": {
+     "index": 2,
+     "name": "day-night",
+     "id": "camera-flyover-v1",
+     "requested_seconds": 60,
+     "route": {
+      "start": [
+       -765.245,
+       -810.482,
+       15.82
+      ],
+      "end": [
+       -710.06,
+       -515.601,
+       15.82
+      ],
+      "hour": 12,
+      "step_ms": 50,
+      "motion": "camera",
+      "target_speed_mps": 5.000005232941706,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 5.0,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2
+     },
+     "part": "vice-city-downtown-1",
+     "part_sha256": "03d5bcfa74f676be5eec11c37a2630d56249d3331020cfa10785e8890a4bafa2",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P2_SCENARIO_SECONDS": "60",
+     "BENCHMARK_P2_FLIGHT_START": "-765.245 -810.482 15.82",
+     "BENCHMARK_P2_FLIGHT_END": "-710.06 -515.601 15.82",
+     "BENCHMARK_P2_FLIGHT_TRACE": "0",
+     "BENCHMARK_P2_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P2_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P2_FLIGHT_INPUT": "0",
+     "BENCHMARK_P2_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P2_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P2_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P2_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P2_FLIGHT_HOUR": "12",
+     "BENCHMARK_P2_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P2_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P2_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P2_FLIGHT_STEP_MS": "50"
+    }
+   },
+   {
+    "report": {
+     "index": 3,
+     "name": "day-night",
+     "id": "camera-flyover-v1",
+     "requested_seconds": 60,
+     "route": {
+      "start": [
+       2183.743,
+       1087.094,
+       14.36
+      ],
+      "end": [
+       2108.629,
+       796.65,
+       14.36
+      ],
+      "hour": 12,
+      "step_ms": 50,
+      "motion": "camera",
+      "target_speed_mps": 4.99999528144222,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 5.0,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2
+     },
+     "part": "atlantic-coast",
+     "part_sha256": "31b683d8ea8afb2f1df7ae4ae89439ea0c1805d4baee4d5e4a14216fb7d8d62d",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P3_SCENARIO_SECONDS": "60",
+     "BENCHMARK_P3_FLIGHT_START": "2183.743 1087.094 14.36",
+     "BENCHMARK_P3_FLIGHT_END": "2108.629 796.65 14.36",
+     "BENCHMARK_P3_FLIGHT_TRACE": "0",
+     "BENCHMARK_P3_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P3_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P3_FLIGHT_INPUT": "0",
+     "BENCHMARK_P3_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P3_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P3_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P3_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P3_FLIGHT_HOUR": "12",
+     "BENCHMARK_P3_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P3_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P3_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P3_FLIGHT_STEP_MS": "50"
+    }
+   },
+   {
+    "report": {
+     "index": 4,
+     "name": "day-night",
+     "id": "camera-flyover-v1",
+     "requested_seconds": 51,
+     "route": {
+      "start": [
+       -6638.154,
+       4243.032,
+       35.35
+      ],
+      "end": [
+       -6567.779,
+       4000.799,
+       22.43
+      ],
+      "hour": 12,
+      "step_ms": 50,
+      "motion": "camera",
+      "target_speed_mps": 4.952538807884159,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 5.0,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2
+     },
+     "part": "port-gellhorn-road",
+     "part_sha256": "a6febc8bfa4f2c6d64e376b5e01eff2294e462bfcdc25ccd8882787cb86c60d0",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P4_SCENARIO_SECONDS": "51",
+     "BENCHMARK_P4_FLIGHT_START": "-6638.154 4243.032 35.35",
+     "BENCHMARK_P4_FLIGHT_END": "-6567.779 4000.799 22.43",
+     "BENCHMARK_P4_FLIGHT_TRACE": "0",
+     "BENCHMARK_P4_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P4_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P4_FLIGHT_INPUT": "0",
+     "BENCHMARK_P4_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P4_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P4_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P4_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P4_FLIGHT_HOUR": "12",
+     "BENCHMARK_P4_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P4_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P4_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P4_FLIGHT_STEP_MS": "50"
+    }
+   },
+   {
+    "report": {
+     "index": 5,
+     "name": "day-night",
+     "id": "camera-path-v1",
+     "requested_seconds": 46,
+     "route": {
+      "start": [
+       -2351.807,
+       -5524.023,
+       7.664
+      ],
+      "end": [
+       -2355.065,
+       -5520.848,
+       6.608
+      ],
+      "hour": 12,
+      "step_ms": 500,
+      "motion": "camera",
+      "target_speed_mps": 1.0316412163269326,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2,
+      "path": {
+       "sha256": "f0812d07b1c8c2e5098877aca73aee67ae378965cf83a5bdfb8d5858ca6a30cd",
+       "samples": 383
+      }
+     },
+     "part": "jason-house",
+     "part_sha256": "45dd403550e1e24c12b4b2466358a3dc40fc8b0e20568bb4bf22f30b395c67fa",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P5_SCENARIO_SECONDS": "46",
+     "BENCHMARK_P5_FLIGHT_START": "-2351.807 -5524.023 7.664",
+     "BENCHMARK_P5_FLIGHT_END": "-2355.065 -5520.848 6.608",
+     "BENCHMARK_P5_FLIGHT_TRACE": "0",
+     "BENCHMARK_P5_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P5_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P5_FLIGHT_INPUT": "0",
+     "BENCHMARK_P5_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P5_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P5_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P5_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P5_FLIGHT_HOUR": "12",
+     "BENCHMARK_P5_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P5_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P5_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P5_FLIGHT_STEP_MS": "500",
+     "BENCHMARK_P5_FLIGHT_PATH": "<run>\\p5-path.csv"
+    }
+   },
+   {
+    "report": {
+     "index": 6,
+     "name": "150kmh-day-night",
+     "id": "camera-path-v1",
+     "requested_seconds": 206,
+     "route": {
+      "start": [
+       -2054.644,
+       -5476.835,
+       16.679
+      ],
+      "end": [
+       -396.149,
+       2315.714,
+       32.024
+      ],
+      "hour": 12,
+      "step_ms": 500,
+      "motion": "camera",
+      "target_speed_mps": 41.67464067602049,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 41.667,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2,
+      "path": {
+       "sha256": "9d9be73d01c19b1d08efd457cd5cc86343762b43ec9752ab596a2fb28965601d",
+       "samples": 1718
+      }
+     },
+     "part": "fast-drive",
+     "part_sha256": "7e07a30db0b402ea6d805171c05397e4c735adfedc00861e1a69174121ea961a",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P6_SCENARIO_SECONDS": "206",
+     "BENCHMARK_P6_FLIGHT_START": "-2054.644 -5476.835 16.679",
+     "BENCHMARK_P6_FLIGHT_END": "-396.149 2315.714 32.024",
+     "BENCHMARK_P6_FLIGHT_TRACE": "0",
+     "BENCHMARK_P6_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P6_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P6_FLIGHT_INPUT": "0",
+     "BENCHMARK_P6_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P6_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P6_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P6_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P6_FLIGHT_HOUR": "12",
+     "BENCHMARK_P6_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P6_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P6_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P6_FLIGHT_STEP_MS": "500",
+     "BENCHMARK_P6_FLIGHT_PATH": "<run>\\p6-path.csv"
+    }
+   },
+   {
+    "report": {
+     "index": 7,
+     "name": "220kmh-day-night",
+     "id": "camera-path-v1",
+     "requested_seconds": 140,
+     "route": {
+      "start": [
+       -2054.644,
+       -5476.835,
+       16.679
+      ],
+      "end": [
+       -396.149,
+       2315.714,
+       32.024
+      ],
+      "hour": 12,
+      "step_ms": 500,
+      "motion": "camera",
+      "target_speed_mps": 61.32125699471586,
+      "via": [],
+      "hour_after_half": 22,
+      "weather": "sunny",
+      "requested_speed_mps": 61.111,
+      "route_tolerance_m": 6,
+      "checkpoint_tolerance_m": 2,
+      "path": {
+       "sha256": "9d9be73d01c19b1d08efd457cd5cc86343762b43ec9752ab596a2fb28965601d",
+       "samples": 1718
+      }
+     },
+     "part": "fast-drive",
+     "part_sha256": "7e07a30db0b402ea6d805171c05397e4c735adfedc00861e1a69174121ea961a",
+     "camera_nudge_s": 25,
+     "status": "not_run",
+     "events": []
+    },
+    "environment": {
+     "BENCHMARK_P7_SCENARIO_SECONDS": "140",
+     "BENCHMARK_P7_FLIGHT_START": "-2054.644 -5476.835 16.679",
+     "BENCHMARK_P7_FLIGHT_END": "-396.149 2315.714 32.024",
+     "BENCHMARK_P7_FLIGHT_TRACE": "0",
+     "BENCHMARK_P7_FLIGHT_STATIONARY": "0",
+     "BENCHMARK_P7_FLIGHT_FROM_SPAWN": "0",
+     "BENCHMARK_P7_FLIGHT_INPUT": "0",
+     "BENCHMARK_P7_FLIGHT_INPUT_REPOSITION": "0",
+     "BENCHMARK_P7_FLIGHT_SMOOTH": "1",
+     "BENCHMARK_P7_FLIGHT_ACTOR": "0",
+     "BENCHMARK_P7_FLIGHT_CAMERA": "1",
+     "BENCHMARK_P7_FLIGHT_HOUR": "12",
+     "BENCHMARK_P7_FLIGHT_HOUR_AFTER_HALF": "22",
+     "BENCHMARK_P7_FLIGHT_WEATHER": "1632247697",
+     "BENCHMARK_P7_FLIGHT_WEATHER_AFTER_HALF": "0",
+     "BENCHMARK_P7_FLIGHT_STEP_MS": "500",
+     "BENCHMARK_P7_FLIGHT_PATH": "<run>\\p7-path.csv"
+    }
+   }
+  ]
+ }
+}

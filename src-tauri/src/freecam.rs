@@ -1,6 +1,5 @@
-// Freecam flight support for Meridian: build the command line and parity
-// environment for a VIrage flyover run, guard the cache wipe, and read the
-// run folder back. The app starts the user's own virage.exe itself; this
+// Freecam flight support for Meridian: build the parity environment for a
+// flyover run, guard the cache wipe, and read the run folder back. This
 // module never starts a process.
 
 use std::cmp::Ordering;
@@ -14,46 +13,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub use crate::console::{Console, REFERENCE_TRACK_SHA256, TRACK};
+pub use crate::console::{Console, Track, REFERENCE_TRACK_SHA256, TRACK};
 
-pub const ZONES: usize = 6;
-
-const STARTUP_TIMEOUT_SECS: u32 = 2400;
 const TITLE_ID: &str = "7952987A";
 const DEFAULT_FPS_CAP: u32 = 240;
-
-/// Meridian's modified fork of upstream VIrage 0.7.3 (GPL-3.0-or-later), not an official VIrage release:
-/// https://github.com/ERROR890/vIrager (tag `v0.1.0-dora.2`).
-pub const FORK_VERSION: &str = "0.1.0+dora.2";
-
-// VIrage release pins: the exe and dll digests must match as a pair.
-const PINS: [(&str, &str, &str); 5] = [
-    (
-        FORK_VERSION,
-        "f9a3c0916cca9f95c09ee68afdc0bb6f2344c3d6a5aecccf1980f1172018ae2c",
-        "c778b10ccd0895b95afa41652e99b32149049c10086c4c8b4a3e547a8cef8b83",
-    ),
-    (
-        "0.1.0+dora.1",
-        "c40a7fb252724c2d6f76ab4ad748049b2f4e19a77c023385b204c0982f5ef571",
-        "f355287bdc07ca237b9f6050a290bf4ae443b2db6d7e2489d3302e7dd2ce00fa",
-    ),
-    (
-        "0.7.3+dora.2",
-        "c1073ad255e8c251db86b691efd8f2a9cc038b9a3ac2cb6576d2b4aba07be486",
-        "9836cb0fb0bc1de5b24f40f952aa98d5b8281198c46fcc2fdb847cacd552c3de",
-    ),
-    (
-        "0.7.3",
-        "333c0016fd0c1bb5bddbf230bc75de6ba0f35e13dd11e4d7b1e5c06bf117081c",
-        "17c17de93b19e736ef7fdb3d0563879ed5033e275593cb5288d12f30638b4593",
-    ),
-    (
-        "0.7.2",
-        "e43b817e472319c45cad5e2d86b2a44a985df947de4d06e665f466ed364ce777",
-        "d056ef20bbcfb06b089aa4f17c70968a00d643c44bde067cbc28a6250576cca5",
-    ),
-];
 
 const FPS_KEYS: [&str; 5] = ["fps_mean", "avg_fps", "mean_fps", "fps_avg", "mean"];
 const LOW_KEYS: [&str; 2] = ["low_1pct_fps", "fps_low_1pct"];
@@ -126,75 +89,7 @@ pub struct Tool {
     pub verified: bool,
 }
 
-/// Locate the unpacked VIrage tool. `path` is either the unpacked folder or
-/// virage.exe itself. An unknown digest pair is allowed and simply reports
-/// no version and verified false.
-pub fn find_tool(path: &Path) -> Result<Tool, String> {
-    let root = if path.is_dir() {
-        path.to_path_buf()
-    } else if path
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("virage.exe"))
-    {
-        path.parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| format!("No folder above {}", path.display()))?
-    } else {
-        return Err(format!(
-            "Expected the VIrage folder or virage.exe, got {}",
-            path.display()
-        ));
-    };
-    let exe = root.join("virage.exe");
-    let dll = root.join("tools").join("virage.dll");
-    let track = root.join("tracks").join(format!("{TRACK}.toml"));
-    let mut missing: Vec<String> = Vec::new();
-    if !exe.is_file() {
-        missing.push("virage.exe".to_string());
-    }
-    if !dll.is_file() {
-        missing.push("tools\\virage.dll".to_string());
-    }
-    if !track.is_file() {
-        missing.push(format!("tracks\\{TRACK}.toml"));
-    }
-    if !missing.is_empty() {
-        return Err(format!("VIrage at {} is missing {}", root.display(), missing.join(", ")));
-    }
-    let exe_sha = sha256_file(&exe)?;
-    let dll_sha = sha256_file(&dll)?;
-    let version = known_pin_version(&exe_sha, &dll_sha)
-        .map_err(|message| format!("VIrage at {}: {message}", root.display()))?;
-    Ok(Tool {
-        exe,
-        version: version.map(str::to_string),
-        verified: version.is_some(),
-    })
-}
-
-fn match_pins(exe_sha: &str, dll_sha: &str) -> Option<&'static str> {
-    PINS.iter()
-        .find(|(_, exe_pin, dll_pin)| exe_sha == *exe_pin && dll_sha == *dll_pin)
-        .map(|(version, _, _)| *version)
-}
-
-/// A matching pin pair, `Ok(None)` for an unknown pair, or a clear error when one half
-/// is a known VIrage version and the other half does not belong to it.
-fn known_pin_version(exe_sha: &str, dll_sha: &str) -> Result<Option<&'static str>, String> {
-    if let Some(version) = match_pins(exe_sha, dll_sha) {
-        return Ok(Some(version));
-    }
-    let exe = PINS.iter().find(|(_, pin, _)| exe_sha == *pin).map(|(version, _, _)| *version);
-    let dll = PINS.iter().find(|(_, _, pin)| dll_sha == *pin).map(|(version, _, _)| *version);
-    match (exe, dll) {
-        (None, None) => Ok(None),
-        (Some(exe), Some(dll)) => Err(format!("virage.exe is from VIrage {exe} but tools\\virage.dll is from {dll}; use the virage.exe and virage.dll from the same release")),
-        (Some(exe), None) => Err(format!("virage.exe is from VIrage {exe} but tools\\virage.dll is not from a known VIrage release; use the virage.exe and virage.dll from the same release")),
-        (None, Some(dll)) => Err(format!("tools\\virage.dll is from VIrage {dll} but virage.exe is not from a known VIrage release; use the virage.exe and virage.dll from the same release")),
-    }
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file =
         fs::File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -211,7 +106,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex(&hasher.finalize()))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -224,43 +119,6 @@ pub struct Plan {
     pub title_settings: Option<PathBuf>,
     pub cache_dir: PathBuf,
     pub runs_dir: PathBuf,
-}
-
-/// Command line arguments for one virage.exe flight, without the program
-/// path itself.
-pub fn arguments(plan: &Plan) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec![
-        OsString::from("--track"),
-        OsString::from(TRACK),
-        OsString::from("--executable"),
-        plan.build_exe.clone().into_os_string(),
-        OsString::from("--game"),
-        plan.game_exe.clone().into_os_string(),
-        OsString::from("--runs"),
-        plan.runs_dir.clone().into_os_string(),
-        OsString::from("--cache"),
-        plan.cache_dir.clone().into_os_string(),
-    ];
-    if let Some(settings) = &plan.title_settings {
-        args.push(OsString::from("--title-settings"));
-        args.push(settings.clone().into_os_string());
-    }
-    // One pair per known prefix; with no prefix known both flags stay out and
-    // VIrage uses its default prefixes.
-    for prefix in &plan.prefixes {
-        args.push(OsString::from("--env-prefix"));
-        args.push(OsString::from(prefix.as_str()));
-        args.push(OsString::from("--load-dlls-env"));
-        args.push(OsString::from(format!("{prefix}LOAD_DLLS")));
-    }
-    // The build's own option, as the kits start every build. Without it a build runs as a Series X, whatever
-    // its settings say.
-    args.push(OsString::from("--arg=--console"));
-    args.push(OsString::from(format!("--arg={}", plan.console.id())));
-    // The first launch may compile shaders for a long time.
-    args.push(OsString::from("--startup-timeout"));
-    args.push(OsString::from(STARTUP_TIMEOUT_SECS.to_string()));
-    args
 }
 
 fn effective_cap(requested: u32) -> u32 {
@@ -487,6 +345,47 @@ pub fn substitute_reason(flight: &Value) -> Option<String> {
     let values: Vec<String> = flight["closest_values"].as_array()?.iter()
         .map(|value| format!("{} {} instead of {}", part(value, "key"), part(value, "used"), part(value, "want"))).collect();
     (!values.is_empty()).then(|| format!("Not comparable: this build does not offer the console's value, so the flight used {}.", values.join(", ")))
+}
+
+/// Why the numbers of a flight belong to another track than the one it was asked to fly. `None` for a comparable
+/// flight, one without a measured report, and one of `meridian-runner`, which flies route files.
+pub fn track_mismatch(flight: &Value) -> Option<String> {
+    if flight["comparable"] == true || !flight["measured"].is_object() || flight["backend"].is_string() { return None; }
+    let asked = Track::named(flight["track"].as_str()?)?;
+    let flown = flight["measured"]["track_sha256"].as_str().unwrap_or("").trim();
+    // Without a digest an unfinished flight says nothing about its track.
+    if flown.eq_ignore_ascii_case(asked.sha256) || flown.is_empty() && flight["complete"] != true { return None; }
+    let flown = match Track::with_sha256(flown) {
+        Some(track) => format!("the SHA-256 of {}", track.name),
+        None if flown.is_empty() => "no SHA-256 of a track".to_string(),
+        None => format!("a changed or unknown track (SHA-256 {}...)", flown.chars().take(8).collect::<String>()),
+    };
+    Some(format!("Not comparable: the flight was started with the track {}, but VIrage reported {flown}.", asked.name))
+}
+
+/// Which flights fly the same way: only flights with the same `key` may be compared, and `label` names the track or
+/// route on the page. The key is the SHA-256 of what flew, never the name. A flight that did not record one goes by its
+/// name and zones: it counts as the default track when nothing says otherwise, and never as another known track.
+pub fn track_group(flight: &Value) -> Value {
+    let name = flight["track"].as_str().unwrap_or("").trim();
+    let sha256 = [&flight["measured"], &flight["warmup"]].into_iter()
+        .find_map(|report| report["track_sha256"].as_str().map(str::trim).filter(|sha256| !sha256.is_empty()))
+        .map(str::to_ascii_lowercase);
+    let short = |sha256: &str| sha256.chars().take(8).collect::<String>();
+    let default = Track::default_track();
+    let (key, label) = if flight["backend"].is_string() {
+        let hash = sha256.unwrap_or_default();
+        if hash.is_empty() { (format!("route:{name}"), format!("route {name}")) } else { (format!("route:{hash}"), format!("route {name} ({})", short(&hash))) }
+    } else if let Some(sha256) = sha256 {
+        let label = Track::with_sha256(&sha256).map_or_else(|| format!("unknown track ({})", short(&sha256)), |track| track.label.to_string());
+        (sha256, label)
+    } else if (name.is_empty() || name == default.name) && flight["zones"].as_u64().is_none_or(|zones| zones == default.zones as u64) {
+        (default.sha256.to_string(), default.label.to_string())
+    } else {
+        let label = Track::named(name).map_or(name, |track| track.label);
+        (format!("unconfirmed:{name}:{}", flight["zones"]), format!("{label}, not confirmed by VIrage"))
+    };
+    json!({"key": key, "label": label})
 }
 
 /// The console profile with the closest values in place of the refused ones.
@@ -846,8 +745,9 @@ pub fn find_run(runs_dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Read a run folder: run.json for everything except the 1% lows, which come
-/// from frames.csv when it exists.
-pub fn read_report(run_dir: &Path) -> Result<Report, String> {
+/// from frames.csv when it exists. `track` is the one the flight was asked to
+/// fly: a run with another number of zones is not complete.
+pub fn read_report(run_dir: &Path, track: &Track) -> Result<Report, String> {
     let json_path = run_dir.join("run.json");
     let text = fs::read_to_string(&json_path)
         .map_err(|e| format!("Cannot read {}: {e}", json_path.display()))?;
@@ -901,8 +801,14 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
             }
             let index =
                 get_u32(entry, &["index", "pass", "pass_index"]).unwrap_or(passes.len() as u32 + 1);
-            // VIrage names every pass "day-night"; the zone is its part of the track.
+            // VIrage names every pass "day-night"; the zone is its part of the track. A part that flies more than
+            // once gets the name of the pass too, as in VIrage's own output: "fast-drive/150kmh-day-night".
             let name = get_str(entry, &["part", "name", "pass_name"]).unwrap_or_default();
+            let shared = entry["part"].is_string() && list.iter().filter(|other| other["part"] == entry["part"]).count() > 1;
+            let name = match entry["name"].as_str().filter(|_| shared) {
+                Some(pass) => format!("{name}/{pass}"),
+                None => name,
+            };
             let status = get_str(entry, &["status"]).map(|s| norm_status(&s)).unwrap_or_default();
             let summary = entry.get("summary").filter(|s| s.is_object());
             let pass_fps = metric_f64(entry, summary, &FPS_KEYS);
@@ -941,7 +847,7 @@ pub fn read_report(run_dir: &Path) -> Result<Report, String> {
     } else { reason };
     Ok(Report {
         virage_version,
-        zones: ZONES,
+        zones: track.zones,
         froze,
         defender_samples,
         status,
@@ -1164,7 +1070,7 @@ pub fn never_counted(run_dir: &Path) -> bool {
 /// Exit code 0 and unknown codes have nothing to explain.
 pub fn explain_exit(code: i32) -> Option<&'static str> {
     Some(match code {
-        1 => "VIrage stopped without a specific cause. Read the reason in run.json in the run folder.",
+        1 => "The flight stopped without a specific cause. Read the reason in run.json in the run folder.",
         2 => "The command line, track or local files were invalid and no run was started. Check the paths and the track name.",
         3 => "All zones flew but other programs loaded the PC too much during the capture. Close them and fly again for comparable numbers.",
         4 => "The flight was cancelled by the operator. Start it again when the PC is free.",
@@ -1179,8 +1085,8 @@ pub fn explain_exit(code: i32) -> Option<&'static str> {
         18 => "Frame intervals were missing or unreadable, so the run has no numbers. Read victory.log in the run folder.",
         19 => "A support tool failed: load counters, the Windows trace or process cleanup. Retry, and use an administrator terminal if it repeats.",
         20 => "virage.dll never reached the game. Check that the port runs the game, then try a load-dlls variable or a mods folder.",
-        21 => "VIrage rejected a measured run or could not write its results. Check the run folder and victory.log, then retry.",
-        22 => "VIrage could not set up the flight: the route is missing, the game build was not verified, or the hooks were refused. Check the track and game files, then retry.",
+        21 => "The flight program rejected a measured run or could not write its results. Check the run folder and victory.log, then retry.",
+        22 => "The flight program could not set up the flight: the route is missing, the game build was not verified, or the hooks were refused. Check the track and game files, then retry.",
         _ => return None,
     })
 }
@@ -1226,15 +1132,16 @@ pub struct Meta<'a> {
     pub fps_cap: u32,
     pub started_utc: &'a str,
     pub tool: &'a Tool,
+    /// The track the flight was asked to fly.
+    pub track: &'static Track,
 }
 
 /// The flight summary saved as freecam.json. Results are local only, so the
 /// summary always carries ranked false and marks whether the measured flight
-/// ran the reference track.
+/// ran the reference track (`reference_track`, only the default one) and whether
+/// it is complete and ran the track it was asked to fly (`comparable`).
 pub fn summary(meta: &Meta, warmup: Option<&Report>, measured: Option<&Report>) -> Value {
-    let reference = measured
-        .map(|r| r.track_sha256.as_deref() == Some(REFERENCE_TRACK_SHA256))
-        .unwrap_or(false);
+    let flew = |sha256: &str| measured.is_some_and(|r| r.track_sha256.as_deref() == Some(sha256));
     json!({
         "kind": "freecam",
         "build": meta.build,
@@ -1242,14 +1149,14 @@ pub fn summary(meta: &Meta, warmup: Option<&Report>, measured: Option<&Report>) 
         "console_label": meta.console.label(),
         "fps_cap": effective_cap(meta.fps_cap),
         "started_utc": meta.started_utc,
-        "track": TRACK,
-        "zones": ZONES,
+        "track": meta.track.name,
+        "zones": meta.track.zones,
         "ranked": false,
         "tool": serde_json::to_value(meta.tool).unwrap_or(Value::Null),
         // From VIrage's own report, so a flight without one stays unlabelled.
         "virage_version": measured.or(warmup).and_then(|r| r.virage_version.as_deref()),
-        "reference_track": reference,
-        "comparable": measured.map(|r| r.complete() && reference).unwrap_or(false),
+        "reference_track": flew(REFERENCE_TRACK_SHA256),
+        "comparable": measured.is_some_and(Report::complete) && flew(meta.track.sha256),
         "status": match measured { Some(r) => json!(r.status), None => Value::Null },
         "complete": measured.map(Report::complete).unwrap_or(false),
         "warmup": match warmup { Some(r) => report_json(r), None => Value::Null },
@@ -1339,7 +1246,8 @@ fn refresh_flight(dir: &Path, flight: &mut Value) {
     }
     let last = if flight["measured"].is_object() { "measured" } else { "warmup" };
     if (flight[last]["failure_code"] == "scenario_mismatch" || flight[last]["failure_code"] == "scenario_error") && flight["note"].is_string() {
-        if let Some(report) = find_run(&dir.join(last)).ok().and_then(|run| read_report(&run).ok()).filter(Report::explained) {
+        let track = Track::stored(flight["track"].as_str().unwrap_or(""));
+        if let Some(report) = find_run(&dir.join(last)).ok().and_then(|run| read_report(&run, track).ok()).filter(Report::explained) {
             flight[last]["reason"] = json!(report.reason);
             flight["note"] = Value::Null;
         }
@@ -1485,70 +1393,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_pin_pairs() {
-        assert_eq!(
-            match_pins(
-                "f9a3c0916cca9f95c09ee68afdc0bb6f2344c3d6a5aecccf1980f1172018ae2c",
-                "c778b10ccd0895b95afa41652e99b32149049c10086c4c8b4a3e547a8cef8b83"
-            ),
-            Some("0.1.0+dora.2")
-        );
-        assert_eq!(
-            match_pins(
-                "c40a7fb252724c2d6f76ab4ad748049b2f4e19a77c023385b204c0982f5ef571",
-                "f355287bdc07ca237b9f6050a290bf4ae443b2db6d7e2489d3302e7dd2ce00fa"
-            ),
-            Some("0.1.0+dora.1")
-        );
-        assert_eq!(
-            match_pins(
-                "c1073ad255e8c251db86b691efd8f2a9cc038b9a3ac2cb6576d2b4aba07be486",
-                "9836cb0fb0bc1de5b24f40f952aa98d5b8281198c46fcc2fdb847cacd552c3de"
-            ),
-            Some("0.7.3+dora.2")
-        );
-        assert_eq!(
-            match_pins(
-                "333c0016fd0c1bb5bddbf230bc75de6ba0f35e13dd11e4d7b1e5c06bf117081c",
-                "17c17de93b19e736ef7fdb3d0563879ed5033e275593cb5288d12f30638b4593"
-            ),
-            Some("0.7.3")
-        );
-        assert_eq!(
-            match_pins(
-                "e43b817e472319c45cad5e2d86b2a44a985df947de4d06e665f466ed364ce777",
-                "d056ef20bbcfb06b089aa4f17c70968a00d643c44bde067cbc28a6250576cca5"
-            ),
-            Some("0.7.2")
-        );
-        assert_eq!(
-            match_pins(
-                "333c0016fd0c1bb5bddbf230bc75de6ba0f35e13dd11e4d7b1e5c06bf117081c",
-                "d056ef20bbcfb06b089aa4f17c70968a00d643c44bde067cbc28a6250576cca5"
-            ),
-            None
-        );
-        assert_eq!(match_pins("0000", "0000"), None);
-    }
-
-    #[test]
-    fn tool_pin_halves_must_match() {
-        let (_, new_exe, new_dll) = PINS[0];
-        let (old_ver, old_exe, old_dll) = PINS[1];
-        assert_eq!(old_ver, "0.1.0+dora.1");
-        assert_eq!(known_pin_version(new_exe, new_dll), Ok(Some(FORK_VERSION)));
-        assert_eq!(known_pin_version(old_exe, old_dll), Ok(Some(old_ver)));
-        assert_eq!(known_pin_version("0000", "0000"), Ok(None));
-        let err = known_pin_version(new_exe, old_dll).unwrap_err();
-        assert!(err.contains(FORK_VERSION) && err.contains(old_ver), "{err}");
-        assert!(err.contains("virage.exe") && err.contains("tools\\virage.dll"), "{err}");
-        let err = known_pin_version(new_exe, "0000").unwrap_err();
-        assert!(err.contains(FORK_VERSION) && err.contains("not from a known"), "{err}");
-        let err = known_pin_version("0000", old_dll).unwrap_err();
-        assert!(err.contains(old_ver) && err.contains("not from a known"), "{err}");
-    }
-
-    #[test]
     fn sha256_of_empty_file() {
         let guard = TempDir::new("shaempty");
         let path = guard.path().join("empty.bin");
@@ -1557,132 +1401,6 @@ mod tests {
             sha256_file(&path).unwrap(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-    }
-
-    #[test]
-    fn tool_accepts_folder_and_exe_with_unknown_pair() {
-        let guard = TempDir::new("toolok");
-        let root = guard.path().join("virage-v0.7.3-win-x64");
-        fs::create_dir_all(root.join("tools")).unwrap();
-        fs::create_dir_all(root.join("tracks")).unwrap();
-        fs::write(root.join("virage.exe"), b"stub runner").unwrap();
-        fs::write(root.join("tools").join("virage.dll"), b"stub dll").unwrap();
-        fs::write(root.join("tracks").join("virage-reference.toml"), b"[track]").unwrap();
-        let tool = find_tool(&root).unwrap();
-        assert_eq!(tool.exe, root.join("virage.exe"));
-        assert_eq!(tool.version, None);
-        assert!(!tool.verified);
-        let tool_via_exe = find_tool(&root.join("virage.exe")).unwrap();
-        assert_eq!(tool_via_exe, tool);
-    }
-
-    #[test]
-    fn tool_missing_files_error() {
-        let guard = TempDir::new("toolmiss");
-        let root = guard.path().join("virage");
-        fs::create_dir_all(&root).unwrap();
-        let err = find_tool(&root).unwrap_err();
-        assert!(err.contains("virage.exe"), "message was {err}");
-        fs::write(root.join("virage.exe"), b"stub").unwrap();
-        let err = find_tool(&root).unwrap_err();
-        assert!(err.contains("virage.dll"), "message was {err}");
-        fs::create_dir_all(root.join("tools")).unwrap();
-        fs::write(root.join("tools").join("virage.dll"), b"stub").unwrap();
-        let err = find_tool(&root).unwrap_err();
-        assert!(err.contains("virage-reference.toml"), "message was {err}");
-        fs::create_dir_all(root.join("tracks")).unwrap();
-        fs::write(root.join("tracks").join("virage-reference.toml"), b"[track]").unwrap();
-        assert!(find_tool(&root).is_ok());
-    }
-
-    #[test]
-    fn tool_rejects_wrong_input() {
-        let guard = TempDir::new("toolbad");
-        let notes = guard.path().join("notes.txt");
-        fs::write(&notes, b"x").unwrap();
-        assert!(find_tool(&notes).is_err());
-        assert!(find_tool(&guard.path().join("missing")).is_err());
-        assert!(find_tool(&guard.path().join("missing").join("virage.exe")).is_err());
-    }
-
-    fn sample_plan(prefixes: Vec<String>, title_settings: Option<PathBuf>) -> Plan {
-        Plan {
-                build_exe: PathBuf::from(r"D:\ports\victory\victory.exe"),
-            game_exe: PathBuf::from(r"D:\Game\game_scarlett_master.exe"),
-            console: Console::S,
-            prefixes,
-            title_settings,
-            cache_dir: PathBuf::from(r"D:\bench\flight-cache"),
-            runs_dir: PathBuf::from(r"D:\bench\flights\20261222T101010Z\measured"),
-            }
-    }
-
-    fn as_strings(args: &[OsString]) -> Vec<String> {
-        args.iter().map(|a| a.to_string_lossy().to_string()).collect()
-    }
-
-    #[test]
-    fn arguments_full_plan() {
-        let plan = sample_plan(
-            vec!["VICTORY_".to_string(), "KELVAROQ_".to_string()],
-            Some(PathBuf::from(r"D:\bench\settings")),
-        );
-        let args = as_strings(&arguments(&plan));
-        assert_eq!(args[0], "--track");
-        assert_eq!(args[1], "virage-reference");
-        let want = vec![
-            "--executable", "D:\\ports\\victory\\victory.exe",
-            "--game", "D:\\Game\\game_scarlett_master.exe",
-            "--runs", "D:\\bench\\flights\\20261222T101010Z\\measured",
-            "--cache", "D:\\bench\\flight-cache",
-            "--title-settings", "D:\\bench\\settings",
-            "--env-prefix", "VICTORY_",
-            "--load-dlls-env", "VICTORY_LOAD_DLLS",
-            "--env-prefix", "KELVAROQ_",
-            "--load-dlls-env", "KELVAROQ_LOAD_DLLS",
-        ];
-        for item in &want {
-            assert!(args.contains(&item.to_string()), "missing {item} in {args:?}");
-        }
-        let settings_pos = args.iter().position(|a| a == "--title-settings").unwrap();
-        let prefix_pos = args.iter().position(|a| a == "--env-prefix").unwrap();
-        assert!(settings_pos < prefix_pos);
-        assert_eq!(args[args.len() - 2], "--startup-timeout");
-        assert_eq!(args[args.len() - 1], "2400");
-        for absent in ["--no-inject", "--console", "--mods-dir", "--scout"] {
-            assert!(!args.contains(&absent.to_string()), "{absent} must not be passed");
-        }
-    }
-
-    #[test]
-    fn every_build_starts_as_the_chosen_console() {
-        for (console, id) in [(Console::S, "series-s"), (Console::X, "series-x")] {
-            for prefixes in [vec![], vec!["VICTORY_".to_string()], vec!["LARP_".to_string()]] {
-                let args = as_strings(&arguments(&Plan { console, ..sample_plan(prefixes, None) }));
-                let at = args.iter().position(|a| a == "--arg=--console").expect("--console for the build");
-                assert_eq!(args[at + 1], format!("--arg={id}"));
-                assert_eq!(args.iter().filter(|a| a.starts_with("--arg")).count(), 2);
-            }
-        }
-    }
-
-    #[test]
-    fn no_option_only_one_version_of_virage_knows() {
-        let args = as_strings(&arguments(&sample_plan(Vec::new(), None)));
-        assert!(!args.iter().any(|a| a == "--profile" || a == "--idle-timeout" || a.starts_with("--max-background")),
-            "the limits are built into Meridian's version of VIrage: {args:?}");
-        assert_eq!(args[args.len() - 2..], ["--startup-timeout", "2400"]);
-    }
-
-    #[test]
-    fn arguments_without_prefixes() {
-        let plan = sample_plan(Vec::new(), None);
-        let args = as_strings(&arguments(&plan));
-        for absent in ["--env-prefix", "--load-dlls-env", "--title-settings"] {
-            assert!(!args.contains(&absent.to_string()), "{absent} must not be passed");
-        }
-        assert!(args.contains(&"--runs".to_string()));
-        assert_eq!(args[args.len() - 2], "--startup-timeout");
     }
 
     fn kit() -> Value {
@@ -2303,6 +2021,21 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         assert!(progress("").is_none());
     }
 
+    #[test]
+    fn progress_of_seven_zones() {
+        assert!(progress("Track virage-reference-v2: pass 7/7 fast-drive/220kmh-day-night").is_none());
+        for (line, zone, fraction) in [
+            ("Flyover: pass 1/7 finish flyover", 1u32, 1.0 / 7.0),
+            ("Flyover: pass 6/7 finish flyover", 6, 6.0 / 7.0),
+            ("Flyover: pass 7/7 checkpoint half", 7, 6.7 / 7.0),
+            ("Flyover: pass 7/7 finish flyover", 7, 1.0),
+        ] {
+            let step = progress(line).unwrap();
+            assert_eq!((step.zone, step.zones), (zone, 7), "line {line}");
+            assert!((step.fraction - fraction).abs() < 1e-9, "line {line}");
+        }
+    }
+
     fn zone_passes_json() -> Value {
         let names = [
             "abismo-key-road",
@@ -2383,7 +2116,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
 
     fn read_written(guard: &TempDir, tag: &str, value: &Value) -> Report {
         let dir = write_run(guard, tag, value);
-        read_report(&dir).unwrap()
+        read_report(&dir, Track::default_track()).unwrap()
     }
 
     #[test]
@@ -2394,7 +2127,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         // the file starts with a UTF-8 BOM on purpose
         fs::write(dir.join("run.json"), format!("\u{feff}{}", complete_run_json())).unwrap();
         fs::write(dir.join("frames.csv"), frames_csv_text()).unwrap();
-        let report = read_report(&dir).unwrap();
+        let report = read_report(&dir, Track::default_track()).unwrap();
         assert!(report.complete());
         assert_eq!(report.status, "complete");
         assert_eq!(report.fps, Some(55.5));
@@ -2414,6 +2147,33 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         assert_eq!(report.passes[1].low1, Some(50.0));
         let third = report.passes[2].low1.unwrap();
         assert!((third - 1000.0 / 12.0).abs() < 1e-9);
+    }
+
+    /// A finished run of VIrage along `track`, with the names it writes down.
+    fn run_along(track: &Track) -> Value {
+        let mut run = complete_run_json();
+        run["track"] = json!({"name": track.name, "sha256": track.sha256});
+        let parts = [("abismo-key-road", "day-night"), ("vice-city-downtown-1", "day-night"), ("atlantic-coast", "day-night"),
+            ("port-gellhorn-road", "day-night"), ("jason-house", "day-night"), ("fast-drive", "150kmh-day-night"), ("fast-drive", "220kmh-day-night")];
+        run["passes"] = parts.iter().take(track.zones).enumerate().map(|(i, (part, name))| json!({"index": i + 1, "part": part, "name": name,
+            "status": "complete", "summary": {"samples": 100, "fps_mean": 60.0}})).collect();
+        run
+    }
+
+    #[test]
+    fn a_run_is_complete_with_the_zones_of_its_own_track() {
+        let guard = TempDir::new("runv2");
+        let [v1, v2] = &crate::console::TRACKS;
+        let dir = write_run(&guard, "v2", &run_along(v2));
+        let report = read_report(&dir, v2).unwrap();
+        assert!(report.complete());
+        let names: Vec<&str> = report.passes.iter().map(|pass| pass.name.as_str()).collect();
+        assert_eq!(names[4..], ["jason-house", "fast-drive/150kmh-day-night", "fast-drive/220kmh-day-night"]);
+        assert!(!read_report(&dir, v1).unwrap().complete(), "seven zones are too many for the default track");
+        let dir = write_run(&guard, "v1", &run_along(v1));
+        assert!(read_report(&dir, v1).unwrap().complete());
+        assert!(!read_report(&dir, v2).unwrap().complete(), "six zones are too few for the second track");
+        assert_eq!(read_report(&dir, v1).unwrap().passes[5].name, "fast-drive");
     }
 
     #[test]
@@ -2438,7 +2198,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         let frames = |longest: &str| fs::write(dir.join("frames.csv"),
             format!("elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase\n1,1,1,0,15.0,1,flight\n2,2,1,0,{longest},1,flight\n")).unwrap();
         frames("60.0");
-        assert_eq!(read_report(&dir).unwrap().reason.as_deref(), Some("Pass 1: phase duration outside the 1 s tolerance"), "another cause");
+        assert_eq!(read_report(&dir, Track::default_track()).unwrap().reason.as_deref(), Some("Pass 1: phase duration outside the 1 s tolerance"), "another cause");
         frames("5280.8");
         let mut flight = json!({"measured": null, "note": "x", "warmup": {"failure_code": "scenario_mismatch", "passes": []}});
         refresh_flight(&guard.path().join("flight"), &mut flight);
@@ -2454,7 +2214,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         run["reason"] = json!("The flyover failed: camera_not_on_route");
         run["failure"] = json!({"code": "scenario_error", "event": "flight_position_mismatch", "pass": 6});
         let dir = write_run(&guard, "flight/measured/run", &run);
-        assert!(!read_report(&dir).unwrap().explained(), "another scenario error");
+        assert!(!read_report(&dir, Track::default_track()).unwrap().explained(), "another scenario error");
         run["failure"]["event"] = json!("camera_not_on_route");
         write_run(&guard, "flight/measured/run", &run);
         let mut flight = json!({"measured": {"failure_code": "scenario_error", "passes": []}, "note": "x"});
@@ -2468,7 +2228,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         let processors = std::thread::available_parallelism().map_or(1, usize::from) as f64;
         let mut run = complete_run_json();
         run["status"] = json!("contaminated");
-        run["build"] = json!({"virage_version": FORK_VERSION});
+        run["build"] = json!({"virage_version": "0.1.0+meridian.1"});
         run["limits"] = json!({"background_cpu_percent": 25, "background_gpu_engine_percent": 30, "sustained_seconds": 5});
         run["passes"][1]["status"] = json!("contaminated");
         run["passes"][1]["capture_start_qpc_ns"] = json!(0);
@@ -2479,7 +2239,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             "background_cpu_percent": cpu, "background_gpu_busiest_engine_percent": 0.0,
             "top_cpu": [{"Name": "MsMpEng", "PercentProcessorTime": defender * processors}]}).to_string()).collect();
         fs::write(dir.join("load.jsonl"), lines.join("\n")).unwrap();
-        read_report(&dir).unwrap()
+        read_report(&dir, Track::default_track()).unwrap()
     }
 
     #[test]
@@ -2542,7 +2302,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         let read = |tag: &str, load: &[String]| {
             let dir = write_run(&guard, tag, &run);
             fs::write(dir.join("load.jsonl"), load.join("\n")).unwrap();
-            read_report(&dir).unwrap()
+            read_report(&dir, Track::default_track()).unwrap()
         };
         let clean = read("defender", &[sample(210, "MsMpEng", 0), sample(220, "MsMpEng#1", 5), sample(195, "chrome", 0)]);
         // Fail-closed: even Defender-only load leaves the flight contaminated; the samples are only counted.
@@ -2728,7 +2488,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         let dir = guard.path().join("run");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("run.json"), "{ not json").unwrap();
-        assert!(read_report(&dir).is_err());
+        assert!(read_report(&dir, Track::default_track()).is_err());
     }
 
     #[test]
@@ -2782,8 +2542,8 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             reason: None,
             failure_code: None,
             game_exit_code: None,
-            virage_version: Some(FORK_VERSION.into()),
-            zones: ZONES,
+            virage_version: Some("0.1.0+meridian.1".into()),
+            zones: 6,
             track_sha256: sha.map(str::to_string),
             passes,
             fps,
@@ -2798,8 +2558,8 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
     #[test]
     fn summary_json_fields() {
         let tool = Tool {
-            exe: PathBuf::from(r"D:\Game\virage\virage.exe"),
-            version: Some("0.7.3".to_string()),
+            exe: PathBuf::from(r"D:\Meridian\meridian-cli.exe"),
+            version: Some("0.1.0+meridian.1".to_string()),
             verified: true,
         };
         let meta = Meta {
@@ -2808,6 +2568,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             fps_cap: 0,
             started_utc: "2026-12-22T10:15:30Z",
             tool: &tool,
+            track: Track::default_track(),
         };
         let warmup = sample_report("contaminated", Some(REFERENCE_TRACK_SHA256), Some(50.0));
         let measured = sample_report("complete", Some(REFERENCE_TRACK_SHA256), Some(61.0));
@@ -2825,8 +2586,8 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         assert_eq!(summary["comparable"], json!(true));
         assert_eq!(summary["status"], json!("complete"));
         assert_eq!(summary["tool"]["verified"], json!(true));
-        assert_eq!(summary["tool"]["version"], json!("0.7.3"));
-        assert_eq!(summary["virage_version"], json!(FORK_VERSION), "from run.json");
+        assert_eq!(summary["tool"]["version"], json!("0.1.0+meridian.1"));
+        assert_eq!(summary["virage_version"], json!("0.1.0+meridian.1"), "from run.json");
         assert_eq!(summary["measured"]["status"], json!("complete"));
         assert_eq!(summary["measured"]["fps"], json!(61.0));
         assert_eq!(summary["measured"]["fps_mean_of_passes"], json!(61.0));
@@ -2837,13 +2598,14 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
 
     #[test]
     fn summary_without_measured() {
-        let tool = Tool { exe: PathBuf::from(r"D:\Game\virage\virage.exe"), version: None, verified: false };
+        let tool = Tool { exe: PathBuf::from(r"D:\Meridian\meridian-cli.exe"), version: None, verified: false };
         let meta = Meta {
             build: "mybuild",
             console: Console::S,
             fps_cap: 240,
             started_utc: "2026-12-22T10:15:30Z",
             tool: &tool,
+            track: Track::default_track(),
         };
         let summary = summary(&meta, None, None);
         assert!(summary["measured"].is_null());
@@ -2856,13 +2618,14 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
 
     #[test]
     fn summary_flags_foreign_track() {
-        let tool = Tool { exe: PathBuf::from(r"D:\Game\virage\virage.exe"), version: None, verified: false };
+        let tool = Tool { exe: PathBuf::from(r"D:\Meridian\meridian-cli.exe"), version: None, verified: false };
         let meta = Meta {
             build: "mybuild",
             console: Console::S,
             fps_cap: 240,
             started_utc: "2026-12-22T10:15:30Z",
             tool: &tool,
+            track: Track::default_track(),
         };
         let measured = sample_report(
             "complete",
@@ -2872,6 +2635,101 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         let summary = summary(&meta, None, Some(&measured));
         assert_eq!(summary["reference_track"], json!(false));
         assert_eq!(summary["comparable"], json!(false), "numbers are not comparable without the reference track");
+    }
+
+    /// The saved summary of a complete flight that was asked to fly `asked` and reported `sha256`.
+    fn flown(asked: &'static Track, sha256: Option<&str>) -> Value {
+        let tool = Tool { exe: PathBuf::from(r"D:\Meridian\meridian-cli.exe"), version: None, verified: false };
+        let meta = Meta { build: "mybuild", console: Console::S, fps_cap: 240, started_utc: "2026-12-25T10:15:30Z", tool: &tool, track: asked };
+        let mut report = sample_report("complete", sha256, Some(60.0));
+        while report.passes.len() < asked.zones { report.passes.push(report.passes[0].clone()); }
+        report.zones = asked.zones;
+        summary(&meta, None, Some(&report))
+    }
+
+    #[test]
+    fn a_flight_is_comparable_when_it_flew_the_track_it_was_asked_to_fly() {
+        let [v1, v2] = &crate::console::TRACKS;
+        for (asked, sha256, reference, comparable) in [
+            (v1, Some(v1.sha256), true, true),
+            (v2, Some(v2.sha256), false, true),
+            (v2, Some(v1.sha256), true, false),
+            (v1, Some(v2.sha256), false, false),
+            (v2, None, false, false),
+        ] {
+            let flight = flown(asked, sha256);
+            assert_eq!((&flight["track"], &flight["zones"]), (&json!(asked.name), &json!(asked.zones)));
+            assert_eq!((&flight["complete"], &flight["reference_track"], &flight["comparable"]), (&json!(true), &json!(reference), &json!(comparable)), "{flight}");
+            assert_eq!(track_mismatch(&flight).is_none(), comparable, "{flight}");
+            let code = crate::outcome::of_flight(&flight)["code"].clone();
+            assert_eq!(code, if comparable { "ok" } else { "marked" }, "{flight}");
+        }
+        let reason = |asked, sha256| track_mismatch(&flown(asked, sha256)).unwrap();
+        assert!(reason(v2, Some(v1.sha256)).contains("started with the track virage-reference-v2, but VIrage reported the SHA-256 of virage-reference."));
+        assert!(reason(v2, Some("0123456789")).contains("(SHA-256 01234567...)"));
+        assert!(reason(v1, None).contains("no SHA-256"));
+        let mut route = flown(v1, Some("ab"));
+        route["backend"] = json!("meridian-runner");
+        assert!(track_mismatch(&route).is_none(), "the runner flies route files");
+    }
+
+    #[test]
+    fn a_flight_with_the_zones_of_another_track_says_so() {
+        let [v1, v2] = &crate::console::TRACKS;
+        let mut flight = flown(v2, Some(v1.sha256));
+        flight["complete"] = json!(false);
+        assert_eq!(crate::outcome::of_flight(&flight)["code"], "marked");
+        assert!(crate::outcome::of_flight(&flight)["reason"].as_str().unwrap().contains("Not comparable: the flight was started with"));
+        flight["measured"]["track_sha256"] = Value::Null;
+        assert!(track_mismatch(&flight).is_none(), "an unfinished flight without a digest has another problem");
+    }
+
+    #[test]
+    fn flights_along_different_tracks_are_never_in_one_group() {
+        let guard = TempDir::new("mixed");
+        let [v1, v2] = &crate::console::TRACKS;
+        let without = |mut flight: Value, keys: &[&str]| {
+            for key in keys { flight.as_object_mut().unwrap().remove(*key); }
+            flight
+        };
+        let mut route = flown(v1, Some("ab"));
+        (route["backend"], route["track"]) = (json!("meridian-runner"), json!("pier"));
+        let saved = [
+            ("new-v1", flown(v1, Some(v1.sha256)), v1.sha256),
+            ("old-v1-without-a-name", without(flown(v1, Some(v1.sha256)), &["track", "zones"]), v1.sha256),
+            ("old-without-a-digest", flown(v1, None), v1.sha256),
+            ("old-with-nothing", without(flown(v1, None), &["track", "zones", "measured"]), v1.sha256),
+            ("new-v2", flown(v2, Some(v2.sha256)), v2.sha256),
+            ("named-v1-flew-v2", flown(v1, Some(v2.sha256)), v2.sha256),
+            ("named-v2-flew-v1", flown(v2, Some(v1.sha256)), v1.sha256),
+            ("named-v2-without-a-digest", flown(v2, None), "unconfirmed:virage-reference-v2:7"),
+            ("named-v1-with-seven-zones", { let mut flight = flown(v1, None); flight["zones"] = json!(7); flight }, "unconfirmed:virage-reference:7"),
+            ("another-track", flown(v1, Some("0123456789")), "0123456789"),
+            ("route", route, "route:ab"),
+        ];
+        for (name, flight, _) in &saved {
+            fs::create_dir_all(guard.path().join(name)).unwrap();
+            fs::write(guard.path().join(name).join("freecam.json"), flight.to_string()).unwrap();
+        }
+        let history = history(guard.path());
+        assert_eq!(history.len(), saved.len());
+        for flight in &history {
+            let dir = flight["dir"].as_str().unwrap();
+            let (name, _, key) = saved.iter().find(|(name, ..)| Path::new(dir).ends_with(name)).unwrap();
+            assert_eq!(track_group(flight)["key"], *key, "{name}");
+        }
+        assert_eq!(track_group(&saved[4].1)["label"], "Reference v2");
+        assert_eq!(track_group(&saved[7].1)["label"], "Reference v2, not confirmed by VIrage");
+    }
+
+    /// The page has no tests of its own: this only makes sure that it uses the group from here.
+    #[test]
+    fn the_page_compares_flights_by_their_track_group() {
+        let page = include_str!("../../ui/app.js");
+        let start = page.find("function renderFreecamCompare(").unwrap();
+        let compare = &page[start..start + page[start..].find("function zoneLabel(").unwrap()];
+        assert!(compare.contains("const key = `${flight.track_group.key}, ${title}`;"));
+        assert!(!page.contains("through 6 zones"));
     }
 
     #[test]

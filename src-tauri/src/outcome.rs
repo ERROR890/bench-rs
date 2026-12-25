@@ -360,7 +360,9 @@ pub(crate) fn of_flight(row: &Value) -> Value {
     let check = row.get("check");
     let overall = check.and_then(|value| value.get("overall")).and_then(Value::as_str);
     let warning = gate_warning(check.and_then(|value| value.get("gates")), overall);
-    if let Some(reason) = crate::freecam::substitute_reason(row).filter(|_| complete) {
+    // A flight along another track can lack zones of the one it was asked to fly, so it does not count as complete.
+    let other_track = crate::freecam::track_mismatch(row).filter(|_| complete || status == "complete");
+    if let Some(reason) = crate::freecam::substitute_reason(row).filter(|_| complete).or(other_track) {
         return outcome("marked", format!("{reason} {}", warning.unwrap_or_default()).trim());
     }
     if let Some(reason) = warning {

@@ -1,8 +1,8 @@
 //! `meridian-cli`: starts a freecam flight and reads its state and log check, as one line of JSON on stdout.
 //! It uses the builds, settings and results of the app. Everything else it says goes to stderr.
 use super::*;
-use crate::flight_backend::EventSink;
-use crate::freecam::Console;
+use crate::flight_backend::{EventSink, Program};
+use crate::freecam::{Console, Track};
 use crate::run_record::LockError;
 use std::future::Future;
 use std::io::Write;
@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::LazyLock;
 
 const USAGE: &str = "Usage:
-  meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--mcp] [--json]
+  meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--track <name>] [--backend native] [--mcp] [--json]
   meridian-cli kit run --build <slug or name> [--console both|series-s|series-x] [--mcp] [--no-elevate] [--json]
   meridian-cli status [--run-id <id>] [--json]
   meridian-cli parity --run-id <id> [--json]
@@ -19,6 +19,9 @@ Prints one line of JSON. `flight run` and `kit run` print it when the run starts
 `flight run` flies Freecam once. `kit run` does the whole Activity Kit (Series S and Series X by default,
 or one console) and leaves a results ZIP. On Windows, `kit run` prompts for admin rights (UAC) when started
 from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings apply; pass --no-elevate to skip.
+--track is for this flight only: virage-reference (6 zones) or virage-reference-v2 (7 zones). Without it the flight uses
+the track chosen in Meridian. Only flights along the same track can be compared.
+--backend is for this flight only too: native is Meridian's built-in flight runner (default).
 --mcp says that meridian-mcp asks. Meridian then only starts when its setting for that is on.
 Exit codes: 0 done, 1 run failed or cancelled, 2 wrong arguments, 3 another run is active,
 4 unknown build or run, 5 cannot start, or no report, 6 internal error.";
@@ -43,7 +46,7 @@ fn mcp_disabled() -> Refusal {
 
 #[derive(Debug, PartialEq)]
 enum Request {
-    Flight { build: String, console: Console, mcp: bool },
+    Flight { build: String, console: Console, track: Option<&'static Track>, backend: Option<Program>, mcp: bool },
     Kit { build: String, console: CliKitConsole, mcp: bool, no_elevate: bool, reply_file: Option<PathBuf> },
     Status { run_id: Option<String> },
     Parity { run_id: String },
@@ -57,7 +60,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         ["parity", rest @ ..] => ("parity", rest),
         _ => return Err("Unknown command.".into()),
     };
-    let (mut build, mut console, mut run_id, mut reply_file) = (None, None, None, None);
+    let (mut build, mut console, mut track, mut backend, mut run_id, mut reply_file) = (None, None, None, None, None, None);
     let (mut mcp, mut no_elevate) = (false, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
@@ -68,6 +71,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
         let slot = match (command, *option) {
             ("flight" | "kit", "--build") => &mut build,
             ("flight" | "kit", "--console") => &mut console,
+            ("flight", "--track") => &mut track,
+            ("flight", "--backend") => &mut backend,
             ("kit", "--reply-file") => &mut reply_file,
             ("status" | "parity", "--run-id") => &mut run_id,
             _ => return Err(format!("Unknown option: {option}")),
@@ -79,6 +84,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
         "flight" => Ok(Request::Flight {
             build: build.ok_or("--build is missing.")?,
             console: console.map_or(Ok(Console::DEFAULT), |id| Console::parse(&id))?,
+            track: track.map(|name| Track::parse(&name)).transpose()?,
+            backend: backend.map(|name: String| Program::named(&name).filter(|program| *program == Program::Native).ok_or("--backend is native.")).transpose()?,
             mcp,
         }),
         "kit" => Ok(Request::Kit {
@@ -95,6 +102,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
 
 /// What the command line does with `args`. Returns the exit code.
 pub fn cli_main(args: Vec<String>) -> i32 {
+    #[cfg(windows)]
+    if let Some((flight::COMMAND, options)) = args.split_first().map(|(first, rest)| (first.as_str(), rest)) { return flight::main(options); }
     let request = match parse(&args) {
         Ok(request) => request,
         Err(message) => {
@@ -118,7 +127,7 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         Request::Kit { build, console, mcp, no_elevate, reply_file } => {
             run_kit(active_project(&state), &build, console, mcp, no_elevate, reply_file.as_deref())
         }
-        Request::Flight { build, console, .. } => fly(active_project(&state), &build, console),
+        Request::Flight { build, console, track, backend, .. } => fly(active_project(&state), &build, console, track, backend),
         Request::Status { run_id } => answer(status(run_record::runs(), &roots, run_id.as_deref())),
         Request::Parity { run_id } => answer(parity(run_record::runs(), &roots, &run_id)),
     }
@@ -221,7 +230,8 @@ fn lock_for_run(runs: &Runs) -> Result<Arc<RunLock>, Refusal> {
         LockError::Unavailable(message) => refusal(INTERNAL, "start_failed", &message),
     })?;
     // One whose Meridian was ended still flies.
-    if memguard::process_snapshot().iter().any(|process| process.name.eq_ignore_ascii_case("virage.exe")) { return Err(busy(None)); }
+    #[cfg(windows)]
+    if flight::is_flying() { return Err(busy(None)); }
     Ok(lock)
 }
 
@@ -412,12 +422,12 @@ fn start_kit(sink: Arc<dyn EventSink>, mut prepared: PreparedRun, lock: Arc<RunL
 }
 
 /// Starts the flight, prints its id and stays until it ends.
-fn fly(project: &Value, build: &str, console: Console) -> i32 {
+fn fly(project: &Value, build: &str, console: Console, track: Option<&'static Track>, backend: Option<Program>) -> i32 {
     let runs = run_record::runs();
     let prepared = find_build(&project_builds(project), build).and_then(|(slug, name)| {
         // First the lock: the checks can change the driver.
         let lock = lock_for_run(runs)?;
-        let flight = freecam_run::prepare_for_cli(Arc::new(Stderr), slug.clone(), lock).map_err(|message| refusal(REFUSED, "preflight_failed", &message))?;
+        let flight = freecam_run::prepare_for_cli(Arc::new(Stderr), slug.clone(), track, backend, lock).map_err(|message| refusal(REFUSED, "preflight_failed", &message))?;
         Ok((flight, new_runtime()?, slug, name))
     });
     let (flight, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer(Err(refused)) };
@@ -438,6 +448,7 @@ fn flight_result(flight: &Value, folder: &Path) -> Value {
         "outcome": outcome::of_flight(flight),
         "complete": flight["complete"] == true,
         "comparable": flight["comparable"] == true,
+        "track": flight["track"], "zones": flight["zones"], "track_sha256": measured["track_sha256"],
         "fps": measured["fps"], "low_1pct_fps": measured["low_1pct_fps"], "frames": measured["frames"],
         "has_parity_report": folder.join("gate_receipt.json").is_file(),
     })
@@ -509,16 +520,22 @@ mod tests {
 
     #[test]
     fn arguments_are_read_or_refused() {
-        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, mcp: false }));
-        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Flight { build: "larp".into(), console: Console::X, mcp: false }));
-        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, mcp: true }));
+        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, backend: None, mcp: false }));
+        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Flight { build: "larp".into(), console: Console::X, track: None, backend: None, mcp: false }));
+        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, backend: None, mcp: true }));
+        for track in &crate::console::TRACKS {
+            assert_eq!(parse(&args(&format!("flight run --build larp --track {}", track.name))), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: Some(track), backend: None, mcp: false }));
+            assert!(USAGE.contains(&format!("{} ({} zones)", track.name, track.zones)), "{}", track.name);
+        }
+        assert!(parse(&args("flight run --build larp --track virage-reference-v3")).unwrap_err().contains("Unknown track"));
         assert_eq!(parse(&args("kit run --build larp")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::Both, mcp: false, no_elevate: false, reply_file: None }));
         assert_eq!(parse(&args("kit run --build larp --console both --no-elevate")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::Both, mcp: false, no_elevate: true, reply_file: None }));
         assert_eq!(parse(&args("kit run --build larp --console series-x --mcp --reply-file r.txt")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::One(Console::X), mcp: true, no_elevate: false, reply_file: Some(PathBuf::from("r.txt")) }));
+        assert_eq!(parse(&args("flight run --build larp --backend native")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, backend: Some(Program::Native), mcp: false }));
         assert_eq!(parse(&args("status --json")), Ok(Request::Status { run_id: None }));
         assert_eq!(parse(&args("parity --run-id a --json")), Ok(Request::Parity { run_id: "a".into() }));
         for wrong in ["", "flight", "flight run", "flight run --build", "flight run --build a --build b", "flight run --build a --console ps5",
-            "flight run --build a --console both", "flight run --build a --no-elevate", "flight run --build a --reply-file x",
+            "flight run --build a --console both", "flight run --build a --track", "flight run --build a --backend virage", "flight run --build a --backend runner", "kit run --build a --backend native", "flight run --build a --track v3", "kit run --build a --track virage-reference", "flight run --build a --no-elevate", "flight run --build a --reply-file x",
             "parity", "status --build a", "status --run-id", "status --mcp", "flight run --build a --exe x",
             "kit", "kit run", "kit --build a", "kit run --build a --console ps5", "build run --build a", "kit run --build a --run-id b"] {
             assert!(parse(&args(wrong)).is_err(), "{wrong}");
@@ -612,6 +629,10 @@ mod tests {
         let old = status(&runs, &roots, Some("old")).unwrap();
         assert_eq!((&old["state"], &old["result"]["fps"], &old["result"]["outcome"]["code"], &old["result"]["has_parity_report"]),
             (&json!("completed"), &json!(60.0), &json!("ok"), &json!(true)));
+        assert!(old["result"]["track"].is_null() && old["result"]["track_sha256"].is_null(), "not recorded, so not guessed");
+        let v2 = &crate::console::TRACKS[1];
+        let result = flight_result(&json!({"track": v2.name, "zones": v2.zones, "measured": {"track_sha256": v2.sha256}}), root);
+        assert_eq!((&result["track"], &result["zones"], &result["track_sha256"]), (&json!(v2.name), &json!(7), &json!(v2.sha256)));
         assert_eq!(parity(&runs, &roots, "old").unwrap()["parity"], json!({"status": "PASS", "detail": "<path>"}));
         assert_eq!(code(parity(&runs, &roots, "../freecam/old")), (4, "unknown_run".into()));
     }

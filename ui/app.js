@@ -31,7 +31,6 @@
   let benchNotice = "";
   let tauriEventsWired = false;
   let freecam = null; // last freecam_state answer
-  let freecamPath = null; // the VIrage folder as typed
   let freecamNotice = ""; // why the last flight did not start or finish
   let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false };
   let recorder = { phase: "", text: "", error: "", seconds: 0 }; // what the route recorder said last; no phase: it is closed
@@ -307,7 +306,7 @@
       }),
       open_folder: async (path) => await tauriInvoke("open_folder", { path }),
       freecam_state: async () => await tauriInvoke("freecam_state"),
-      set_freecam_tool: async (path) => await tauriInvoke("set_freecam_tool", { path }),
+      set_freecam_track: async (track) => await tauriInvoke("set_freecam_track", { track }),
       set_freecam_backend: async (backend, route = "") => await tauriInvoke("set_freecam_backend", { backend, route }),
       delete_route: async (file) => await tauriInvoke("delete_route", { file }),
       start_recorder: async (form) => await tauriInvoke("start_recorder", {
@@ -857,7 +856,7 @@
               <div class="recent-stat"><div class="k">Avg FPS</div><div class="v">${esc(recentAvg)}</div></div>
               <div class="recent-stat"><div class="k">${esc(recentSecondLabel)}</div><div class="v">${esc(recentSecond)}</div></div>
             </div>
-            ${freecamMode ? "" : `<div class="gate-dots">${gateDots}</div>`}
+            ${freecamMode ? (newestFlight ? `<div class="hint">Track: ${esc(flightTrack(newestFlight))}</div>` : "") : `<div class="gate-dots">${gateDots}</div>`}
           </div>
           ${renderQueueCard()}
         </aside>
@@ -1923,13 +1922,14 @@
     const report = flight.measured || flight.warmup || {};
     const name = flight.build || flight.slug || "Flight";
     const version = [flight.version, flight.ref].filter(Boolean).join(" ") || (flight.slug && flight.slug !== name ? flight.slug : "");
+    const sub = [version, flightTrack(flight)].filter(Boolean).join(DOT);
     const dateShort = flightDateShort(flight.started_utc);
     const fullDate = flightDate(flight.started_utc);
     const badge = flightStatusPill(flight);
-    const title = [name, version, flight.console_label || flight.console, `cap ${flight.fps_cap}`, fullDate].filter(Boolean).join(DOT);
+    const title = [name, version, flight.console_label || flight.console, `cap ${flight.fps_cap}`, flightTrack(flight), fullDate].filter(Boolean).join(DOT);
     return `<div class="run-row ${open ? "open" : ""}" role="listitem">
       <button class="run-row-head" type="button" data-run-toggle="${esc(id)}" aria-expanded="${open}" aria-controls="${detailId}" title="${esc(title)}">
-        <span class="run-cell run-cell-build"><span class="run-cell-name"><strong>${esc(name)}</strong></span>${version ? `<span class="run-cell-sub mono">${esc(version)}</span>` : ""}</span>
+        <span class="run-cell run-cell-build"><span class="run-cell-name"><strong>${esc(name)}</strong></span>${sub ? `<span class="run-cell-sub mono">${esc(sub)}</span>` : ""}</span>
         <span class="run-cell run-cell-date mono" title="${esc(fullDate)}">${esc(dateShort || "-")}</span>
         <span class="run-cell run-cell-status">${badge}</span>
         <span class="run-cell run-cell-num mono"><span class="run-cell-k">Avg FPS</span>${esc(fpsText(report.fps))}</span>
@@ -2151,6 +2151,9 @@
     return Number.isNaN(date.getTime()) ? String(value || "") : date.toLocaleString();
   }
 
+  /** The track or route of a flight in words. Rust names it from the SHA-256 of what flew, see `track_group`. */
+  const flightTrack = (flight) => flight.track_group?.label || "";
+
   function flightStatusText(flight) {
     const report = flight.measured || flight.warmup || {};
     return flight.complete ? "COMPLETE" : flight.cancelled ? "CANCELLED" : report.contaminated ? "NOT COMPARABLE" : "INCOMPLETE";
@@ -2182,39 +2185,39 @@
     if (!bridge || typeof bridge.freecam_state !== "function") return;
     try {
       freecam = await bridge.freecam_state();
-      if (freecamPath === null) freecamPath = freecam?.tool?.path || "";
     } catch (err) {
-      freecam = { tool: { ok: false, path: "", message: String(err) }, history: [] };
+      freecam = { native: { ok: false, message: String(err) }, history: [] };
     }
     if (current === "freecam" || current === "results" || current === "benchmarks") renderView();
   }
 
   function renderFreecamCompare(history) {
-    // The newest full flight of each build, per console, frame rate cap, VIrage version or route, and kit rules: only those are comparable.
+    // The newest full flight of each build, per track or route, console, frame rate cap, VIrage version and kit rules: only those are comparable.
     const groups = new Map();
     for (const flight of history) {
       const fps = flight.measured?.fps;
       if (!flight.comparable || !Number.isFinite(fps)) continue;
       // The VIrage of Meridian v0.2.0-rc1 had two profiles and wrote down which one flew.
       const early = flight.virage_profile ? `, ${flight.virage_profile} profile of v0.2.0-rc1` : "";
-      const flownBy = flight.backend ? `route ${flight.track} (${String(flight.measured.track_sha256 || "").slice(0, 8)})`
-        : `VIrage ${flight.virage_version || flight.tool?.version || "unknown"}${early}`;
-      const key = `${flight.console_label}, cap ${flight.fps_cap}, ${flownBy}, ${flight.rules ? `rules ${flight.rules}` : "rules before 23 Dec 2026"}`;
-      if (!groups.has(key)) groups.set(key, new Map());
-      if (!groups.get(key).has(flight.slug)) groups.get(key).set(flight.slug, flight);
+      const flownBy = flight.backend ? flightTrack(flight) : `${flightTrack(flight)}, VIrage ${flight.virage_version || flight.tool?.version || "unknown"}${early}`;
+      const title = `${flight.console_label}, cap ${flight.fps_cap}, ${flownBy}, ${flight.rules ? `rules ${flight.rules}` : "rules before 23 Dec 2026"}`;
+      // The key of the track is its SHA-256: a name alone never puts two flights together.
+      const key = `${flight.track_group.key}, ${title}`;
+      if (!groups.has(key)) groups.set(key, { title, flights: new Map() });
+      if (!groups.get(key).flights.has(flight.slug)) groups.get(key).flights.set(flight.slug, flight);
     }
-    const blocks = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([title, flights]) => {
+    const blocks = [...groups.values()].sort((a, b) => a.title.localeCompare(b.title)).map(({ title, flights }) => {
       const rows = [...flights.values()].sort((a, b) => b.measured.fps - a.measured.fps);
       const scale = Math.max(60, rows[0].measured.fps);
       return `<div class="sub-heading">${esc(title)}</div>${rows.map((f) => fpsBar(f.build || f.slug, f.measured.fps, scale)).join("")}`;
     }).join("");
     return blocks ? `<div class="glass-card"><h2 class="card-title">Comparison</h2>
-      <p class="card-sub">Newest complete flight of each build, fastest first.</p>${blocks}</div>` : "";
+      <p class="card-sub">Newest complete flight of each build, fastest first. Flights along different tracks or routes are never compared.</p>${blocks}</div>` : "";
   }
 
-  /** "abismo-key-road" of zone 1 becomes "1. Abismo Key Road". */
+  /** "abismo-key-road" of zone 1 becomes "1. Abismo Key Road", "fast-drive/150kmh-day-night" "6. Fast Drive 150kmh Day Night". */
   function zoneLabel(pass) {
-    const name = String(pass.name || "").replace(/[-_]+/g, " ").trim().replace(/(^| )[a-z]/g, (c) => c.toUpperCase());
+    const name = String(pass.name || "").replace(/[-_/]+/g, " ").trim().replace(/(^| )[a-z]/g, (c) => c.toUpperCase());
     return name ? `${pass.index}. ${name}` : `Zone ${pass.index}`;
   }
 
@@ -2240,7 +2243,7 @@
     return `<div class="glass-card flight-card">
       <div class="section-head" style="justify-content:space-between;">
         <div><h2>${esc(flight.build || flight.slug)}</h2>
-        <span class="hint">${esc(`${flight.console_label || flight.console}, cap ${flight.fps_cap}, ${flightDate(flight.started_utc)}`)}</span></div>
+        <span class="hint">${esc([flight.console_label || flight.console, `cap ${flight.fps_cap}`, flightTrack(flight), flightDate(flight.started_utc)].filter(Boolean).join(", "))}</span></div>
         <div class="run-head-controls">${statusPill}
         ${flight.zip ? `<button class="btn btn-sm" data-flight-zip="${esc(flight.zip)}" title="${esc(`Show in folder: ${cleanPath(flight.zip)}`)}">Show ZIP</button>`
           : `<button class="btn btn-sm" data-flight-pack="${esc(flight.dir)}" title="This flight has no results ZIP yet">Create ZIP</button>`}
@@ -2267,11 +2270,14 @@
     </div>`;
   }
 
-  const FREECAM_BACKENDS = [{ value: "virage", label: "VIrage (default)" }, { value: "runner", label: "Meridian (test version)" }];
+  const FREECAM_BACKENDS = [
+    { value: "native", label: "Meridian (default)" },
+    { value: "runner", label: "Meridian routes (test version)" },
+  ];
 
   /** True when the chosen flight program has all it needs for a flight. */
   function freecamToolReady() {
-    return freecam?.backend === "runner" ? Boolean(freecam.runner?.ok && freecam.routes?.length) : Boolean(freecam?.tool?.ok);
+    return freecam?.backend === "runner" ? Boolean(freecam.runner?.ok && freecam.routes?.length) : Boolean(freecam?.native?.ok);
   }
 
   function renderRouteRows() {
@@ -2286,6 +2292,15 @@
             ${route && !route.bundled ? `<button class="btn btn-sm btn-danger" id="freecamRouteDelete">Delete</button>` : ""}
           </div>
           <span></span><div class="hint ${freecam.runner?.ok && route ? "" : "freecam-warn"}">${esc(note)}</div>`;
+  }
+
+  function renderTrackRows() {
+    const tracks = freecam?.tracks || [];
+    if (!tracks.length) return "";
+    const options = tracks.map((track, index) => ({ value: track.name, label: `${track.label}, ${track.zones} zones${index ? "" : " (default)"}`, title: track.name }));
+    return `<label class="field-label" for="freecamTrack">Track</label>
+          ${selectHtml("freecamTrack", options, freecam.track)}
+          <span></span><div class="hint">Reference v2 has 7 zones: it flies the fast drive twice, at 150 and at 220 km/h, so each flight takes about 3 minutes longer. Its results are only compared with other v2 flights. The queue flies with this track too.</div>`;
   }
 
   /** The state of the recorder in words, and which of its buttons work now. */
@@ -2338,32 +2353,31 @@
     Object.entries(view.enabled).forEach(([id, on]) => { $(`#${id}`).disabled = !on; });
   }
 
+  function renderNativeRows() {
+    const note = freecam?.native?.ok ? "Meridian's built-in flight runner (0.1.0+meridian.1). Flights along the same track and runner version are compared together."
+      : freecam?.native?.message || "Meridian's flight program is missing.";
+    return `<span></span><div class="hint ${freecam?.native?.ok ? "" : "freecam-warn"}">${esc(freecam ? note : "Loading...")}</div>`;
+  }
+
   function renderFreecam() {
-    const tool = freecam?.tool || {};
     const history = Array.isArray(freecam?.history) ? freecam.history : [];
     const builds = (state.builds || []).filter((card) => card && !card.blocked && buildHasExe(card));
     if (!builds.some((card) => card.slug === freecamForm.slug)) {
       freecamForm.slug = (builds.find((card) => card.slug === selectedBuildSlug) || builds[0] || {}).slug || "";
     }
-    const toolNote = tool.ok ? `VIrage ${tool.version || ""} ${tool.bundled ? "comes with Meridian" : "found"}.${tool.verified ? "" : " Freecam was made for version 0.1.0+dora.1, so this copy may behave differently."}`
-      : tool.message || "Freecam needs VIrage, a separate tool. Download it yourself, unpack it, then enter its folder here.";
     const running = Boolean(state.live?.running);
     const own = freecam?.backend === "runner";
+    const zones = freecam?.tracks?.find((track) => track.name === freecam.track)?.zones;
     const ready = freecamToolReady() && freecamForm.slug && !running;
     return `<div class="view">
       <div class="glass-card">
         <h2 class="card-title">Freecam Flight</h2>
-        <p class="card-sub">${own ? "Flies the camera along the chosen route." : "Flies the same camera route through 6 zones."} The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
+        <p class="card-sub">${own ? "Flies the camera along the chosen route." : `Flies the same camera route${zones ? ` through ${zones} zones` : ""} for every build.`} The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
         <div class="freecam-form">
           <label class="field-label" for="freecamBackend">Flight program</label>
-          ${selectHtml("freecamBackend", FREECAM_BACKENDS, own ? "runner" : "virage")}
-          ${own ? renderRouteRows() : `<label class="field-label" for="freecamPath">VIrage folder</label>
-          <div class="freecam-tool">
-            <input type="text" id="freecamPath" value="${esc(freecamPath || "")}" placeholder="${tool.bundled ? "Bundled VIrage, or enter another folder" : "Folder with virage.exe"}" spellcheck="false" />
-            <button class="btn btn-sm" id="freecamSave">Save</button>
-          </div>
-          <span></span><div class="hint ${tool.ok ? "" : "freecam-warn"}">${esc(freecam ? toolNote : "Loading...")}</div>
-          ${tool.ok && !tool.bundled && !/\+dora/.test(tool.version || "") ? `<span></span><div class="hint" id="freecamOtherTool">This copy is not Meridian's version of VIrage: about a second of freeze or lost camera can end the flight. To use the version that comes with Meridian, empty the VIrage folder above and press Save.</div>` : ""}`}
+          ${selectHtml("freecamBackend", FREECAM_BACKENDS, freecam?.backend || "native")}
+          ${own ? renderRouteRows() : `${renderNativeRows()}
+          ${renderTrackRows()}`}
           <label class="field-label" for="freecamBuild">Build</label>
           ${builds.length ? selectHtml("freecamBuild", builds.map((card) => ({ value: card.slug, label: card.name || card.slug })), freecamForm.slug)
             : `<div class="hint">No build has an exe yet. Build one on the Benchmarks page first.</div>`}
@@ -2411,13 +2425,12 @@
 
   function wireFreecam() {
     const on = (sel, event, fn) => { const el = $(sel); if (el) el[event] = () => fn(el); };
-    on("#freecamPath", "oninput", (el) => { freecamPath = el.value; });
-    on("#freecamSave", "onclick", async () => {
-      const result = await call("set_freecam_tool", freecamPath || "");
-      showFreecamNotice(result?.ok ? "" : result?.message);
-      if (result?.ok) await loadFreecam();
-    });
     on("#freecamBackend", "onchange", async (el) => { await call("set_freecam_backend", el.value); await loadFreecam(); });
+    on("#freecamTrack", "onchange", async (el) => {
+      const result = await call("set_freecam_track", el.value);
+      showFreecamNotice(result?.ok ? "" : result?.message);
+      await loadFreecam();
+    });
     on("#freecamRoute", "onchange", async (el) => { await call("set_freecam_backend", "runner", el.value); await loadFreecam(); });
     on("#freecamRouteDelete", "onclick", async () => {
       const route = freecam.routes.find((r) => r.file === freecam.route);

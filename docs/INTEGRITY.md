@@ -30,7 +30,7 @@ Every gate asks whether a build preserves the console's logical GPU workload, wa
 
 `meridian-audit` checks the receipt files a flight saved. It does not run the game or inspect binary code.
 
-- G0: required hashes, versions, status and provenance fields are present and agree across the receipt set.
+- G0: required hashes, versions, status and provenance fields are present and agree across the receipt set. For a VIrage flight the track must fit too: a known track name with the SHA-256 of another track, or with another number of zones than it has (6 for `virage-reference`, 7 for `virage-reference-v2`), is a FAIL. So is `comparable` for a track that Meridian does not know.
 - G1, G2, G4: reported as HOLD with `not checked by offline receipt verifier` unless the receipt set supplies a card class below the gate's scope (G2 below DXR 1.1 is N/A-CARD). The verifier never assumes PASS.
 - G3 and G5: PresentMon `frames.csv` must be present with the required counter columns and finite values, a single process and swap-chain capture, raw and generated frame accounting where applicable, and no missing or synthetic counter flags.
 - G6: `freecam.json` and `run.json` must agree on the console, resolution, upscaler and frame generation off, and the rendering GPU is selected and checked with the same fail-closed adapter matching as the app (`pc-info.json` evidence, ambiguous or mismatched adapters fail). A recorded mismatch is a FAIL. A resolution, upscaler, frame generation, `comparable`, track or GPU value that no file records is a HOLD: the default that should apply is no evidence.

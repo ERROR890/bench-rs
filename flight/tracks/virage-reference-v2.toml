@@ -1,0 +1,32 @@
+# VIrage reference v2: the common baseline with the fast drive split by speed. The
+# camera flies alone (motion = "camera"), smooth on screen. Results of the original
+# virage-reference (six zones, one 180 km/h fast drive) cannot be compared with these.
+# One game launch plays seven zones in sunny weather, each starting at 12:00 and
+# ending at 22:00: four zones of about 300 m at 5 m/s (half and half), a recorded
+# walk through Jason's house (half and half), then a fast drive twice, at 150 km/h
+# (206 s) and at 220 km/h (140 s), each half and half. Settings under [override]
+# apply to every included pass.
+
+[override]
+motion = "camera"
+# The game cuts to its idle camera after ~80 s without player input; moving
+# between zones counts as none. Tap the camera stick every 25 s all session long.
+camera_nudge_s = 25
+
+[[include]]
+track = "zones/abismo-key-road"
+
+[[include]]
+track = "zones/vice-city-downtown-1"
+
+[[include]]
+track = "zones/atlantic-coast"
+
+[[include]]
+track = "zones/port-gellhorn-road"
+
+[[include]]
+track = "zones/jason-house"
+
+[[include]]
+track = "zones/v2/fast-drive"

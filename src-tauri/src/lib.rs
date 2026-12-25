@@ -16,6 +16,8 @@ mod build_repairs;
 mod cli;
 mod console;
 mod family;
+#[cfg(windows)]
+mod flight;
 mod flight_backend;
 mod freecam;
 mod flight_zip;
@@ -6983,7 +6985,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             freecam_run::freecam_state,
-            freecam_run::set_freecam_tool,
+            freecam_run::set_freecam_track,
             freecam_run::start_recorder,
             freecam_run::tell_recorder,
             routes::set_freecam_backend,

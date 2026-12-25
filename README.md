@@ -41,22 +41,22 @@ Meridian runs on Windows and has two kits. They keep separate results and never 
 ```mermaid
 flowchart TB
   UI["Meridian UI<br/>ui/app.js (Tauri)"] -->|Tauri commands and events| FLIGHT["freecam_run.rs<br/>flight setup, lock, watchdog"]
-  FLIGHT --> BACKEND["flight_backend.rs<br/>meridian-runner or default virage"]
-  BACKEND -->|default: virage| VIRAGE["virage.exe<br/>default backend"]
+  FLIGHT --> BACKEND["flight_backend.rs<br/>native (default) or runner"]
+  BACKEND -->|default: native| NATIVE["meridian-cli.exe flight-worker<br/>flight/, 0.1.0+meridian.1"]
   BACKEND -->|runner| RUNNER["meridian-runner.exe<br/>routes.rs, runner.rs<br/>route recorder / replay"]
   RUNNER --> GAME["Game process<br/>runner_camera.dll<br/>camera control<br/>20 s / 10 m world-ready gate"]
   RUNNER --> PM["PresentMon 2.6.1<br/>frames.csv<br/>MsBetweenPresents / MsGPUBusy"]
   GAME -->|frames| PM
   PM --> RESULT["result.json"]
   RUNNER --> RESULT
-  VIRAGE --> CHECK["Fail-closed verdict checks<br/>freecam.json vs run.json<br/>rendering GPU match via pick_reported_gpu"]
+  NATIVE --> CHECK["Fail-closed verdict checks<br/>freecam.json vs run.json<br/>rendering GPU match via pick_reported_gpu"]
   RESULT --> CHECK
   CHECK --> UI
 ```
 
-VIrage is the default flight program. `meridian-runner` is optional, not published yet and not part of the release ZIP: Meridian looks for it in the folder `runner` beside `Meridian.exe`.
+Meridian's built-in flight runner (`native`, `0.1.0+meridian.1`) is the default flight program and is compiled directly into `meridian-cli.exe` alongside its in-game DLL (`flight/dll`) and reference tracks — no external VIrage download or `virage/` folder is needed. `meridian-runner` is optional, not published yet and not part of the release ZIP: Meridian looks for it in the folder `runner` beside `Meridian.exe`.
 
-`freecam_run.rs` saves `freecam.json` and `gate_receipt.json` for both backends. The runner starts the game process, loads `runner_camera.dll`, waits for the 20 s / 10 m world-ready gate and drives the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. The fail-closed checks compare the saved `freecam.json` against `run.json`, so a contaminated zone stays contaminated, and `pick_reported_gpu` names the rendering GPU only when the recorded evidence identifies one adapter.
+`freecam_run.rs` saves `freecam.json` and `gate_receipt.json` for all backends. The runner starts the game process, loads `runner_camera.dll`, waits for the 20 s / 10 m world-ready gate and drives the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. The fail-closed checks compare the saved `freecam.json` against `run.json`, so a contaminated zone stays contaminated, and `pick_reported_gpu` names the rendering GPU only when the recorded evidence identifies one adapter.
 
 ## Integrity & Parity Verification
 
@@ -102,10 +102,10 @@ What they mean:
 
 ## Freecam
 
-Freecam uses [VIrage](https://github.com/ERROR890/vIrager), a modified fork of upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later) and not an official VIrage release. The release zip contains version `0.1.0+dora.2` (tag `v0.1.0-dora.2`) in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). Meridian never downloads it.
+Freecam uses Meridian's built-in Rust flight runner (`0.1.0+meridian.1`, compiled into `meridian-cli.exe` from `src-tauri/src/flight/` and `flight/dll`), ported from the GPL-3.0-or-later VIrage fork with its tracks and tolerant rules built in. No external `virage` folder, Python runtime, or PowerShell helper is needed.
 
-1. Keep the `virage` folder beside `Meridian.exe` and open **Freecam**. To use another copy of VIrage, enter its folder there and press **Save**.
-2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
+1. Open **Freecam** in Meridian.
+2. Choose a build that is already built, the track, the console settings and the frame rate cap, then press **Start Flight**.
 
 Flights go on through hitches:
 
@@ -113,13 +113,13 @@ Flights go on through hitches:
 - When the game hitches or the picture falls behind the route, the camera slows down and then returns to its normal speed. A zone can take up to 20 seconds longer for it. A lost camera is switched on again.
 - The flight ends when the game exits or shows no frame for 20 seconds.
 
-Every flight records its VIrage version. Meridian compares only flights with the same console settings, frame rate cap and VIrage version. With your own copy of the official VIrage 0.7.3, its rules apply: about a second of freeze or lost camera can end the flight.
+Every flight records its runner version (`0.1.0+meridian.1`). Meridian compares only flights with the same track, console settings, frame rate cap and runner version.
 
 Every flight also gets a results ZIP in `freecam\zips` in your build destination, whether it finished, failed or was cancelled. It holds `freecam.json`, and `run.json`, `victory.log` and the measurements of each part, flat at the ZIP root. It also has `build-info.json` and `pc-info.json` at the root, like Activity Kit results, so upload bots can identify the build and PC. The Live Console and **Results** show its path. Names of accounts and home folders are taken out of the copies in the ZIP as far as Meridian recognizes them, so check it before you share it.
 
 Freecam can only measure builds that show their frames through DirectX. For a Vulkan build, such as qfv, Meridian says so and does not start the flight. Use the Activity Kit for it.
 
-VIrage flags a flight when other programs load the PC too much. Meridian is fail-closed here: if VIrage's `run.json` marks any zone `contaminated`, the flight is `contaminated` in Meridian too, never complete. Windows Defender samples inside a contaminated zone are still counted and reported (`defender_samples`), but they never upgrade the verdict.
+The flight runner flags a flight when other programs load the PC too much. Meridian is fail-closed here: if `run.json` marks any zone `contaminated`, the flight is `contaminated` in Meridian too, never complete. Windows Defender samples inside a contaminated zone are still counted and reported (`defender_samples`), but they never upgrade the verdict.
 
 Meridian clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results, logs and the check of the log are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
 
@@ -127,22 +127,22 @@ Meridian clears only the freecam shader cache of that build, flies once to compi
 
 A route is a file that says where the camera flies, how fast, at what time of day and in what weather.
 
-- **VIrage** flies `virage-reference.toml`, from VIrage by The VIrage Team (GPL-3.0-or-later). It is in `virage/tracks` of the release and includes six files from `virage/tracks/zones`. Every result records its SHA-256, and a flight on another route is not comparable.
-- **`meridian-runner`** flies JSON routes. They come with the runner in its `routes` folder, or you record them on the **Freecam** page. Recorded routes are saved in `freecam\routes` in your build destination. Meridian compares only flights on the same route, and never a flight of the runner with one of VIrage.
+- **Reference v1** (`virage-reference`, 6 zones, default) and **Reference v2** (`virage-reference-v2`, 7 zones: the first five are the same, then it flies the fast drive twice at 150 and 220 km/h, about 3 minutes longer) are compiled into Meridian's native flight runner (`flight/tracks/`). Every result records its track SHA-256, and results of different tracks are never compared with each other. The choice also counts for flights from the queue.
+- **`meridian-runner`** flies JSON routes. They come with the runner in its `routes` folder, or you record them on the **Freecam** page. Recorded routes are saved in `freecam\routes` in your build destination. Meridian compares only flights on the same route, and never a flight of `meridian-runner` with one of the built-in runner.
 
 ## Command line
 
 `meridian-cli.exe` lies beside `Meridian.exe` and uses the same builds, settings and results. It prints one line of JSON on stdout. Log lines go to stderr: read them or send them to a file, because a full pipe stops the run.
 
 ```powershell
-meridian-cli flight run --build <slug or name> --console series-s --json
+meridian-cli flight run --build <slug or name> --console series-s [--track virage-reference|virage-reference-v2] [--backend native] --json
 meridian-cli kit run --build <slug or name> [--console both|series-s|series-x] [--no-elevate] --json
 meridian-cli status --json
 meridian-cli status --run-id <id> --json
 meridian-cli parity --run-id <id> --json
 ```
 
-`flight run` flies Freecam once (`--console` is `series-s` by default, or `series-x`). `kit run` does the whole Activity Kit (Series S and Series X together by default with `--console both`, or one console via `series-s` / `series-x`), leaves a results ZIP and can take hours. On Windows, `kit run` prompts for admin rights (UAC) when started from a non-admin shell so ETW frame capture and NVIDIA/RTSS/Process Lasso settings apply; pass `--no-elevate` to skip. It uses the Activity Kit even when Freecam is chosen in the app. Both print their answer when the run starts and end when it ends. The app and the command line never run at the same time, and **Abort** in the app also stops a run from the command line. `kit run` changes nothing in the queue. It refuses a build that an older kit set up: press **Build** for it in the app first. `--mcp` says that `meridian-mcp`, the server for AI assistants, asks for the run: Meridian then refuses unless **Settings > Let AI assistants start runs** is on. It is off by default.
+`flight run` flies Freecam once (`--console` is `series-s` by default, or `series-x`). `--track` chooses the reference track for this flight only; without it the flight uses the track chosen in the app. `--backend` defaults to `native` (Meridian's built-in flight runner). `kit run` does the whole Activity Kit (Series S and Series X together by default with `--console both`, or one console via `series-s` / `series-x`), leaves a results ZIP and can take hours. On Windows, `kit run` prompts for admin rights (UAC) when started from a non-admin shell so ETW frame capture and NVIDIA/RTSS/Process Lasso settings apply; pass `--no-elevate` to skip. It uses the Activity Kit even when Freecam is chosen in the app. Both print their answer when the run starts and end when it ends. The app and the command line never run at the same time, and **Abort** in the app also stops a run from the command line. `kit run` changes nothing in the queue. It refuses a build that an older kit set up: press **Build** for it in the app first. `--mcp` says that `meridian-mcp`, the server for AI assistants, asks for the run: Meridian then refuses unless **Settings > Let AI assistants start runs** is on. It is off by default.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -176,8 +176,10 @@ meridian-cli parity --run-id <id> --json
 | `scene`, `message` | string or null | What it does now, and why it ended. A kit run shows the name of the pass |
 | `progress` | number or null | 0 to 1. Starts again with the measured flight. Null for a kit run |
 | `live_fps` | number or null | |
-| `result` | object or null | For a flight that ended, only with `--run-id`: `outcome` (`code`, `label`, `reason`), `complete`, `comparable`, `fps`, `low_1pct_fps`, `frames`, `has_parity_report` |
+| `result` | object or null | For a flight that ended, only with `--run-id`: `outcome` (`code`, `label`, `reason`), `complete`, `comparable`, `track`, `zones`, `track_sha256`, `fps`, `low_1pct_fps`, `frames`, `has_parity_report` |
 | `result` of a kit run | object or null | `outcome`, `status`, `gate` (`PASS`, `HOLD`, `REJECT`), `console_values_held`, `fps`, `low_1pct_fps`, `low_01pct_fps`, `zip` (its file name), `has_parity_report` |
+
+Compare two flights only when both are `comparable` and have the same `track_sha256`.
 
 Flights from before v0.3.0-beta have no record, so some of these fields are missing. Kit runs from v0.3.0 and before have no `result`.
 
@@ -285,6 +287,7 @@ Prerequisites: Rust/Cargo, Node.js (for the frontend syntax check), Python 3 (fo
 cargo check --locked
 cargo test --locked
 node --check ui/app.js
+cargo test --locked --manifest-path flight/dll/Cargo.toml
 cargo build --release --locked -p meridian
 ```
 
@@ -312,7 +315,7 @@ python tools/package.py manifest Meridian-<version>-update-win-x64.zip Meridian-
 python tools/package.py manifest --beta Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
 ```
 
-Attach both zips, the `.sig` and the VIrage source zip to the tagged GitHub release, then put `meridian-latest.json` (or `meridian-beta.json` for beta builds) on the `updater` branch.
+Attach both zips and the `.sig` to the tagged GitHub release, then put `meridian-latest.json` (or `meridian-beta.json` for beta builds) on the `updater` branch.
 
 Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read it, and their updater closes the app without installing anything. The file stays on v0.2.0-rc3, the first version with an updater, so none of them is offered an update.
 
@@ -335,6 +338,6 @@ Meridian is free software: you can redistribute it and/or modify it under the te
 
 **ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Meridian, called Dora Bench until v0.2.0-rc3a, grew out of that app; its code here is our own.
 
-The release zip also holds Meridian's modified fork of [VIrage](https://github.com/ERROR890/vIrager) (version `0.1.0+dora.2`, tag `v0.1.0-dora.2`), based on upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later), a separate program that Meridian starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
+Meridian's built-in flight runner (`flight` and `src-tauri/src/flight`) is a Rust port of upstream VIrage 0.7.3 (GPL-3.0-or-later) and Meridian's fork, with its tracks and tolerant rules compiled in; its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0). [flight/CREDITS.md](flight/CREDITS.md) names everyone whose work is in it.
 
 Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).

@@ -284,7 +284,7 @@ mod tests {
     #[test]
     fn accepts_the_download_and_the_update_archive() {
         for root in RELEASE_ROOTS {
-            let names = ["Meridian.exe", "activity-kit/Start-Bench.ps1", "virage/virage.exe"].map(|name| format!("{root}/{name}"));
+            let names = ["Meridian.exe", "activity-kit/Start-Bench.ps1", "flight/CREDITS.md"].map(|name| format!("{root}/{name}"));
             assert!(validate_portable_release_zip(&release_zip(&names.each_ref().map(|name| (name.as_str(), "MZ")))).is_ok(), "{root}");
         }
     }
