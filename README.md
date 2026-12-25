@@ -102,7 +102,7 @@ What they mean:
 
 ## Freecam
 
-Freecam uses [VIrage](https://github.com/ERROR890/vIrager), a modified fork of upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later) and not an official VIrage release. The release zip contains version `0.1.0+dora.1` (tag `v0.1.0-dora.1`) in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). Meridian never downloads it.
+Freecam uses [VIrage](https://github.com/ERROR890/vIrager), a modified fork of upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later) and not an official VIrage release. The release zip contains version `0.1.0+dora.2` (tag `v0.1.0-dora.2`) in the `virage` folder (its sources are attached to each release, and `virage/CHANGES-DORA.md` lists the changes). Meridian never downloads it.
 
 1. Keep the `virage` folder beside `Meridian.exe` and open **Freecam**. To use another copy of VIrage, enter its folder there and press **Save**.
 2. Choose a build that is already built, the console settings and the frame rate cap, then press **Start Flight**.
@@ -335,6 +335,6 @@ Meridian is free software: you can redistribute it and/or modify it under the te
 
 **ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Meridian, called Dora Bench until v0.2.0-rc3a, grew out of that app; its code here is our own.
 
-The release zip also holds Meridian's modified fork of [VIrage](https://github.com/ERROR890/vIrager) (version `0.1.0+dora.1`, tag `v0.1.0-dora.1`), based on upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later), a separate program that Meridian starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
+The release zip also holds Meridian's modified fork of [VIrage](https://github.com/ERROR890/vIrager) (version `0.1.0+dora.2`, tag `v0.1.0-dora.2`), based on upstream VIrage 0.7.3 by The VIrage Team (GPL-3.0-or-later), a separate program that Meridian starts for freecam flights. Its licenses are in `virage/licenses`, and its sources are attached to each release. Its addresses of the game's script functions come from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
 
 Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).
