@@ -58,7 +58,9 @@ struct AppState {
 
 #[derive(Clone)]
 struct RunContext {
-    app: AppHandle,
+    sink: Arc<dyn flight_backend::EventSink>,
+    /// The window that goes on with the queue. None for the command line, which runs one build.
+    app: Option<AppHandle>,
     job_pid: Arc<Mutex<Option<u32>>>,
     job_status: Arc<Mutex<Value>>,
     queue_running: Arc<Mutex<bool>>,
@@ -83,6 +85,8 @@ struct PreparedRun {
     configured_heap_mb: Option<u32>,
     /// Slug of the build this run belongs to, so a failed run can be retried by slug.
     target_slug: String,
+    /// The one console this run is for. None: the kit runs both, one after the other.
+    console: Option<freecam::Console>,
     /// Live Console notes emitted just before the run starts (results fallback and such).
     pre_run_notes: Vec<String>,
     /// Exe file names of the benched game; the memory guard stops only these (and their children).
@@ -1048,7 +1052,7 @@ fn telemetry_enabled(state: &Value) -> bool {
     state.get("telemetry_enabled").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-/// If meridian-mcp may start flights. Off until the user turns it on.
+/// If meridian-mcp may start flights and kit runs. Off until the user turns it on.
 fn mcp_flights_allowed(state: &Value) -> bool {
     state["mcp_flights"] == true
 }
@@ -3434,13 +3438,15 @@ fn allow_no_etw(project: &Value) -> bool {
 /// The live status of a run in another process, so the page shows it and Abort works.
 fn live_elsewhere(run: &Value) -> Value {
     let console = run["console"].as_str().and_then(|id| freecam::Console::parse(id).ok());
+    let what = if run["kind"] == "kit" { KIT_LABEL } else { "Freecam" };
     json!({
+        "elsewhere": true,
         "state": match run["phase"].as_str() { Some("warmup") => "WARM-UP", _ if run["kind"] == "freecam" => "FREECAM", _ => "RUNNING" },
         "running": true,
         "elapsed": run["started_unix"].as_u64().map_or(0, |start| run_record::unix_now().saturating_sub(start)) as f64,
         "scene": run["scene"].as_str().unwrap_or("-"), "retry": "", "frametime": "-", "draws": "-",
         "fps": run["live_fps"].as_f64().map_or("-".to_string(), |fps| format!("{:.1}", fps)), "vram": "-",
-        "label": console.map_or("Another Meridian window".to_string(), |console| format!("Freecam {}", console.label())),
+        "label": console.map_or("Another Meridian window".to_string(), |console| format!("{} {}", what, console.label())),
     })
 }
 
@@ -4919,6 +4925,17 @@ fn choose_run_item(project: &Value, slug: Option<String>, queue_mode: bool) -> R
         .or_else(|| queue.first()).cloned().ok_or_else(|| "No queued build selected.".to_string())
 }
 
+/// What the command line runs: the build with the Activity Kit. It has no id, so the queue keeps its states.
+fn kit_item(project: &Value, slug: &str) -> Value {
+    let queue = project["run_queue"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let same_build = || queue.iter().filter(|item| item["slug"] == slug);
+    let mut item = same_build().find(|item| item_kit(project, item) == KIT_KEY).or_else(|| same_build().next()).cloned()
+        .unwrap_or_else(|| json!({"slug": slug, "name": slug, "revision": "latest", "exe_path": ""}));
+    item["id"] = json!("");
+    item["test_kit"] = json!(KIT_KEY);
+    item
+}
+
 fn item_kit(project: &Value, item: &Value) -> String {
     let raw = item.get("test_kit").and_then(|v| v.as_str())
         .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or(KIT_KEY);
@@ -4931,17 +4948,21 @@ fn queue_has_build(queue: &[Value], project: &Value, slug: &str, kit: &str) -> b
 }
 
 fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun, String> {
-    prepare_run_for_opts(slug, queue_mode, None)
+    prepare_run_for_opts(slug, queue_mode, None, None)
 }
 
 /// `heap_override` replaces the build's own NVIDIA heap profile for this run: the
 /// heap retry re-runs a failed build once with a forced 2048 MB profile.
-fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: Option<u32>) -> Result<PreparedRun, String> {
+/// `cli_console` is set for a run from the command line: the Activity Kit for that console, whatever kit is chosen in the window.
+fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: Option<u32>, cli_console: Option<freecam::Console>) -> Result<PreparedRun, String> {
     let st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
     let requested = normalize_run_slug(slug);
-    let item = choose_run_item(&project, requested.clone(), queue_mode)?;
+    let item = match (cli_console, requested.as_deref()) {
+        (Some(_), Some(slug)) => kit_item(&project, slug),
+        _ => choose_run_item(&project, requested.clone(), queue_mode)?,
+    };
     let item_id = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
     let target_slug = item.get("slug").and_then(|v| v.as_str()).map(|s| s.to_string())
         .or_else(|| requested.clone()).or_else(|| item_id.clone()).unwrap_or_default();
@@ -4961,12 +4982,12 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let requested_heap_mb = heap_override.or(build_config.nvidia_heap_mb);
     let configured_heap_mb = effective_nvidia_heap_mb(requested_heap_mb, nvidia_gpu_detected());
     let build_config = BuildConfig { nvidia_heap_mb: configured_heap_mb };
-    let explicit_profile = bench_profile.as_ref()
+    let explicit_profile = cli_console.map(|console| console.id().to_string()).or_else(|| bench_profile.as_ref()
         .and_then(|p| p.get("profile").or_else(|| p.get("kit_profile")).or_else(|| p.get("kitProfile")))
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .or_else(|| project.get("kit_profile").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
-        .map(normalize_profile);
+        .map(normalize_profile));
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&target_slug).to_string();
     let revision = item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest").to_string();
     let build_source = build_source_for(&project, &item, &target_slug);
@@ -5084,6 +5105,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         disk_guard_gb: project_disk_guard_gb(&project),
         guard_roots, guard_stop_root: root, reset_paths,
         configured_heap_mb, target_slug,
+        console: explicit_profile.as_deref().and_then(|id| freecam::Console::parse(id).ok()),
         pre_run_notes, game_names,
     })
 }
@@ -5267,7 +5289,16 @@ fn record_failed_kit_run(project: &mut Value, slug: &str, reason: &str, folder: 
     }
 }
 
-async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prepared: &PreparedRun) -> FinishedRun {
+/// Copies what the Live Console shows into the record, for other windows and programs.
+fn note_progress(record: &RunRecord, status: &Mutex<Value>) {
+    let live = status.lock().map(|live| live.clone()).unwrap_or(Value::Null);
+    let scene = live["scene"].as_str().filter(|scene| !scene.is_empty() && *scene != "-");
+    record.set(json!({"scene": scene, "live_fps": live["fps"].as_str().and_then(|fps| fps.trim().parse::<f64>().ok())}));
+    if scene.is_some() { record.set(json!({"phase": "measured"})); }
+    record.save();
+}
+
+async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prepared: &PreparedRun, record: &RunRecord) -> FinishedRun {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let zip_marker = Arc::new(Mutex::new(None::<String>));
@@ -5275,10 +5306,10 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     let elevated_handoff = Arc::new(Mutex::new(None::<String>));
     let kit_reason = Arc::new(Mutex::new(None::<String>));
     let status_arc = ctx.job_status.clone();
-    let app_handle = ctx.app.clone();
+    let sink = ctx.sink.clone();
     let mut tasks = Vec::new();
     if let Some(stdout) = stdout {
-        let app2 = app_handle.clone();
+        let sink2 = sink.clone();
         let status2 = status_arc.clone();
         let zip2 = zip_marker.clone();
         let cancel2 = cancel_marker.clone();
@@ -5288,7 +5319,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
             use tokio::io::{AsyncBufReadExt, BufReader};
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let _ = app2.emit("run:log", json!({"stream":"stdout","line":line}));
+                sink2.send("run:log", json!({"stream":"stdout","line":line}));
                 let lower_line = line.to_ascii_lowercase();
                 if lower_line.contains("elevated window opened") && lower_line.contains("this one ends") {
                     if let Ok(mut g) = handoff2.lock() { *g = Some(line.clone()); }
@@ -5300,11 +5331,11 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                 if let Some(value) = line.strip_prefix("FAIRBENCH_ZIP=") {
                     let path = value.trim().trim_matches('"').trim_matches('\'').to_string();
                     if !path.is_empty() { if let Ok(mut g) = zip2.lock() { *g = Some(path); } }
-                    let _ = app2.emit("run:status", json!({"event": line}));
+                    sink2.send("run:status", json!({"event": line}));
                 } else if let Some(value) = line.strip_prefix("FAIRBENCH_CANCELLED=") {
                     let path = value.trim().trim_matches('"').trim_matches('\'').to_string();
                     if !path.is_empty() { if let Ok(mut g) = cancel2.lock() { *g = Some(path); } }
-                    let _ = app2.emit("run:status", json!({"event": line}));
+                    sink2.send("run:status", json!({"event": line}));
                 }
                 let mut telemetry = serde_json::Map::new();
                 standard_bench_event(&line, &status2, &mut telemetry);
@@ -5317,18 +5348,18 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                     telemetry.insert("vram".to_string(), json!(vram));
                 }
                 if !telemetry.is_empty() {
-                    let _ = app2.emit("run:telemetry", Value::Object(telemetry));
+                    sink2.send("run:telemetry", Value::Object(telemetry));
                 }
             }
         }));
     }
     if let Some(stderr) = stderr {
-        let app3 = app_handle.clone();
+        let sink3 = sink.clone();
         tasks.push(tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let _ = app3.emit("run:log", json!({"stream":"stderr","line":line}));
+                sink3.send("run:log", json!({"stream":"stderr","line":line}));
             }
         }));
     }
@@ -5338,7 +5369,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     // alone: its stop marks the console "ran out of memory" in the results, so Meridian's guard stays off.
     let kit_has_watchdog = kit_has_memory_watchdog(&prepared.guard_stop_root);
     let memguard = child.id().filter(|_| !prepared.game_names.is_empty() && !kit_has_watchdog).map(|root_pid| {
-        let app_mg = app_handle.clone();
+        let sink_mg = sink.clone();
         let reason_mg = memguard_reason.clone();
         memguard::start(
             root_pid,
@@ -5349,8 +5380,8 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
             move |report| {
                 let line = memguard_message(report);
                 if let Ok(mut g) = reason_mg.lock() { *g = Some(line.clone()); }
-                let _ = app_mg.emit("run:log", json!({"stream":"stderr","line": line.clone()}));
-                let _ = app_mg.emit("run:status", json!({"event": "MEMGUARD", "line": line}));
+                sink_mg.send("run:log", json!({"stream":"stderr","line": line.clone()}));
+                sink_mg.send("run:status", json!({"event": "MEMGUARD", "line": line}));
             },
         )
     });
@@ -5361,6 +5392,9 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     let guard_started = Instant::now();
     let mut guard_tick = tokio::time::interval(RUN_GUARD_INTERVAL);
     guard_tick.tick().await;
+    let mut record_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut seconds = 0u32;
+    let mut stopped = false;
     let mut guard_reason: Option<String> = None;
     let mut exit_code = -1;
     let mut wait_fut = Box::pin(child.wait());
@@ -5370,12 +5404,24 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                 exit_code = result.ok().and_then(|status| status.code()).unwrap_or(-1);
                 break;
             }
+            _ = record_tick.tick() => {
+                seconds += 1;
+                if seconds % 5 == 0 { note_progress(record, &ctx.job_status); }
+                // Abort in this process ends the kit itself.
+                if !stopped && record.cancel_requested() {
+                    stopped = true;
+                    if let Ok(mut abort) = ctx.abort_flag.lock() { *abort = true; }
+                    if let Ok(mut queue) = ctx.queue_running.lock() { *queue = false; }
+                    sink.send("run:log", json!({"stream":"stderr","line":"Stopped from another Meridian window or program."}));
+                    if let Ok(pid) = child_pid.parse() { kill_tree(pid).await; }
+                }
+            }
             _ = guard_tick.tick() => {
                 if guard_enabled {
                     if let Some(reason) = check_disk_guard(&prepared.guard_roots, guard_baseline, prepared.disk_guard_gb, RUN_MIN_FREE_GB) {
                         guard_reason = Some(reason.clone());
-                        let _ = app_handle.emit("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
-                        let _ = app_handle.emit("run:status", json!({"event": "DISK_GUARD", "line": reason}));
+                        sink.send("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
+                        sink.send("run:status", json!({"event": "DISK_GUARD", "line": reason}));
                         let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
                             .args(["/PID", &child_pid, "/T", "/F"])
                             .output().await;
@@ -5385,7 +5431,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                     if guard_started.elapsed() >= Duration::from_secs(RUN_GUARD_MAX_HOURS * 3600) {
                         let reason = format!("Run stopped: disk guard exceeded {} hours.", RUN_GUARD_MAX_HOURS);
                         guard_reason = Some(reason.clone());
-                        let _ = app_handle.emit("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
+                        sink.send("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
                         let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
                             .args(["/PID", &child_pid, "/T", "/F"]).output().await;
                         stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots, guard_started.elapsed()).await;
@@ -5596,7 +5642,26 @@ fn finalize_result_zip(zip_path: &Path) -> Vec<String> {
     notes
 }
 
-async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
+/// The result and the gate receipt of a kit run, for its record. The kit writes over the ZIP the next time it runs
+/// this build, so the ZIP cannot answer for this run later.
+fn kit_run_result(zip: &Path) -> Option<Value> {
+    let data = read_result_zip(zip)?;
+    let row = result_run_entry("", zip, &data, &json!([]));
+    let receipt = data.gate.as_object().is_some_and(|gate| !gate.is_empty());
+    Some(json!({
+        "result": {
+            "outcome": row["outcome"], "status": row["status"], "gate": row["gateOverall"], "console_values_held": row["consoleValuesHeld"],
+            "fps": row["avgFps"], "low_1pct_fps": row["low1Fps"], "low_01pct_fps": row["low01Fps"],
+            "zip": zip.file_name().map(|name| name.to_string_lossy()), "has_parity_report": receipt,
+        },
+        "gate_receipt": if receipt { data.gate } else { Value::Null },
+    }))
+}
+
+/// Takes the results ZIP of a run into the project and its result into the record. False when there is no usable ZIP.
+async fn process_zip_marker(sink: &dyn flight_backend::EventSink, record: &RunRecord, raw_path: String) -> bool {
+    record.set(json!({"phase": "saving"}));
+    record.save();
     let mut final_path = PathBuf::from(raw_path.trim());
     if final_path.to_string_lossy().ends_with(".tmp") {
         let text = final_path.to_string_lossy().to_string();
@@ -5622,9 +5687,10 @@ async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
         let finalize_path = final_path.clone();
         let notes = tokio::task::spawn_blocking(move || finalize_result_zip(&finalize_path)).await.unwrap_or_default();
         for line in notes {
-            let _ = app.emit("run:log", json!({"stream":"stdout","line": line}));
+            sink.send("run:log", json!({"stream":"stdout","line": line}));
         }
         let absolute = fs::canonicalize(&final_path).unwrap_or(final_path);
+        if let Some(result) = kit_run_result(&absolute) { record.set(result); }
         let path_str = absolute.to_string_lossy().to_string();
         let mut st = read_state();
         let idx = active_index(&st);
@@ -5639,7 +5705,7 @@ async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
             }
         }
         let _ = write_state(&st);
-        let _ = app.emit("run:completed", json!({"zip": path_str, "ok": true}));
+        sink.send("run:completed", json!({"zip": path_str, "ok": true}));
         true
     } else {
         let reason = if final_path.is_file() {
@@ -5647,32 +5713,36 @@ async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
         } else {
             format!("No results ZIP appeared at {}", display_path(&final_path))
         };
-        let _ = app.emit("run:completed", json!({"zip": final_path.to_string_lossy(), "ok": false, "reason": reason}));
+        sink.send("run:completed", json!({"zip": final_path.to_string_lossy(), "ok": false, "reason": reason}));
         false
     }
 }
 
-async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, first_prepared: PreparedRun, queue_mode: bool) {
+/// Runs a prepared build to its end, then the rest of the queue in `queue_mode`. `first_record`: the record of the first
+/// run when the caller has made it. True when the last run is complete and left a results ZIP.
+async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, first_prepared: PreparedRun, queue_mode: bool, mut first_record: Option<RunRecord>) -> bool {
     let mut child = first_child;
     let mut prepared = first_prepared;
+    let mut complete;
     loop {
-        let record = begin_record("kit", &prepared.target_slug, &prepared.name);
-        let mut finished = monitor_child(&ctx, &mut child, &prepared).await;
+        let record = first_record.take()
+            .unwrap_or_else(|| begin_record("kit", &prepared.target_slug, &prepared.name, prepared.console));
+        let mut finished = monitor_child(&ctx, &mut child, &prepared, &record).await;
         if let Ok(mut guard) = ctx.job_pid.lock() { *guard = None; }
-        let aborted = ctx.abort_flag.lock().ok().map(|g| *g).unwrap_or(false);
+        let mut aborted = ctx.abort_flag.lock().ok().map(|g| *g).unwrap_or(false);
         let mut guard_reason = finished.guard_reason.clone();
         let mut elevated_handoff = finished.elevated_handoff.clone();
         let mut had_zip = finished.zip_marker.is_some();
         let mut zip_ok = true;
         if let Some(marker) = finished.zip_marker.take() {
-            zip_ok = process_zip_marker(ctx.app.clone(), marker).await;
+            zip_ok = process_zip_marker(&*ctx.sink, &record, marker).await;
         }
         let mut had_cancel = finished.cancel_marker.is_some();
         if let Some(marker) = finished.cancel_marker.take() {
             // Rescan failed_runs so quarantine data is ready for the UI refresh triggered by the event.
             let st = read_state();
             let _ = failed_runs(active_project(&st));
-            let _ = ctx.app.emit("run:completed", json!({"cancelled": marker, "ok": false}));
+            ctx.sink.send("run:completed", json!({"cancelled": marker, "ok": false}));
         }
         // Heap retry: when the first attempt failed without a heap profile
         // configured, re-run it once with a forced 2048 MB profile.
@@ -5685,11 +5755,11 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             heap_retried = true;
             let initial_exit_code = finished.exit_code;
             let slug = prepared.item_id.clone().unwrap_or_else(|| prepared.target_slug.clone());
-            let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!(
+            ctx.sink.send("run:log", json!({"stream":"stderr","line": format!(
                 "Build run failed (exit {}); retrying once with a 2048 MB NVIDIA shader heap (initial -NvidiaHeapMb 0).",
                 initial_exit_code
             )}));
-            let retry_prepared = prepare_run_for_opts(Some(slug), false, Some(2048));
+            let retry_prepared = prepare_run_for_opts(Some(slug), false, Some(2048), prepared.console.filter(|_| ctx.app.is_none()));
             match retry_prepared {
                 Ok(mut retry_prepared) => {
                     let mut status_value = json!({
@@ -5703,21 +5773,24 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                     if let Ok(mut status) = ctx.job_status.lock() { *status = status_value; }
                     if let Ok(mut started) = ctx.started_at.lock() { *started = Some(Instant::now()); }
                     for note in retry_prepared.pre_run_notes.iter() {
-                        let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
+                        ctx.sink.send("run:log", json!({"stream":"stderr","line": note.clone()}));
                     }
                     match retry_prepared.command.spawn() {
                         Ok(mut retry_child) => {
                             if let Ok(mut guard) = ctx.job_pid.lock() { *guard = retry_child.id(); }
-                            let retry_finished = monitor_child(&ctx, &mut retry_child, &retry_prepared).await;
+                            // What a ZIP of the first try said is not about this one.
+                            record.set(json!({"result": null, "gate_receipt": null}));
+                            let retry_finished = monitor_child(&ctx, &mut retry_child, &retry_prepared, &record).await;
+                            aborted = ctx.abort_flag.lock().map(|flag| *flag).unwrap_or(false);
                             if let Ok(mut guard) = ctx.job_pid.lock() { *guard = None; }
                             let retry_zip_ok = match retry_finished.zip_marker.clone() {
-                                Some(marker) => process_zip_marker(ctx.app.clone(), marker).await,
+                                Some(marker) => process_zip_marker(&*ctx.sink, &record, marker).await,
                                 None => true,
                             };
                             let zip_path = retry_finished.zip_marker.as_ref()
                                 .and_then(|marker| fs::canonicalize(marker).ok());
                             record_heap_retry_metadata(zip_path.as_deref(), initial_exit_code);
-                            let _ = ctx.app.emit("run:log", json!({
+                            ctx.sink.send("run:log", json!({
                                 "stream": if retry_finished.exit_code == 0 && retry_zip_ok { "stdout" } else { "stderr" },
                                 "line": format!("2048 MB heap retry for {} finished with exit {}.",
                                     retry_prepared.name, retry_finished.exit_code)
@@ -5738,14 +5811,14 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                         }
                         Err(err) => {
                             let line = format!("Could not start the 2048 MB heap retry: {}", err);
-                            let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": line}));
+                            ctx.sink.send("run:log", json!({"stream":"stderr","line": line}));
                             record_heap_retry_metadata(None, initial_exit_code);
                         }
                     }
                 }
                 Err(err) => {
                     let line = format!("Could not prepare the 2048 MB heap retry: {}", err);
-                    let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": line}));
+                    ctx.sink.send("run:log", json!({"stream":"stderr","line": line}));
                     record_heap_retry_metadata(None, initial_exit_code);
                 }
             }
@@ -5765,7 +5838,9 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             "error"
         };
         let kit_reason = finished.kit_reason.clone();
+        complete = final_status == "completed" && had_zip;
         match final_status {
+            "completed" if !had_zip => record.finish(final_status, "The kit ended without a results ZIP."),
             "completed" | "cancelled" => record.finish(final_status, ""),
             "waiting" => record.finish("interrupted", "The run goes on in an elevated window."),
             _ => record.finish("failed", guard_reason.as_deref().or(kit_reason.as_deref()).unwrap_or("The run failed.")),
@@ -5813,14 +5888,12 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                 finished_event["message"] = json!("Elevated window opened; waiting for the elevated run.");
             }
         }
-        let _ = ctx.app.emit("run:status", finished_event);
+        ctx.sink.send("run:status", finished_event);
         if !queue_mode || aborted || guard_reason.is_some() || handoff_waiting {
             break;
         }
         let still_queue = ctx.queue_running.lock().ok().map(|g| *g).unwrap_or(false);
-        if !still_queue {
-            break;
-        }
+        let Some(app) = ctx.app.as_ref().filter(|_| still_queue) else { break; };
         // Prepare and spawn next unpaused queued item; skip items whose preparation fails.
         let mut next: Option<(tokio::process::Child, PreparedRun)> = None;
         let mut tried: HashSet<String> = HashSet::new();
@@ -5837,18 +5910,18 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             // Each item gets one try, also when its status could not be saved.
             if !tried.insert(candidate_id.clone().unwrap_or_default()) { break; }
             if item_kit(project, &next_item) == "freecam" {
-                let state = ctx.app.state::<AppState>();
-                match freecam_run::start_selected_flight(ctx.app.clone(), &*state, next_item, true).await {
+                let state = app.state::<AppState>();
+                match freecam_run::start_selected_flight(app.clone(), &*state, next_item, true).await {
                     Ok(started) if started.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
                         // The flight continues the queue when it ends.
-                        return;
+                        return complete;
                     }
                     Ok(started) => {
                         let message = started.get("message").and_then(|v| v.as_str()).unwrap_or("Freecam could not start.").to_string();
-                        let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", message)}));
+                        ctx.sink.send("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", message)}));
                     }
                     Err(message) => {
-                        let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", message)}));
+                        ctx.sink.send("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", message)}));
                         set_queue_status(candidate_id.as_deref(), "error", &message);
                     }
                 }
@@ -5857,12 +5930,12 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             match prepare_run_for(None, true) {
                 Ok(mut next_prepared) => {
                     if let Some(refresh) = stale_setup(&next_prepared, None, true) {
-                        let state = ctx.app.state::<AppState>();
+                        let state = app.state::<AppState>();
                         // The queue goes on from the run this Build starts.
-                        if start_setup_refresh(&ctx.app, &state, &next_prepared, refresh).await.is_some() { return; }
+                        if start_setup_refresh(app, &state, &next_prepared, refresh).await.is_some() { return complete; }
                     }
                     for note in next_prepared.pre_run_notes.iter() {
-                        let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
+                        ctx.sink.send("run:log", json!({"stream":"stderr","line": note.clone()}));
                     }
                     let spawned = spawn_run_under_lock(&ctx.build_active, &ctx.job_pid, &mut next_prepared.command);
                     match spawned {
@@ -5871,13 +5944,13 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                             if let Some(id) = next_prepared.item_id.as_deref() {
                                 set_queue_status(Some(id), "error", &message);
                             }
-                            let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": message}));
+                            ctx.sink.send("run:log", json!({"stream":"stderr","line": message}));
                         }
                     }
                 }
                 Err(err) if err == "__QUEUE_EMPTY__" => break,
                 Err(err) => {
-                    let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", err)}));
+                    ctx.sink.send("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", err)}));
                     set_queue_status(candidate_id.as_deref(), "error", &err);
                 }
             }
@@ -5900,6 +5973,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
     if queue_mode {
         if let Ok(mut q) = ctx.queue_running.lock() { *q = false; }
     }
+    complete
 }
 
 /// Removes the STOP file an earlier run left in the kit, such as the one the disk guard writes: with it the kit
@@ -5915,10 +5989,10 @@ fn clear_old_stop(kit_root: &Path) -> Result<Option<String>, String> {
 }
 
 /// Writes down for other processes that a kit run or a build starts.
-fn begin_record(kind: &str, slug: &str, name: &str) -> RunRecord {
+fn begin_record(kind: &str, slug: &str, name: &str, console: Option<freecam::Console>) -> RunRecord {
     let started = memguard::utc_now_rfc3339();
     let stamp: String = started.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    run_record::runs().begin(&format!("{kind}-{stamp}-{slug}"), kind, name, None, &started)
+    run_record::runs().begin(&format!("{kind}-{stamp}-{slug}"), kind, name, console.map(|console| console.id()), &started)
 }
 
 /// Decides whether a new run may start. Callers hold the `build_active` lock while checking and starting.
@@ -6116,7 +6190,8 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     }
     if let Ok(mut status) = state.job_status.lock() { *status = status_value.clone(); }
     let ctx = RunContext {
-        app: app.clone(),
+        sink: Arc::new(app.clone()),
+        app: Some(app.clone()),
         job_pid: state.job_pid.clone(),
         job_status: state.job_status.clone(),
         queue_running: state.queue_running.clone(),
@@ -6127,7 +6202,7 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     };
     let name = prepared.name.clone();
     tokio::spawn(async move {
-        run_task_loop(ctx, child, prepared, queue_mode).await;
+        run_task_loop(ctx, child, prepared, queue_mode, None).await;
     });
     let st = read_state();
     Ok(json!({
@@ -6170,13 +6245,13 @@ async fn kill_tree(pid: u32) {
 #[tauri::command]
 async fn abort_active_run(state: State<'_, AppState>) -> Result<Value, String> {
     if let Some(run) = run_record::runs().elsewhere() {
-        // Only a flight looks for the cancel file.
-        return Ok(match run["run_id"].as_str().filter(|_| run["kind"] == "freecam") {
+        // A build does not look for the cancel file.
+        return Ok(match run["run_id"].as_str().filter(|_| run["kind"] == "freecam" || run["kind"] == "kit") {
             Some(id) => match run_record::runs().request_cancel(id) {
                 Ok(()) => json!({"ok": true, "message": "Abort requested"}),
-                Err(err) => json!({"ok": false, "message": format!("Could not ask the other flight to stop: {}", err)}),
+                Err(err) => json!({"ok": false, "message": format!("Could not ask the other run to stop: {}", err)}),
             },
-            None => json!({"ok": false, "message": "This run was not started in this window. Stop it where it was started."}),
+            None => json!({"ok": false, "message": "This was not started in this window, and Abort cannot reach it now. Stop it where it was started."}),
         });
     }
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = true; }
@@ -6536,7 +6611,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     let queue_path_task = queue_path.clone();
     let ref_task = ref_text.clone();
     let stage_task = stage_cleanup.clone();
-    let record = begin_record("build", &slug, &name);
+    let record = begin_record("build", &slug, &name, None);
     tokio::spawn(async move {
         let _lock = lock;
         let aborted = || abort_flag.lock().map(|flag| *flag).unwrap_or(false);
@@ -8261,6 +8336,41 @@ mod tests {
         assert_eq!((item_kit(&project, &item).as_str(), &item["id"], &item["exe_path"]), ("freecam", &json!(""), &json!("D:/g.exe")));
         assert_eq!(choose_run_item(&project, Some("both".into()), false).unwrap()["id"], json!("c"));
         assert_eq!(item_kit(&project, &choose_run_item(&project, Some("a".into()), false).unwrap()), KIT_KEY, "a chosen row keeps its kit");
+    }
+
+    #[test]
+    fn the_command_line_runs_the_activity_kit_and_leaves_the_queue_alone() {
+        let project = json!({"test_kit": "freecam", "run_queue": [
+            {"id": "a", "slug": "both", "test_kit": "freecam", "exe_path": "D:/old.exe"}, {"id": "b", "slug": "both", "test_kit": "standard", "exe_path": "D:/g.exe"},
+            {"id": "c", "slug": "flown", "test_kit": "freecam", "exe_path": "D:/f.exe"}
+        ]});
+        for (slug, exe) in [("both", "D:/g.exe"), ("flown", "D:/f.exe"), ("new", "")] {
+            let item = kit_item(&project, slug);
+            assert_eq!((item_kit(&project, &item).as_str(), &item["id"], &item["slug"], &item["exe_path"]), (KIT_KEY, &json!(""), &json!(slug), &json!(exe)));
+        }
+    }
+
+    #[test]
+    fn a_run_elsewhere_says_what_it_is() {
+        let label = |kind: &str, console: Value| live_elsewhere(&json!({"kind": kind, "console": console}))["label"].clone();
+        assert_eq!(label("kit", json!("series-x")), "Activity Kit Series X");
+        assert_eq!(label("freecam", json!("series-s")), "Freecam Series S");
+        assert_eq!(label("kit", Value::Null), "Another Meridian window");
+    }
+
+    #[test]
+    fn a_kit_run_keeps_its_result_and_receipt() {
+        let dir = build_repairs::ScratchFolder::new("kit-result").unwrap();
+        let zip = dir.0.join("game-ss.zip");
+        let summary = json!({"avg_fps": 58.5}).to_string();
+        write_test_zip(&zip, &[("summary.json", summary.clone()), ("gate_receipt.json", json!({"overall": "HOLD", "gates": {}}).to_string())]);
+        let kept = kit_run_result(&zip).unwrap();
+        assert_eq!((&kept["result"]["gate"], &kept["result"]["zip"], &kept["result"]["has_parity_report"]), (&json!("HOLD"), &json!("game-ss.zip"), &json!(true)));
+        assert_eq!(kept["gate_receipt"]["overall"], "HOLD");
+        write_test_zip(&zip, &[("summary.json", summary)]);
+        let kept = kit_run_result(&zip).unwrap();
+        assert_eq!((&kept["result"]["has_parity_report"], &kept["gate_receipt"]), (&json!(false), &Value::Null));
+        assert!(kit_run_result(&dir.0.join("none.zip")).is_none());
     }
 
     #[test]
