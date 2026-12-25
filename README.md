@@ -112,7 +112,7 @@ Meridian clears only the freecam shader cache of that build, flies once to compi
 
 Meridian compares only flights with the same track or route, console settings and frame rate cap. A changed track file counts as another track.
 
-PresentMon measures the frames, so Freecam also works with builds that use Vulkan.
+PresentMon measures the frames, so Freecam also works with builds that use Vulkan. Meridian does not check the load of other programs during a flight, so close them first. Some builds compile all their shaders before the game starts, which can take over an hour: the runner waits up to 3 hours while the build compiles, and 15 minutes when it does not.
 
 Every flight also gets a results ZIP in `freecam\zips` in your build destination, whether it finished, failed or was cancelled. It holds `freecam.json`, and `result.json`, the logs and the measurements of each part, flat at the ZIP root. It also has `build-info.json` and `pc-info.json` at the root, like Activity Kit results, so upload bots can identify the build and PC. The Live Console and **Results** show its path. Names of accounts and home folders are taken out of the copies in the ZIP as far as Meridian recognizes them, so check it before you share it.
 
