@@ -25,8 +25,6 @@ use console::PRESENTMON_SHA256;
 /// The names of the app that the shared files use.
 mod freecam {
     pub use crate::console::{Console, TRACK};
-    #[cfg(test)]
-    pub use crate::console::REFERENCE_TRACK_SHA256;
 }
 const KIT_DIR: &str = "activity-kit";
 /// Only the app has a kit beside it.
