@@ -7210,6 +7210,26 @@ mod tests {
         assert!(empty["systemSpecification"].get("GPU Power Limit").is_none());
     }
 
+    /// The Memory card stayed at "Unavailable" because the page asked for a name that nothing writes.
+    #[test]
+    fn the_hardware_cards_read_names_that_the_results_have() {
+        let mut data = ResultZip::default();
+        data.pc_info = json!({"cpu": "Some CPU", "ramGb": 31.6, "windows": "Some Windows",
+            "gpus": [{"name": "NVIDIA GeForce RTX 5070", "driver": "1"}]});
+        data.passes = vec![PassData { id: "city".into(), summary: json!({"vram_total_mb": 12227.0}) }];
+        let screen = summary_results_screen(&data, "demo_run", "");
+        let spec = screen["systemSpecification"].as_object().unwrap();
+        assert_eq!(spec["System Memory (GB)"], "31.6");
+        let page = include_str!("../../ui/app.js");
+        let start = page.find("function renderHardwareStrip()").unwrap();
+        let cards = &page[start..start + page[start..].find("return `").unwrap()];
+        let names: Vec<&str> = cards.split("spec[\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        assert!(names.contains(&"System Memory (GB)"), "{names:?}");
+        for name in names.iter().filter(|name| **name != "OS Version") {
+            assert!(spec.contains_key(*name), "the page reads {name}, which the results do not have");
+        }
+    }
+
     #[test]
     fn an_amd_first_wmi_list_still_reports_the_nvidia_card_that_ran() {
         let mut data = ResultZip::default();

@@ -446,6 +446,16 @@
     return "";
   }
 
+  // The gates of docs/INTEGRITY.md, with the name that a receipt has for each. No receipt checks G0.
+  const GATES = [
+    ["G0", "G0", "Provenance & Compliance"], ["G1", "G1", "Pipelines"], ["G2", "G2", "RT Geometry"], ["G3", "G3", "Present Sync"],
+    ["G4", "G4", "Loops & Mesh"], ["G5", "Item5", "FG & Counters"], ["G6", "Parity", "Default Config & Parity"],
+  ];
+  /** The rubric's name of a gate from a receipt: "Item5" and "Item 5" are G5, "Parity" is G6. */
+  function gateId(key) {
+    const k = String(key ?? "").replace(/\s+/g, "");
+    return (GATES.find((gate) => gate[1] === k) || [k])[0];
+  }
   const MANUAL_GATE_NOTE = "Static code-audit gates are verified manually; missing runtime counters do not fail a build.";
   function gateIsManual(key, status) {
     const k = String(key ?? "").replace(/\s+/g, "").toUpperCase();
@@ -721,8 +731,8 @@
     const gpuMb = Number(spec["GPU Memory (MB)"]);
     const gpuMemory = Number.isFinite(gpuMb) && gpuMb > 0 ? ` · ${Math.round(gpuMb / 1024)} GB` : "";
     const gpu = gpuName ? `${gpuName}${gpuMemory}` : "Unavailable";
-    const memMb = Number(spec["System Memory (MB)"]);
-    const memory = Number.isFinite(memMb) && memMb > 0 ? `${Math.round(memMb / 1024)} GB` : "Unavailable";
+    const memGb = Number(spec["System Memory (GB)"]);
+    const memory = Number.isFinite(memGb) && memGb > 0 ? `${Math.round(memGb)} GB` : "Unavailable";
     const osName = spec["OS Name"] || spec["OS Version"] || "Windows";
     const cards = [["PROCESSOR", cpu], ["GRAPHICS", gpu], ["MEMORY", memory], ["OS", osName]];
     return `<div class="hardware-strip">${cards.map(([label, value]) =>
@@ -808,7 +818,7 @@
       const status = displayGateStatus(g, raw);
       const cls = status === "PASS" ? "pass" : status === "MANUAL" ? "manual" : status === "HOLD" ? "hold" : status === "FAIL" ? "fail" : "idle";
       const tip = gateTooltip(g, raw);
-      return `<span class="gate-dot-wrap"${tip ? ` title="${esc(tip)}"` : ""}><i class="gate-dot ${cls}"></i>${esc(g)}</span>`;
+      return `<span class="gate-dot-wrap"${tip ? ` title="${esc(tip)}"` : ""}><i class="gate-dot ${cls}"></i>${esc(gateId(g))}</span>`;
     }).join("");
     const consoleText = liveLogLines.length ? liveLogLines.join("\n") : "Runner output will stream here.";
     return `<div class="view benchmarks-view">
@@ -1974,7 +1984,7 @@
     const stripPills = keys.map((k) => {
       const raw = strip[k] ?? "-";
       const shown = displayGateStatus(k, raw);
-      return pill(`${k}: ${shown}`, badgeClass(shown), gateTooltip(k, raw));
+      return pill(`${gateId(k)}: ${shown}`, badgeClass(shown), gateTooltip(k, raw));
     }).join("");
     const hasManualGate = keys.some((k) => displayGateStatus(k, strip[k]) === "MANUAL");
     return `<div class="glass-card">
@@ -2192,7 +2202,7 @@
     const check = flight.check || {};
     const gates = check.gates || {};
     const gatePills = ["G1", "G2", "G3", "G4", "Item5"].filter((k) => gates[k]).map((k) =>
-      pill(`${k}: ${displayGateStatus(k, gates[k].status)}`, badgeClass(displayGateStatus(k, gates[k].status)), gates[k].detail || "")).join("");
+      pill(`${gateId(k)}: ${displayGateStatus(k, gates[k].status)}`, badgeClass(displayGateStatus(k, gates[k].status)), gates[k].detail || "")).join("");
     const parity = check.parity ? pill(`Console settings: ${check.parity.status}`, badgeClass(check.parity.status), check.parity.detail || "") : "";
     const heapMb = flight.nvidia_heap?.active_mb;
     const heap = heapMb ? pill(`Shader heap: ${heapMb} MB`, flight.nvidia_heap.state === "active" ? "pass" : "hold", flight.nvidia_heap.text) : "";
@@ -2458,21 +2468,18 @@
     const overall = held === false && badgeClass(verdict) === "pass" ? "HOLD" : verdict;
     const runStatus = usingLive ? (liveGate.runStatus || "") : "";
     const gateLabel = usingLive ? (liveGate.label || "No benchmark results yet") : (data.latestLabel || "No benchmark results yet");
-    const defs = [
-      ["G1", "Pipelines"], ["G2", "RT Geometry"], ["G3", "Present Sync"], ["G4", "Loops & Mesh"], ["Item5", "Item 5 - FG Counters"],
-    ];
-    // Receipts from kits before 23 Dec 2026 have no such gate.
-    if (gates.Parity) defs.push(["Parity", "Console Values & Shortcuts"]);
-    const anyManualGate = defs.some(([key]) => gateIsManual(key, (gates[key] || {}).status || "-"));
-    const gateCards = defs.map(([key, caption]) => {
+    const hasReceipt = Object.keys(gates).length > 0;
+    const anyManualGate = GATES.some(([, key]) => gateIsManual(key, (gates[key] || {}).status || "-"));
+    const gateCards = GATES.map(([id, key, caption]) => {
       const gate = gates[key] || {};
       const rawStatus = gate.status || "-";
-      const status = displayGateStatus(key, rawStatus);
+      const unchecked = rawStatus === "-";
+      const status = unchecked && hasReceipt ? "NOT CHECKED" : displayGateStatus(key, rawStatus);
       const tip = gateTooltip(key, rawStatus);
       return `<div class="gate-card ${badgeClass(status)}"${tip ? ` title="${esc(tip)}"` : ""}>
         <div class="gate-status"${tip ? ` title="${esc(tip)}"` : ""}>${esc(status)}</div>
-        <div class="gate-caption">${esc(caption)}</div>
-        <div class="gate-detail">${esc(gate.detail || (rawStatus === "-" ? "No receipt" : ""))}</div>
+        <div class="gate-caption">${esc(`${id} ${caption}`)}</div>
+        <div class="gate-detail">${esc(gate.detail || (unchecked ? (hasReceipt ? "This run's receipt has no check for it." : "No receipt") : ""))}</div>
       </div>`;
     }).join("");
     const failed = state.failedRuns || [];
@@ -2488,7 +2495,7 @@
     return `<div class="view">
       <div class="glass-card">
         <div class="section-head" style="justify-content:space-between;">
-          <div><h2 class="card-title">4-Gate + Item 5</h2>
+          <div><h2 class="card-title">Gates G0 to G6</h2>
           <div class="card-sub">${esc(gateLabel)}</div></div>
           <div class="gates-head-side">
             <div class="badge-row">
