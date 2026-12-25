@@ -978,7 +978,7 @@
     return builds.find((card) => card && card.slug === selectedBuildSlug) || null;
   }
 
-  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. Meridian sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
+  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. 2048 MB is recommended: with the driver's 512 MB, heavy tracks such as Reference v2 can crash. Meridian sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
 
   // What the driver holds now, not what the menu asks for.
   function heapPills(heap) {

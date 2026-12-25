@@ -68,7 +68,7 @@ The locked v2 gate rubric (G0-G6) and its scoring rules are in [docs/INTEGRITY.m
 # meridian-runner receipt set
 meridian-audit --result <result.json> --frames <frames.csv>
 
-# VIrage receipt set
+# Freecam receipt set (built-in flight runner)
 meridian-audit --freecam <freecam.json> --run <run.json> --frames <frames.csv>
 
 # Activity Kit run
@@ -77,7 +77,7 @@ meridian-audit --receipt <gate_receipt.json> --fair <fair.json>
 
 On Linux, build the verifier alone (it needs neither Tauri nor a web view): `cargo build --release --locked --manifest-path audit/Cargo.toml`. The app itself does not run on Linux yet. For test runs of the Activity Kit through Proton, see `assets/activity-kit/docs/LINUX.md`.
 
-`--frames` defaults to a sibling `frames.csv` when omitted. G1, G2 and G4 are reported as `HOLD` (`not checked by offline receipt verifier`); the verifier never treats unchecked gates as `PASS`. G6 is also `HOLD` when the resolution, upscaler, frame generation or rendering GPU is not recorded.
+`--frames` defaults to a sibling `frames.csv` when omitted. For a Freecam flight, the `frames.csv` of the built-in flight runner and a PresentMon capture both work. From the runner's file, G5 calculates every frame time again and compares the averages with `run.json`; G3 is `HOLD`, because the file records no process, GPU time or fence waits. G1, G2 and G4 are reported as `HOLD` (`not checked by offline receipt verifier`); the verifier never treats unchecked gates as `PASS`. G6 is also `HOLD` when the resolution, upscaler, frame generation or rendering GPU is not recorded.
 
 An Activity Kit run is judged by the parity rules of the app: `PASS`, `HOLD` or `REJECT`, whatever `overall` its receipt holds. `--frames` does not go with it.
 
@@ -122,6 +122,19 @@ Freecam can only measure builds that show their frames through DirectX. For a Vu
 The flight runner flags a flight when other programs load the PC too much. Meridian is fail-closed here: if `run.json` marks any zone `contaminated`, the flight is `contaminated` in Meridian too, never complete. Windows Defender samples inside a contaminated zone are still counted and reported (`defender_samples`), but they never upgrade the verdict.
 
 Meridian clears only the freecam shader cache of that build, flies once to compile the shaders, then flies again and measures. Results, logs and the check of the log are saved in `freecam` in your build destination. Freecam results are separate from kit results and are never uploaded.
+
+### NVIDIA shader heap
+
+2048 MB is the recommended shader heap on NVIDIA cards, above all for the heavy tracks such as Reference v2. It is also the default: **NVIDIA Heap Profile** on a build's page is **Auto (2048 MB)**.
+
+The NVIDIA driver uses 512 MB until a driver profile says otherwise. In our test of `virage-reference-v2` (vodka 0.9.2, RTX 5070, driver 617.42, Series S), the game lost the graphics card with `0x887A0005` in zone 6, the 150 km/h fast drive, in both the warm-up and the measured flight at 512 MB. At 2048 MB the same build finished all 7 zones in both flights. That is one run with each size, so another cause is not ruled out.
+
+Writing the driver profile needs administrator rights once for each build:
+
+1. Start Meridian with **Run as administrator** and start a run of the build. The setting then stays in the driver.
+2. Check the line `NVIDIA shader heap: Active: 2048 MB` at the start of the Live Console. Every result also records it, as `nvidia_heap` in `freecam.json`.
+
+Without these rights the flight still starts, with the heap that is active. The profile belongs to the name of the build's exe, so a renamed exe needs it again.
 
 ## Routes
 
@@ -272,6 +285,7 @@ Reading states and reports works right away. An assistant can start flights and 
 - Administrator rights or membership in **Performance Log Users** for PresentMon ETW capture.
 - NVIDIA, AMD, or Intel GPU drivers as appropriate for the selected build.
 - Recommended for Freecam: 32 GB of RAM and a graphics card with 12 GB of video memory for Series S settings, or 16 GB for Series X settings. With less, the game can stutter or crash.
+- Recommended on NVIDIA cards: a 2048 MB shader heap for each build. See [NVIDIA shader heap](#nvidia-shader-heap).
 
 ## Coming from Dora Bench
 
