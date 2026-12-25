@@ -2370,7 +2370,7 @@
           <button class="btn" id="freecamAbort" ${running ? "" : "disabled"}>Abort</button>
           <button class="link-btn" id="freecamConsoleLink">Live Console</button>
         </div>
-        <div class="flight-why ${freecamNotice ? "" : "hidden"}" id="freecamNotice" role="status">${esc(freecamNotice)}</div>
+        <div class="flight-why ${freecamNotice ? "" : "hidden"}" id="freecamNotice" role="status">${noticeHtml(freecamNotice)}</div>
       </div>
       ${renderRecorder()}
       <div class="glass-card status-strip" id="statusStrip">
@@ -2389,7 +2389,7 @@
   function showFreecamNotice(message) {
     freecamNotice = message || "";
     const el = $("#freecamNotice");
-    if (el) { el.textContent = freecamNotice; el.classList.toggle("hidden", !freecamNotice); }
+    if (el) { el.innerHTML = noticeHtml(freecamNotice); el.classList.toggle("hidden", !freecamNotice); }
   }
 
   function setFreecamRunning(running) {
