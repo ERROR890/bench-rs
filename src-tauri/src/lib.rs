@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 mod audit;
 mod build_files;
 mod build_repairs;
+mod cache_clean;
 mod cli;
 mod console;
 mod family;
@@ -1505,6 +1506,24 @@ fn reset_kit_permissions(paths: &[PathBuf]) {
 
 #[cfg(not(windows))]
 fn reset_kit_permissions(_paths: &[PathBuf]) {}
+
+/// Gives the user full access to a kit folder that Meridian owns, before an elevated run writes to it. A file made
+/// by an administrator belongs to the Administrators group, so in a kit folder that only names its owner the user could
+/// no longer read the kit's own scripts. The right goes on the kit folder alone: Windows passes it on to everything that
+/// inherits, also to files locked by an earlier run, and no file changes its owner.
+#[cfg(windows)]
+fn share_own_kit(root: &Path, kits_base: &Path, account: Option<&str>) -> Result<(), String> {
+    let (Ok(real), Ok(base)) = (fs::canonicalize(root), fs::canonicalize(kits_base)) else { return Ok(()) };
+    if real == base || !real.starts_with(&base) || !may_repair_permissions(root) { return Ok(()); }
+    let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) else {
+        return Err(format!("no account to give access to {}", display_path(root)));
+    };
+    let done = no_window(&mut Command::new("icacls")).arg(root).arg("/grant").arg(format!("{account}:(OI)(CI)F")).arg("/Q")
+        .stdin(std::process::Stdio::null()).output()
+        .map_err(|err| format!("could not start icacls for {}: {}", display_path(root), err))?;
+    if done.status.success() { return Ok(()); }
+    Err(format!("icacls failed for {} ({}): {}", display_path(root), done.status, String::from_utf8_lossy(&done.stderr).trim()))
+}
 
 /// Targets an elevated permission reset covers when the caller gives no explicit paths:
 /// the output folders of every kit folder, plus the builds folder of the project's kit
@@ -5198,6 +5217,12 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
         }
     }
     let root = run_kit_root(&project);
+    #[cfg(windows)]
+    if session_user::is_admin() {
+        if let Err(err) = share_own_kit(&root, &app_data_dir().join("kits"), current_user_account().as_deref()) {
+            log_permission_reset_warning(err);
+        }
+    }
     reset_kit_permissions(&kit_permission_reset_paths(&root));
     // Pre-flight write checks, before the runner or Meridian's runner.json update writes
     // anything: this build's folder in the kit (runner.json and the play scripts are
@@ -7236,6 +7261,7 @@ pub fn run() {
             open_build_folder,
             open_elevated_logs_folder,
             repair_results_permissions,
+            cache_clean::clean_shader_caches,
             allow_without_admin,
             open_kit_zips_folder,
             open_result_zip,
@@ -8097,6 +8123,92 @@ mod tests {
         assert!(!lost.contains("went on") && !lost.contains("FullyQualifiedErrorId"), "{lost}");
         let denied = run("error: failed to start trace session: access denied.\r\n");
         assert!(denied.contains("STOP: ") && denied.contains("failed to start trace session"), "{denied}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_build_added_by_hand_is_queued_under_the_name_of_its_program() {
+        let tmp = TestDir::new("queue-process");
+        let (kit, work) = (tmp.path().join("kit"), tmp.path().join("work"));
+        fs::create_dir_all(work.join("build-info")).unwrap();
+        fs::create_dir_all(&kit).unwrap();
+        let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("Start-Bench.ps1")).unwrap().replace("\r\n", "\n");
+        let start = bundled.find("$envBuildSlug = if ($env:BENCH_BUILD_SLUG)").unwrap();
+        let part = &bundled[start..start + bundled[start..].find("\n$consoles = if").unwrap()];
+        let script = kit.join("part.ps1");
+        fs::write(&script, format!("$ErrorActionPreference = 'Stop'\n$dir = $PSScriptRoot; $BuildsDir = $env:BENCH_BUILD_DIR\n{part}\n")).unwrap();
+        let info = |slug: &str, text: &str| fs::write(work.join(format!("build-info/{slug}.json")), text).unwrap();
+        // With known settings names the script does not start the program for its --help.
+        info("larp-6a9850", r#"{"family":"larp","prefixes":["LARP"]}"#);
+        info("rafx-1", r#"{"ready":true,"family":"larp","runExe":"rafx-1.exe","prefixes":["RAFX"]}"#);
+        fs::create_dir_all(work.join("rafx-1-run")).unwrap();
+        fs::write(work.join("rafx-1-run/rafx-1.exe"), "MZ").unwrap();
+        let queue = kit.join("queue.txt");
+        let run = |slug: &str, exe: &str, before: &str| {
+            fs::write(&queue, before).unwrap();
+            let done = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script)
+                .env("BENCH_BUILD_SLUG", slug).env("BENCH_BUILD_EXE", exe).env("BENCH_BUILD_DIR", &work).env("BENCH_BUILD_NAME", slug)
+                .output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+            fs::read_to_string(&queue).unwrap().replace("\r\n", "\n")
+        };
+        let row = |slug: &str, process: &str, rest: &str| format!("{slug}|builds\\{slug}\\play.ps1|{process}|{rest}\n");
+        let usual = "|1|2400|BENCH_DATA_DIR|none";
+        let others = format!("# a note\n{}", row("other", "other", usual));
+        let exe = r"D:\builds\Larp\bin\larp.exe";
+
+        let right = format!("{others}{}", row("larp-6a9850", "larp", usual));
+        assert_eq!(run("larp-6a9850", exe, &others), right, "a new row");
+        assert_eq!(run("larp-6a9850", exe, &right), right, "a right row stays");
+        let changed = "|0|900|BENCH_DATA_DIR|none";
+        assert_eq!(run("larp-6a9850", exe, &format!("{}{others}", row("larp-6a9850", "larp-6a9850", changed))),
+            format!("{}{others}", row("larp-6a9850", "larp", changed)), "a wrong row is corrected in place");
+        assert_eq!(run("rafx-1", r"D:\src\rafx.exe", &others), format!("{others}{}", row("rafx-1", "rafx-1", usual)), "Setup's own copy runs");
+
+        fs::write(kit.join("builds/larp-6a9850/play.ps1"), "# my launcher\n").unwrap();
+        let own = row("larp-6a9850", "larp-6a9850", usual);
+        assert_eq!(run("larp-6a9850", exe, &own), own, "the row of a hand-made launcher stays");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_elevated_run_gives_the_user_the_whole_kit_folder() {
+        let tmp = TestDir::new("share-kit");
+        let kits = tmp.path().join("kits");
+        let icacls = |path: &Path, args: &[&str]| {
+            let done = Command::new("icacls").arg(path).args(args).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8_lossy(&done.stdout).to_lowercase()
+        };
+        // A kit folder as found on a PC: it names SYSTEM, the administrators and the owner, but not the user.
+        let locked = |kit: &Path| {
+            fs::create_dir_all(kit).unwrap();
+            icacls(kit, &["/inheritance:r", "/grant", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-3-4:(OI)(CI)F"]);
+            // Written afterwards, as a run does.
+            fs::create_dir_all(kit.join("scripts")).unwrap();
+            fs::write(kit.join("scripts/bench.ps1"), "x").unwrap();
+        };
+        // The Windows group Users stands for the user: the account of the test may have rights of its own here.
+        const USERS: &str = "*S-1-5-32-545";
+        let named = |path: &Path| icacls(path, &["/findsid", USERS]).contains(&path.to_string_lossy().to_lowercase());
+        let rights = |path: &Path| icacls(path, &[]);
+        let (kit, outside) = (kits.join("one"), tmp.path().join("mine"));
+        for folder in [&kit, &outside] {
+            locked(folder);
+            let file = folder.join("scripts").join("bench.ps1");
+            assert!(!named(&file), "{}", rights(&file));
+        }
+
+        assert_eq!(share_own_kit(&kit, &kits, Some(USERS)), Ok(()));
+        let (old, new) = (kit.join("scripts").join("bench.ps1"), kit.join("scripts").join("new.ps1"));
+        fs::write(&new, "x").unwrap();
+        for path in [&kit, &old, &new] { assert!(named(path), "{}", rights(path)); }
+
+        assert_eq!(share_own_kit(&outside, &kits, Some(USERS)), Ok(()));
+        assert!(!named(&outside), "a folder Meridian does not own stays as it is: {}", rights(&outside));
+        assert_eq!(share_own_kit(&kits, &kits, Some(USERS)), Ok(()));
+        assert!(!named(&kits), "{}", rights(&kits));
+        assert!(share_own_kit(&kit, &kits, None).is_err());
     }
 
     #[test]

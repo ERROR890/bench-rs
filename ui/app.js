@@ -358,6 +358,7 @@
         }
         return res;
       },
+      clean_shader_caches: async (oldOnly, dryRun) => await tauriInvoke("clean_shader_caches", { oldOnly, dryRun }),
       delete_build: async (slug) => {
         const res = await tauriInvoke("delete_build", { slug });
         if (res && res.ok) {
@@ -2723,6 +2724,16 @@
             </div>
             ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
           </div>
+          <div class="setting-row">
+            <div class="label-col">
+              <div class="label">Shader caches</div>
+              <div class="desc">Free disk space. Old builds are those that are no longer in Meridian or cannot run, and those whose cache did not change for 30 days. You see the size first. Games, saves, builds and results stay.</div>
+            </div>
+            <div class="toolbar-group">
+              <button class="btn btn-sm" data-clean-caches="old" ${state.live && state.live.running ? "disabled" : ""}>Clean old builds</button>
+              <button class="btn btn-sm btn-ghost" data-clean-caches="all" ${state.live && state.live.running ? "disabled" : ""}>Clean all</button>
+            </div>
+          </div>
           <div class="toolbar-group" style="margin-top:12px;">
             <button class="btn btn-sm" id="settingsRefresh">Refresh</button>
             <button class="btn btn-sm" id="settingsOpenKitFolder">Open Kit Folder</button>
@@ -2815,6 +2826,31 @@
         syncUpdateCard();
       }
     };
+    const cleanButtons = $$("[data-clean-caches]", $("#viewRoot"));
+    cleanButtons.forEach((btn) => { btn.onclick = async () => {
+      const oldOnly = btn.dataset.cleanCaches === "old";
+      cleanButtons.forEach((other) => { other.disabled = true; });
+      try {
+        const preview = await call("clean_shader_caches", oldOnly, true);
+        if (!preview || !preview.ok) return;
+        const { caches, skipped, files } = preview.report;
+        const line = (c) => `${c.build} (${c.kind === "freecam" ? `Freecam, ${c.console === "series-x" ? "Series X" : "Series S"}` : "Activity Kit"}): ${c.gb.toFixed(2)} GB`;
+        const list = (rows) => rows.slice(0, 12).map(line).concat(rows.length > 12 ? [`and ${rows.length - 12} more`] : []);
+        const left = skipped.length ? ["", "These stay, because other files are in them or they cannot be checked:", ...list(skipped)] : [];
+        if (!files) {
+          if (left.length) window.alert(["There is no shader cache to delete.", ...left].join("\n"));
+          else toast(oldOnly ? "Old builds have no shader caches." : "There are no shader caches.");
+          return;
+        }
+        const question = [
+          `Delete ${preview.report.gb.toFixed(2)} GB of shader caches (${files.toLocaleString("en-US")} files)?`, "", ...list(caches), ...left, "",
+          "Games, saves, builds and results stay. The next run of these builds makes their shaders again, so it takes longer to start.",
+        ];
+        if (window.confirm(question.join("\n"))) await call("clean_shader_caches", oldOnly, false);
+      } finally {
+        cleanButtons.forEach((other) => { other.disabled = Boolean(state.live && state.live.running); });
+      }
+    }; });
     const refresh = $("#settingsRefresh");
     if (refresh) refresh.onclick = () => refreshState();
     const checkUpdates = $("#checkUpdates");
