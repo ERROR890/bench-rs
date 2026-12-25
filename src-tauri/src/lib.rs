@@ -18,6 +18,8 @@ mod cli;
 mod console;
 mod family;
 mod flight_backend;
+mod flight_load;
+mod flight_points;
 mod freecam;
 mod flight_zip;
 mod freecam_run;

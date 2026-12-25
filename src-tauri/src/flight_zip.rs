@@ -1,8 +1,9 @@
-//! The results ZIP of a freecam flight: `<freecam folder>\zips\<flight>.zip`.
+//! The results ZIP of a freecam flight: `<freecam folder>\zips\<build>-<ss or sx>-freecam-<time>.zip`.
 //!
 //! Every flight gets one, also a failed or cancelled one. It holds what Meridian and its runner wrote about
 //! the flight, flat at the ZIP root like the Activity Kit's results ZIP, plus `build-info.json`
-//! and `pc-info.json` so upload bots can tell the build and the PC. The files of the game itself
+//! and `pc-info.json` so upload bots can tell the build and the PC. `flight_points` adds the same files for each
+//! zone as the Activity Kit has for each pass. The files of the game itself
 //! (its data folder, DLLs, memory dumps) stay out. Account names and the like are taken out
 //! of the copies in the ZIP, because users share it.
 
@@ -27,7 +28,20 @@ pub(crate) struct Metadata {
 
 /// Where the ZIP of this flight folder goes.
 pub(crate) fn path_for(flight: &Path) -> Option<PathBuf> {
-    Some(flight.parent()?.join("zips").join(format!("{}.zip", flight.file_name()?.to_string_lossy())))
+    let folder = flight.file_name()?.to_string_lossy();
+    let zips = flight.parent()?.join("zips");
+    // The ZIPs of Meridian v0.3 have the name of the flight folder.
+    let older = zips.join(format!("{folder}.zip"));
+    if older.is_file() { return Some(older); }
+    Some(zips.join(format!("{}.zip", zip_name(&folder).unwrap_or_else(|| folder.into_owned()))))
+}
+
+/// `larp-6a9850-ss-freecam-20261225T195847Z` for the flight folder `20261225T195847Z-larp-6a9850-series-s`: the build and
+/// the console first, as in the Activity Kit's names.
+fn zip_name(folder: &str) -> Option<String> {
+    let (time, rest) = folder.split_once('-')?;
+    let (build, console) = [("-series-s", "ss"), ("-series-x", "sx")].iter().find_map(|(ending, short)| Some((rest.strip_suffix(ending)?, *short)))?;
+    (!build.is_empty()).then(|| format!("{build}-{console}-freecam-{time}"))
 }
 
 /// Writes the ZIP with `build-info.json` and `pc-info.json` for `project`, over an older one.
@@ -142,6 +156,7 @@ pub(crate) fn build_info_for(project: &Value, slug: &str, build_name: &str) -> V
 fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String>), String> {
     let target = path_for(flight).ok_or_else(|| format!("Not a flight folder: {}", flight.display()))?;
     let failed = |err: io::Error| format!("Could not write {}: {}", target.display(), err);
+    let points = crate::flight_points::of(flight, &read_json(&flight.join("freecam.json")).unwrap_or(Value::Null));
     fs::create_dir_all(target.parent().unwrap_or(flight)).map_err(failed)?;
     // Under another name first, so a ZIP with the right name is always whole.
     let part = target.with_extension("zip.part");
@@ -155,9 +170,13 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
             zip.start_file(name, SimpleFileOptions::default())?;
             zip.write_all(body.as_bytes())?;
         }
+        for (name, body) in &points {
+            zip.start_file(name.as_str(), SimpleFileOptions::default())?;
+            if name.ends_with(".json") { zip.write_all(crate::issue_report::clean_copy(body).as_bytes())?; } else { zip.write_all(body.as_bytes())?; }
+        }
         for file in files(flight, &mut unread) {
             let name = file.strip_prefix(flight).unwrap_or(&file).to_string_lossy().replace('\\', "/");
-            if name.eq_ignore_ascii_case("build-info.json") || name.eq_ignore_ascii_case("pc-info.json") {
+            if name.eq_ignore_ascii_case("build-info.json") || name.eq_ignore_ascii_case("pc-info.json") || points.iter().any(|(point, _)| name.eq_ignore_ascii_case(point)) {
                 continue;
             }
             let body = match fs::read(&file) {
@@ -240,7 +259,7 @@ mod tests {
         put(run.join("flight-hang.dmp"), "memory");
 
         let (zip, unread) = write_with(&flight, &test_metadata()).unwrap();
-        assert_eq!(zip, dir.0.join("zips").join("20261222T174759Z-demo-series-s.zip"));
+        assert_eq!(zip, dir.0.join("zips").join("demo-ss-freecam-20261222T174759Z.zip"));
         assert_eq!((Some(&zip), unread.len()), (path_for(&flight).as_ref(), 0));
         let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
         let names: Vec<String> = archive.file_names().map(str::to_string).collect();
@@ -269,6 +288,20 @@ mod tests {
         // A second time writes over the first one and leaves nothing behind.
         write_with(&flight, &test_metadata()).unwrap();
         assert_eq!(fs::read_dir(dir.0.join("zips")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_zip_is_named_like_the_kits_and_an_older_one_is_still_found() {
+        assert_eq!(zip_name("20261225T195847Z-larp-6a9850-series-s").unwrap(), "larp-6a9850-ss-freecam-20261225T195847Z");
+        assert_eq!(zip_name("20261225T195847Z-larp-6a9850-series-x").unwrap(), "larp-6a9850-sx-freecam-20261225T195847Z");
+        assert_eq!((zip_name("20261225T195847Z-larp-6a9850"), zip_name("20261225T195847Z-series-s")), (None, None));
+        let dir = crate::build_repairs::ScratchFolder::new("flightname").unwrap();
+        let flight = dir.0.join("20261225T195847Z-larp-series-x");
+        fs::create_dir_all(dir.0.join("zips")).unwrap();
+        assert_eq!(path_for(&flight).unwrap().file_name().unwrap(), "larp-sx-freecam-20261225T195847Z.zip");
+        let older = dir.0.join("zips").join("20261225T195847Z-larp-series-x.zip");
+        fs::write(&older, "PK").unwrap();
+        assert_eq!(path_for(&flight).unwrap(), older);
     }
 
     #[test]

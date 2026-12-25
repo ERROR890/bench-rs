@@ -451,6 +451,7 @@ impl Flight {
         });
         let guard_stop = Arc::new(Mutex::new(None::<String>));
         let guard = child.id().map(|pid| self.watch_memory(pid, &runs_dir, guard_stop.clone()));
+        let load = child.id().and_then(|pid| flight_load::Sampler::start(pid, &runs_dir));
 
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut stopped = false;
@@ -478,6 +479,7 @@ impl Flight {
         };
         if let Ok(mut pid) = self.job_pid.lock() { *pid = None; }
         if let Some(guard) = guard { let _ = tokio::task::spawn_blocking(move || guard.stop()).await; }
+        if let Some(load) = load { let _ = tokio::task::spawn_blocking(move || load.stop()).await; }
         for task in [stdout_task, stderr_task].into_iter().flatten() { let _ = tokio::time::timeout(Duration::from_secs(5), task).await; }
 
         let exit_note = self.backend.explain_exit(exit).filter(|_| exit != 0 && !self.aborted());
@@ -504,6 +506,7 @@ impl Flight {
         let mut summary = freecam::summary(&meta, warm_report, report);
         self.backend.describe(&mut summary);
         summary["slug"] = json!(self.slug);
+        summary["finished_utc"] = json!(memguard::utc_now_rfc3339());
         // Which kit rules it flew with; flights without this are from before the rules had a version.
         summary["rules"] = self.switches["rules"].clone();
         summary["nvidia_heap"] = json!(self.nvidia_heap);
