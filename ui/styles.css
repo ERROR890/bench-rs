@@ -1278,6 +1278,7 @@ html, body { background-color: #070a0f !important; }
 .pill.watchdog { background: rgba(245, 158, 11, 0.22); color: #FCD34D; border: 1px solid rgba(245, 158, 11, 0.6); }
 .pill.noframes { background: rgba(168, 85, 247, 0.18); color: #D8B4FE; border: 1px solid rgba(168, 85, 247, 0.55); }
 .pill.cancelled { background: rgba(148, 163, 184, 0.14); color: #CBD5E1; }
+.pill.platform { padding: 1px 6px; margin-left: 4px; font-size: 11px; background: var(--accent-soft); color: var(--accent); }
 .pill.unknown { background: rgba(148, 163, 184, 0.1); color: var(--muted); }
 
 /* Results: mode tabs and compact run rows */

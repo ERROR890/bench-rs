@@ -1526,10 +1526,17 @@
     return run.version || run.commit || "";
   }
 
+  const isLinuxRun = (run) => String((run && run.platform) || "").startsWith("linux");
+
+  // Where Windows and Linux runs share a list, the Linux ones say so.
+  function linuxPill(run) {
+    return isLinuxRun(run) ? ` ${pill("Linux", "platform", "Ran on Linux through Proton. Not comparable with Windows runs.")}` : "";
+  }
+
   function runOptionLabel(run) {
     const name = [run.build || run.label || "Run", runRefText(run)].filter(Boolean).join(" ");
     const fps = toNum(run.avgFps) !== null ? `${oneDecimal(run.avgFps)} FPS avg` : runHasData(run) ? "no FPS data" : run.status;
-    return [name, run.profile, runDateText(run), fps].filter(Boolean).join(DOT);
+    return [name, isLinuxRun(run) ? "Linux" : "", run.profile, runDateText(run), fps].filter(Boolean).join(DOT);
   }
 
   const runStatusClass = (run) => (runHasData(run) ? badgeClass(run.status) : "hold");
@@ -1715,9 +1722,8 @@
 
   // Linux runs go through Proton and are measured by another tool, so they get their own ranking.
   function renderRanking(runs, selected) {
-    const isLinux = (run) => String(run.platform || "").startsWith("linux");
-    const linux = runs.filter(isLinux);
-    const windows = runs.filter((run) => !isLinux(run));
+    const linux = runs.filter(isLinuxRun);
+    const windows = runs.filter((run) => !isLinuxRun(run));
     return [
       windows.length ? renderRankTable(windows, selected, "rankingCard", linux.length ? "Comparison / Ranking: Windows" : "Comparison / Ranking") : "",
       linux.length ? renderRankTable(linux, selected, windows.length ? "rankingCardLinux" : "rankingCard", "Comparison / Ranking: Linux (Proton)") : "",
@@ -1768,10 +1774,10 @@
     const name = run.build || run.label || "Run";
     const ref = runRefText(run);
     const date = runDateText(run);
-    const title = [name, ref, run.profile, run.kit, date].filter(Boolean).join(DOT);
+    const title = [name, ref, isLinuxRun(run) ? "Linux" : "", run.profile, run.kit, date].filter(Boolean).join(DOT);
     return `<div class="run-row ${open ? "open" : ""}" role="listitem">
       <button class="run-row-head" type="button" data-run-toggle="${esc(run.id)}" aria-expanded="${open}" aria-controls="${detailId}" title="${esc(title)}">
-        <span class="run-cell run-cell-build"><strong>${esc(name)}</strong>${ref ? `<span class="run-cell-sub mono">${esc(ref)}</span>` : ""}</span>
+        <span class="run-cell run-cell-build"><span class="run-cell-name"><strong>${esc(name)}</strong>${linuxPill(run)}</span>${ref ? `<span class="run-cell-sub mono">${esc(ref)}</span>` : ""}</span>
         <span class="run-cell run-cell-date mono">${esc(date || "-")}</span>
         <span class="run-cell run-cell-status">${runStatusPill(run)}</span>
         <span class="run-cell run-cell-num mono"><span class="run-cell-k">Avg FPS</span>${esc(oneDecimal(run.avgFps))}</span>
@@ -1873,7 +1879,7 @@
         <div class="table-wrap"><table>
           <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Gate</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
           <tbody>${visibleHistory.length ? visibleHistory.slice().reverse().map((h) => `<tr>
-            <td>${esc(h.label)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
+            <td>${esc(h.label)}${linuxPill(h)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
             <td>${pill(h.gateOverall || "-")}</td>
             <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
             <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("") : `<tr><td colspan="9" class="empty-state">No pass rows for this selection.</td></tr>`}</tbody>

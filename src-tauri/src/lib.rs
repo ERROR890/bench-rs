@@ -3050,6 +3050,7 @@ fn results_data(project: &Value) -> Value {
         let row = json!({
             "label": label,
             "scope": "Imported",
+            "platform": result_run_platform(&data),
             "pass": data.pass_name,
             "status": if crashed { "Crashed" } else if summary.is_null() { "Recorded" } else { "Recorded" },
             "capture": capture,
