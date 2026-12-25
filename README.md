@@ -136,13 +136,13 @@ A route is a file that says where the camera flies, how fast, at what time of da
 
 ```powershell
 meridian-cli flight run --build <slug or name> --console series-s --json
-meridian-cli kit run --build <slug or name> --console series-s --json
+meridian-cli kit run --build <slug or name> [--console both|series-s|series-x] [--no-elevate] --json
 meridian-cli status --json
 meridian-cli status --run-id <id> --json
 meridian-cli parity --run-id <id> --json
 ```
 
-`flight run` flies Freecam once. `kit run` does the whole Activity Kit for one console, leaves a results ZIP and can take hours. It uses the Activity Kit even when Freecam is chosen in the app. Both print their answer when the run starts and end when it ends. `--console` is `series-s` (default) or `series-x`. The app and the command line never run at the same time, and **Abort** in the app also stops a run from the command line. `kit run` changes nothing in the queue. It refuses a build that an older kit set up: press **Build** for it in the app first. `--mcp` says that `meridian-mcp`, the server for AI assistants, asks for the run: Meridian then refuses unless **Settings > Let AI assistants start runs** is on. It is off by default.
+`flight run` flies Freecam once (`--console` is `series-s` by default, or `series-x`). `kit run` does the whole Activity Kit (Series S and Series X together by default with `--console both`, or one console via `series-s` / `series-x`), leaves a results ZIP and can take hours. On Windows, `kit run` prompts for admin rights (UAC) when started from a non-admin shell so ETW frame capture and NVIDIA/RTSS/Process Lasso settings apply; pass `--no-elevate` to skip. It uses the Activity Kit even when Freecam is chosen in the app. Both print their answer when the run starts and end when it ends. The app and the command line never run at the same time, and **Abort** in the app also stops a run from the command line. `kit run` changes nothing in the queue. It refuses a build that an older kit set up: press **Build** for it in the app first. `--mcp` says that `meridian-mcp`, the server for AI assistants, asks for the run: Meridian then refuses unless **Settings > Let AI assistants start runs** is on. It is off by default.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -162,7 +162,7 @@ meridian-cli parity --run-id <id> --json
 | `run_id` | string | For `status` and `parity`. For a flight also the name of the results folder |
 | `state` | string | `running` |
 | `build` | object | `slug`, `name` |
-| `console` | string | `series-s` or `series-x` |
+| `console` | string | `both` (default for `kit run`), `series-s` or `series-x` |
 
 **`status`** without `--run-id` is about the active run. When there is none it is `{"schema":1,"state":"idle"}`.
 
@@ -196,7 +196,7 @@ A receipt of the kit can have more or fewer of these fields.
 | `closest_values` | Settings the build refused: `key`, `want`, `used` |
 | `comparable`, `rules`, `runDir`, `generatedUtc`, `protocol`, `manualReviewRequired`, `readbackCount` | As saved with the flight |
 
-**Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `mcp_disabled`, `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.
+**Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `mcp_disabled`, `elevation_cancelled`, `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.
 
 ## AI assistants (MCP)
 
@@ -301,16 +301,18 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 ## In-app updates
 
-**Settings > App Updates** has a manual **Check for updates** button. Meridian makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` from the `updater` branch of the repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the Meridian folder, and restarts Meridian.
+**Settings > App Updates** has a manual **Check for updates** button and an opt-in **Receive beta updates** toggle. Meridian makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` (or `meridian-beta.json` when **Receive beta updates** is on) from the `updater` branch of the repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the Meridian folder, and restarts Meridian.
 
 The signing key is the one of Dora Bench (ID `941DA758C5244BE8`), so installed copies accept Meridian. The private key stays out of the repository and outside release zips. After building a release:
 
 ```powershell
 npx --yes @tauri-apps/cli@2 signer sign --private-key-path <private-key-path> --app-version <version> Meridian-<version>-update-win-x64.zip
 python tools/package.py manifest Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
+# For opt-in beta channel releases:
+python tools/package.py manifest --beta Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
 ```
 
-Attach both zips, the `.sig` and the VIrage source zip to the tagged GitHub release, then put `meridian-latest.json` on the `updater` branch.
+Attach both zips, the `.sig` and the VIrage source zip to the tagged GitHub release, then put `meridian-latest.json` (or `meridian-beta.json` for beta builds) on the `updater` branch.
 
 Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read it, and their updater closes the app without installing anything. The file stays on v0.2.0-rc3, the first version with an updater, so none of them is offered an update.
 
