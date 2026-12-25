@@ -201,6 +201,26 @@ fn named_like_its_release(target: PathBuf, slug: &str, build_info: &Value) -> Pa
     }
 }
 
+/// The game's output as `measured/<run>/victory.log`, where the upload bot looks for the graphics card. Its line
+/// has the form of the logs that the bot knows. The card is the one the game itself names, else the PC's first real one.
+fn log_for_bots(stdout: &str, pc_info: &Value) -> String {
+    let named = stdout.lines().filter_map(|line| line.strip_prefix("gpu ")).find_map(|rest| rest.split_once(" (vendor")).map(|(card, _)| card.trim());
+    let card = named.or_else(|| pc_info["gpus"][0]["name"].as_str().map(str::trim)).filter(|card| !card.is_empty());
+    match card.filter(|_| !stdout.contains("adapter=") && !stdout.contains("adapter name=")) {
+        Some(card) => format!("adapter={card} adapter_index=0\nThe line above was added by Meridian. The game's own output follows.\n{stdout}"),
+        None => stdout.to_string(),
+    }
+}
+
+/// The build's name in freecam.json of the ZIP. Upload bots take a commit at its end for the version, so the mark of
+/// the program (six digits of its SHA-256) makes way for the release's commit, or for nothing when that is unknown.
+fn slug_for_bots(build_info: &Value) -> String {
+    let (slug, commit) = (text(build_info, "slug"), text(build_info, "commit"));
+    let hex = |word: &str| word.chars().all(|c| c.is_ascii_hexdigit());
+    let name = slug.rsplit_once('-').filter(|(_, mark)| mark.len() == 6 && hex(mark)).map_or(slug, |(name, _)| name);
+    if commit.len() == 40 && hex(commit) { format!("{name}-{}", &commit[..6]) } else { name.to_string() }
+}
+
 fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String>), String> {
     let summary = read_json(&flight.join("freecam.json")).unwrap_or(Value::Null);
     let target = path_for(flight).map(|target| named_like_its_release(target, text(&summary, "slug"), &metadata.build_info))
@@ -208,7 +228,7 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
     let failed = |err: io::Error| format!("Could not write {}: {}", target.display(), err);
     let points = crate::flight_points::of(flight, &summary);
     // freecam.json in the ZIP names the build as build-info.json does.
-    let (name, display) = (text(&metadata.build_info, "slug"), text(&metadata.build_info, "display"));
+    let (name, display) = (slug_for_bots(&metadata.build_info), text(&metadata.build_info, "display"));
     let renamed = (summary.is_object() && !name.is_empty() && name != text(&summary, "slug")).then(|| {
         let mut copy = summary.clone();
         copy["slug"] = json!(name);
@@ -232,22 +252,34 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
             zip.start_file(name.as_str(), SimpleFileOptions::default())?;
             if !name.ends_with(".csv") { zip.write_all(crate::issue_report::clean_copy(body).as_bytes())?; } else { zip.write_all(body.as_bytes())?; }
         }
+        let mut has_measured_victory_log = false;
+        let mut measured_game_stdout: Option<String> = None;
         for file in files(flight, &mut unread) {
             let name = file.strip_prefix(flight).unwrap_or(&file).to_string_lossy().replace('\\', "/");
             if name.eq_ignore_ascii_case("build-info.json") || name.eq_ignore_ascii_case("pc-info.json") || points.iter().any(|(point, _)| name.eq_ignore_ascii_case(point)) {
                 continue;
+            }
+            if name.starts_with("measured/") && name.ends_with("/victory.log") {
+                has_measured_victory_log = true;
             }
             let body = match fs::read(&file) {
                 Ok(_) if name == "freecam.json" && renamed.is_some() => renamed.clone().unwrap_or_default().into_bytes(),
                 Ok(body) => body,
                 Err(_) => { unread.push(name); continue; }
             };
+            if name == "measured/run/game-stdout.txt" {
+                measured_game_stdout = Some(crate::issue_report::clean_copy(&String::from_utf8_lossy(&body)));
+            }
             zip.start_file(name, SimpleFileOptions::default())?;
             if has_extension(&file, &CLEANED) {
                 zip.write_all(crate::issue_report::clean_copy(&String::from_utf8_lossy(&body)).as_bytes())?;
             } else {
                 zip.write_all(&body)?;
             }
+        }
+        if let (false, Some(stdout)) = (has_measured_victory_log, &measured_game_stdout) {
+            zip.start_file("measured/run/victory.log", SimpleFileOptions::default())?;
+            zip.write_all(log_for_bots(stdout, &metadata.pc_info).as_bytes())?;
         }
         zip.finish()?.sync_all()?;
         fs::rename(&part, &target)
@@ -356,33 +388,44 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(dir.0.join("build-info")).unwrap();
         fs::write(bin.join("larp.exe"), "MZ program").unwrap();
-        let project = json!({"build_dir": dir.0.to_string_lossy(), "local_builds": [{"slug": "larp-1", "name": "larp", "exe": bin.join("larp.exe").to_string_lossy(), "version": "local"}]});
-        fs::write(dir.0.join("build-info/larp-1.json"), r#"{"name":"larp-1","display":"larp","commit":"local"}"#).unwrap();
-        let info = || build_info_for(&project, "larp-1", "larp");
+        let project = json!({"build_dir": dir.0.to_string_lossy(), "local_builds": [{"slug": "larp-1a2b3c", "name": "larp", "exe": bin.join("larp.exe").to_string_lossy(), "version": "local"}]});
+        fs::write(dir.0.join("build-info/larp-1a2b3c.json"), r#"{"name":"larp-1a2b3c","display":"larp","commit":"local"}"#).unwrap();
+        let info = || build_info_for(&project, "larp-1a2b3c", "larp");
         assert_eq!((&info()["display"], info().get("source")), (&json!("larp"), None));
 
-        let note = |sha: &str| fs::write(dir.0.join("Larp/BUILD.txt"), format!("LarpRTX - Windows\nNot official: https://github.com/someone/larp-rtx (a fork).\nTag: v0.4.2\nCommit: c5d6\nlarp.exe SHA-256: {sha}\n")).unwrap();
+        let note = |sha: &str| fs::write(dir.0.join("Larp/BUILD.txt"), format!("LarpRTX - Windows\nNot official: https://github.com/someone/larp-rtx (a fork).\nTag: v0.4.2\nCommit: c5d6ac5563a8796e2e99729f030262d3ca98a40c\nlarp.exe SHA-256: {sha}\n")).unwrap();
         note(&"AB".repeat(32));
         assert_eq!(info().get("source"), None, "a BUILD.txt of another program");
         let sha = crate::sha256_file(&bin.join("larp.exe"));
         note(&sha.to_uppercase());
-        for (key, value) in [("name", "larp-rtx-1"), ("slug", "larp-rtx-1"), ("display", "larp-rtx"), ("source", "https://github.com/someone/larp-rtx"), ("version", "v0.4.2"), ("commit", "c5d6"), ("sha256", sha.as_str())] {
+        for (key, value) in [("name", "larp-rtx-1a2b3c"), ("slug", "larp-rtx-1a2b3c"), ("display", "larp-rtx"), ("source", "https://github.com/someone/larp-rtx"), ("version", "v0.4.2"), ("commit", "c5d6ac5563a8796e2e99729f030262d3ca98a40c"), ("sha256", sha.as_str())] {
             assert_eq!(info()[key], json!(value), "{key}");
         }
 
-        let flight = dir.0.join("20261225T195847Z-larp-1-series-s");
+        let flight = dir.0.join("20261225T195847Z-larp-1a2b3c-series-s");
         fs::create_dir_all(&flight).unwrap();
-        fs::write(flight.join("freecam.json"), r#"{"slug":"larp-1","build":"larp","status":"complete"}"#).unwrap();
-        assert_eq!(path_for(&flight).unwrap().file_name().unwrap(), "larp-1-ss-freecam-20261225T195847Z.zip");
+        fs::write(flight.join("freecam.json"), r#"{"slug":"larp-1a2b3c","build":"larp","status":"complete"}"#).unwrap();
+        assert_eq!(path_for(&flight).unwrap().file_name().unwrap(), "larp-1a2b3c-ss-freecam-20261225T195847Z.zip");
         for _ in 0..2 {
             let (zip, _) = write(&flight, &project).unwrap();
-            assert_eq!(zip.file_name().unwrap(), "larp-rtx-1-ss-freecam-20261225T195847Z.zip");
+            assert_eq!(zip.file_name().unwrap(), "larp-rtx-1a2b3c-ss-freecam-20261225T195847Z.zip");
             assert_eq!(path_for(&flight).unwrap(), zip);
             let mut text = String::new();
             zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap().by_name("freecam.json").unwrap().read_to_string(&mut text).unwrap();
             let named: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!((&named["slug"], &named["build"], &named["status"]), (&json!("larp-rtx-1"), &json!("larp-rtx"), &json!("complete")));
+            assert_eq!((&named["slug"], &named["build"], &named["status"]), (&json!("larp-rtx-c5d6ac"), &json!("larp-rtx"), &json!("complete")));
         }
+    }
+
+    #[test]
+    fn the_log_names_the_graphics_card_for_the_upload_bot() {
+        let pc = json!({"gpus": [{"name": "Other GPU"}]});
+        assert!(log_for_bots("os  Windows\ngpu     NVIDIA GeForce RTX 5070 (vendor 0x10de), driver 1\n", &pc).starts_with("adapter=NVIDIA GeForce RTX 5070 adapter_index=0\n"));
+        assert!(log_for_bots("nothing\n", &pc).starts_with("adapter=Other GPU adapter_index=0\n"));
+        assert_eq!(log_for_bots("nothing\n", &json!({})), "nothing\n");
+        assert_eq!(log_for_bots("adapter name=A luid=1\n", &pc), "adapter name=A luid=1\n");
+        assert_eq!(slug_for_bots(&json!({"slug": "revive-1372d7", "commit": "local"})), "revive");
+        assert_eq!(slug_for_bots(&json!({"slug": "clancy-larp", "commit": ""})), "clancy-larp");
     }
 
     #[test]
