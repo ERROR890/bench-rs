@@ -26,13 +26,18 @@ pub(crate) struct Metadata {
     pc_info: Value,
 }
 
-/// Where the ZIP of this flight folder goes.
+/// Where the ZIP of this flight folder goes, or where it is.
 pub(crate) fn path_for(flight: &Path) -> Option<PathBuf> {
     let folder = flight.file_name()?.to_string_lossy();
     let zips = flight.parent()?.join("zips");
     // The ZIPs of Meridian v0.3 have the name of the flight folder.
     let older = zips.join(format!("{folder}.zip"));
     if older.is_file() { return Some(older); }
+    // A build can have another name in its ZIP (`named_like_its_release`), but only one flight begins in a second.
+    if let Some(ending) = zip_name(&folder).and_then(|name| name.rfind("-freecam-").map(|at| name[at - 3..].to_string() + ".zip")) {
+        let made = fs::read_dir(&zips).into_iter().flatten().flatten().find(|entry| entry.file_name().to_string_lossy().ends_with(&ending));
+        if let Some(made) = made { return Some(made.path()); }
+    }
     Some(zips.join(format!("{}.zip", zip_name(&folder).unwrap_or_else(|| folder.into_owned()))))
 }
 
@@ -87,7 +92,14 @@ pub(crate) fn build_info_for(project: &Value, slug: &str, build_name: &str) -> V
     let mut info = known_build_info(project, slug, build_name);
     if text(&info, "source").is_empty() {
         let exe = find_by_slug(project, "local_builds", slug).map(|local| text(local, "exe")).filter(|exe| !exe.is_empty());
-        if let (Some(release), Some(info)) = (exe.and_then(|exe| release_of(Path::new(exe))), info.as_object_mut()) { info.extend(release); }
+        if let (Some(release), Some(info)) = (exe.and_then(|exe| release_of(Path::new(exe))), info.as_object_mut()) {
+            // Such as `larp-rtx-6a9850`, as the Activity Kit names the build. The site knows builds by the first part.
+            let mark = slug.rsplit_once('-').map_or("", |(_, mark)| mark);
+            let name = format!("{}-{mark}", release["display"].as_str().unwrap_or("")).trim_matches('-').to_string();
+            info.extend(release);
+            info.insert("name".to_string(), json!(name));
+            info.insert("slug".to_string(), json!(name));
+        }
     }
     info
 }
@@ -180,10 +192,29 @@ fn known_build_info(project: &Value, slug: &str, build_name: &str) -> Value {
     Value::Object(info)
 }
 
+/// The ZIP's name with the build's name of `build-info.json`, when that is another one than Meridian's own (`slug`).
+fn named_like_its_release(target: PathBuf, slug: &str, build_info: &Value) -> PathBuf {
+    let (name, file) = (text(build_info, "slug"), target.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    match file.strip_prefix(slug).filter(|rest| rest.starts_with('-') && !slug.is_empty() && !name.is_empty() && name != slug) {
+        Some(rest) => target.with_file_name(format!("{name}{rest}")),
+        None => target,
+    }
+}
+
 fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String>), String> {
-    let target = path_for(flight).ok_or_else(|| format!("Not a flight folder: {}", flight.display()))?;
+    let summary = read_json(&flight.join("freecam.json")).unwrap_or(Value::Null);
+    let target = path_for(flight).map(|target| named_like_its_release(target, text(&summary, "slug"), &metadata.build_info))
+        .ok_or_else(|| format!("Not a flight folder: {}", flight.display()))?;
     let failed = |err: io::Error| format!("Could not write {}: {}", target.display(), err);
-    let points = crate::flight_points::of(flight, &read_json(&flight.join("freecam.json")).unwrap_or(Value::Null));
+    let points = crate::flight_points::of(flight, &summary);
+    // freecam.json in the ZIP names the build as build-info.json does.
+    let (name, display) = (text(&metadata.build_info, "slug"), text(&metadata.build_info, "display"));
+    let renamed = (summary.is_object() && !name.is_empty() && name != text(&summary, "slug")).then(|| {
+        let mut copy = summary.clone();
+        copy["slug"] = json!(name);
+        copy["build"] = json!(display);
+        serde_json::to_string_pretty(&copy).unwrap_or_default()
+    });
     fs::create_dir_all(target.parent().unwrap_or(flight)).map_err(failed)?;
     // Under another name first, so a ZIP with the right name is always whole.
     let part = target.with_extension("zip.part");
@@ -207,6 +238,7 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
                 continue;
             }
             let body = match fs::read(&file) {
+                Ok(_) if name == "freecam.json" && renamed.is_some() => renamed.clone().unwrap_or_default().into_bytes(),
                 Ok(body) => body,
                 Err(_) => { unread.push(name); continue; }
             };
@@ -334,8 +366,22 @@ mod tests {
         assert_eq!(info().get("source"), None, "a BUILD.txt of another program");
         let sha = crate::sha256_file(&bin.join("larp.exe"));
         note(&sha.to_uppercase());
-        for (key, value) in [("name", "larp-1"), ("display", "larp-rtx"), ("source", "https://github.com/someone/larp-rtx"), ("version", "v0.4.2"), ("commit", "c5d6"), ("sha256", sha.as_str())] {
+        for (key, value) in [("name", "larp-rtx-1"), ("slug", "larp-rtx-1"), ("display", "larp-rtx"), ("source", "https://github.com/someone/larp-rtx"), ("version", "v0.4.2"), ("commit", "c5d6"), ("sha256", sha.as_str())] {
             assert_eq!(info()[key], json!(value), "{key}");
+        }
+
+        let flight = dir.0.join("20261225T195847Z-larp-1-series-s");
+        fs::create_dir_all(&flight).unwrap();
+        fs::write(flight.join("freecam.json"), r#"{"slug":"larp-1","build":"larp","status":"complete"}"#).unwrap();
+        assert_eq!(path_for(&flight).unwrap().file_name().unwrap(), "larp-1-ss-freecam-20261225T195847Z.zip");
+        for _ in 0..2 {
+            let (zip, _) = write(&flight, &project).unwrap();
+            assert_eq!(zip.file_name().unwrap(), "larp-rtx-1-ss-freecam-20261225T195847Z.zip");
+            assert_eq!(path_for(&flight).unwrap(), zip);
+            let mut text = String::new();
+            zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap().by_name("freecam.json").unwrap().read_to_string(&mut text).unwrap();
+            let named: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!((&named["slug"], &named["build"], &named["status"]), (&json!("larp-rtx-1"), &json!("larp-rtx"), &json!("complete")));
         }
     }
 
