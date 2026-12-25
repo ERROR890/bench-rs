@@ -389,11 +389,13 @@ impl Flight {
                 if pipe.write_all(format!("{order}\n").as_bytes()).await.is_err() || pipe.flush().await.is_err() { break; }
             }
         }));
-        let stderr = child.stderr.take().map(|pipe| tokio::spawn(forward(self.sink.clone(), pipe, "stderr", |_| {})));
+        let stderr = child.stderr.take().map(|pipe| tokio::spawn(forward(self.sink.clone(), pipe, "stderr", |_| true)));
         let stdout = child.stdout.take().map(|pipe| {
             let sink = self.sink.clone();
             tokio::spawn(forward(self.sink.clone(), pipe, "stdout", move |line| {
-                if let Ok(said @ Value::Object(_)) = serde_json::from_str::<Value>(line) { sink.send("recorder:state", said); }
+                let Ok(said @ Value::Object(_)) = serde_json::from_str::<Value>(line) else { return true };
+                sink.send("recorder:state", said);
+                false
             }))
         });
         let stop = Arc::new(Mutex::new(None::<String>));
@@ -434,15 +436,17 @@ impl Flight {
         if self.aborted() { let _ = child.start_kill(); }
         log(&*self.sink, "stdout", format!("Freecam: {} flight started. The first start can take long while shaders compile.", which));
 
-        let stderr_task = child.stderr.take().map(|pipe| tokio::spawn(forward(self.sink.clone(), pipe, "stderr", |_| {})));
+        let stderr_task = child.stderr.take().map(|pipe| tokio::spawn(forward(self.sink.clone(), pipe, "stderr", |_| true)));
         let stdout_task = child.stdout.take().map(|pipe| {
             let (sink, status, backend, record) = (self.sink.clone(), self.job_status.clone(), self.backend.clone(), self.record.clone());
             tokio::spawn(forward(self.sink.clone(), pipe, "stdout", move |line| {
-                let Some(progress) = backend.progress(line) else { return };
+                // Progress is shown as such. The runner says the same in words on stderr.
+                let Some(progress) = backend.progress(line) else { return true };
                 let scene = format!("{} zone {}/{}, {}", which, progress.zone, progress.zones, progress.phase);
                 update_job_metric(&status, "scene", &scene);
                 if let Some(record) = &record { record.set(json!({"scene": scene, "progress": progress.fraction})); }
                 sink.send("run:telemetry", json!({"scene": scene, "progress": progress.fraction}));
+                false
             }))
         });
         let guard_stop = Arc::new(Mutex::new(None::<String>));
@@ -561,13 +565,13 @@ impl Flight {
 
 /// Sends each line of a pipe to the Live Console. Reads bytes, so a line that is not UTF-8 cannot
 /// stop the reading and block the child.
-async fn forward(sink: Arc<dyn EventSink>, pipe: impl tokio::io::AsyncRead + Unpin, stream: &'static str, mut on_line: impl FnMut(&str)) {
+/// `on_line` says whether the line goes into the log too.
+async fn forward(sink: Arc<dyn EventSink>, pipe: impl tokio::io::AsyncRead + Unpin, stream: &'static str, mut on_line: impl FnMut(&str) -> bool) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut lines = BufReader::new(pipe).split(b'\n');
     while let Ok(Some(bytes)) = lines.next_segment().await {
         let line = String::from_utf8_lossy(&bytes).trim_end().to_string();
-        on_line(&line);
-        log(&*sink, stream, line);
+        if on_line(&line) { log(&*sink, stream, line); }
     }
 }
 
@@ -940,6 +944,7 @@ mod tests {
         let last = heard.last().unwrap();
         assert_eq!((last.0.as_str(), &last.1["ok"], last.1["zips"].as_array().unwrap().len()), ("run:completed", &json!(true), 1));
         assert!(heard.iter().any(|(event, data)| event == "run:telemetry" && data["scene"] == "Measured zone 6/6, Recorded"));
+        assert!(!heard.iter().any(|(event, data)| event != "run:telemetry" && data.to_string().contains("zone 6/6")), "progress lines stay out of the log");
     }
 
     #[cfg(windows)]

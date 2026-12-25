@@ -680,6 +680,61 @@ fn non_empty(value: Option<&str>) -> bool {
     value.is_some_and(|text| !text.trim().is_empty())
 }
 
+/// What a flight along one route must say about it.
+fn check_route(result: &Value, reasons: &mut Vec<String>) {
+    if !non_empty(text_at(result, &["route", "name"])) {
+        reasons.push("route.name is missing".to_string());
+    }
+    match text_at(result, &["route", "sha256"]) {
+        Some(hash) if valid_sha256(hash) => {}
+        Some(hash) => reasons.push(format!("route.sha256 is not a valid SHA-256: {hash}")),
+        None => reasons.push("route.sha256 is missing".to_string()),
+    }
+    if !number_at(result, &["route", "seconds"]).is_some_and(|seconds| seconds > 0.0) {
+        reasons.push("route.seconds is missing or not positive".to_string());
+    }
+    if !non_empty(text_at(result, &["route", "time_of_day"])) {
+        reasons.push("route.time_of_day is missing".to_string());
+    }
+    if !non_empty(text_at(result, &["route", "weather"])) {
+        reasons.push("route.weather is missing".to_string());
+    }
+}
+
+/// What a flight along a track must say about it and about each of its zones.
+fn check_zones(result: &Value, reasons: &mut Vec<String>) {
+    let hash = |what: &str, value: Option<&str>| match value {
+        Some(hash) if valid_sha256(hash) => None,
+        Some(hash) => Some(format!("{what} is not a valid SHA-256: {hash}")),
+        None => Some(format!("{what} is missing")),
+    };
+    if !non_empty(text_at(result, &["track", "name"])) {
+        reasons.push("track.name is missing".to_string());
+    }
+    reasons.extend(hash("track.sha256", text_at(result, &["track", "sha256"])));
+    let zones = result["zones"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if zones.is_empty() {
+        reasons.push("zones is missing or empty".to_string());
+    }
+    for (index, zone) in zones.iter().enumerate() {
+        let what = format!("zones[{index}]");
+        if !non_empty(text_at(zone, &["name"])) {
+            reasons.push(format!("{what}.name is missing"));
+        }
+        reasons.extend(hash(&format!("{what}.route_sha256"), text_at(zone, &["route_sha256"])));
+        if !number_at(zone, &["seconds"]).is_some_and(|seconds| seconds > 0.0) {
+            reasons.push(format!("{what}.seconds is missing or not positive"));
+        }
+        if text_at(zone, &["status"]) != Some("ok") {
+            reasons.push(format!("{what}.status is not ok: {}", text_at(zone, &["status"]).unwrap_or("<missing>")));
+        }
+    }
+    let frames: Option<u64> = zones.iter().map(|zone| zone["capture"]["frames"].as_u64()).sum();
+    if !zones.is_empty() && (frames.is_none() || frames != result["capture"]["frames"].as_u64()) {
+        reasons.push("capture.frames is not the sum of the frames of all zones".to_string());
+    }
+}
+
 fn check_g0_runner(result: &Value) -> GateResult {
     let mut reasons = Vec::new();
     if result.get("schema").and_then(Value::as_u64) != Some(1) {
@@ -710,23 +765,8 @@ fn check_g0_runner(result: &Value) -> GateResult {
         Some(hash) => reasons.push(format!("game.blake3 is not a valid hash: {hash}")),
         None => reasons.push("game.blake3 is missing".to_string()),
     }
-    if !non_empty(text_at(result, &["route", "name"])) {
-        reasons.push("route.name is missing".to_string());
-    }
-    match text_at(result, &["route", "sha256"]) {
-        Some(hash) if valid_sha256(hash) => {}
-        Some(hash) => reasons.push(format!("route.sha256 is not a valid SHA-256: {hash}")),
-        None => reasons.push("route.sha256 is missing".to_string()),
-    }
-    if !number_at(result, &["route", "seconds"]).is_some_and(|seconds| seconds > 0.0) {
-        reasons.push("route.seconds is missing or not positive".to_string());
-    }
-    if !non_empty(text_at(result, &["route", "time_of_day"])) {
-        reasons.push("route.time_of_day is missing".to_string());
-    }
-    if !non_empty(text_at(result, &["route", "weather"])) {
-        reasons.push("route.weather is missing".to_string());
-    }
+    // A flight along a track has its routes in `zones`.
+    if result["track"].is_object() { check_zones(result, &mut reasons); } else { check_route(result, &mut reasons); }
     if text_at(result, &["console"]).and_then(|value| Console::parse(value).ok()).is_none() {
         reasons.push("console is not series-s or series-x".to_string());
     }
@@ -1840,6 +1880,32 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
     }
 
     fn flight_summary() -> Value { json!({"swap_chain": "00AB", "samples": 3, "fps_mean": 50.0}) }
+
+    #[test]
+    fn a_track_needs_every_zone_and_all_their_frames() {
+        let zone = |name: &str, frames: u64| json!({"name": name, "route_sha256": HASH_C, "seconds": 60.0, "status": "ok", "capture": {"frames": frames}});
+        let mut result = runner_result();
+        result["track"] = json!({"name": "meridian-city", "sha256": HASH_D});
+        result["route"] = json!({"name": null, "sha256": null, "seconds": null, "time_of_day": null, "weather": null});
+        result["zones"] = json!([zone("coast", 1), zone("house", 2)]);
+        let checked = check_g0_runner(&result);
+        assert_eq!(checked.status, GateStatus::Pass, "{}", checked.detail);
+        type Change = fn(&mut Value);
+        let broken: [(&str, Change); 6] = [
+            ("track.sha256 is missing", |r| r["track"]["sha256"] = Value::Null),
+            ("zones is missing or empty", |r| r["zones"] = json!([])),
+            ("zones[1].status is not ok: failed", |r| r["zones"][1]["status"] = json!("failed")),
+            ("zones[0].route_sha256 is not a valid SHA-256", |r| r["zones"][0]["route_sha256"] = json!("abc")),
+            ("capture.frames is not the sum", |r| r["zones"][1]["capture"]["frames"] = json!(1)),
+            ("route.name is missing", |r| r["track"] = Value::Null),
+        ];
+        for (reason, change) in broken {
+            let mut result = result.clone();
+            change(&mut result);
+            let checked = check_g0_runner(&result);
+            assert!(checked.status == GateStatus::Fail && checked.detail.contains(reason), "{reason}: {}", checked.detail);
+        }
+    }
 
     #[test]
     fn frames_of_the_flight_runner_pass_g5_and_hold_g3() {
