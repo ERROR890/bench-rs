@@ -2663,8 +2663,8 @@
           </div>
           <div class="setting-row">
             <div class="label-col">
-              <div class="label"><label for="settingsMcpFlights">Let AI assistants start flights</label></div>
-              <div class="desc">Off by default. For the separate program meridian-mcp. A flight starts the game on this PC. Reading the state and results of flights works without this.</div>
+              <div class="label"><label for="settingsMcpFlights">Let AI assistants start runs</label></div>
+              <div class="desc">Off by default. For the separate program meridian-mcp. It can start Freecam flights and Activity Kit runs, which start the game on this PC. Reading states and results works without this.</div>
             </div>
             <input type="checkbox" id="settingsMcpFlights" ${s.mcp_flights === true ? "checked" : ""}
                    style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex-shrink:0;" />
@@ -2902,8 +2902,11 @@
     if (bridge && typeof bridge.live_status === "function") {
       try {
         const live = await bridge.live_status();
+        // A run of another window or of the command line sends no event here when it ends.
+        const endedElsewhere = Boolean(state?.live?.elsewhere && !live?.running);
         updateLiveStrip(live);
         if (state) state.live = live;
+        if (endedElsewhere) await refreshState();
         setFreecamRunning(Boolean(live && live.running));
       } catch (_) {}
     }

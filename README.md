@@ -132,33 +132,34 @@ A route is a file that says where the camera flies, how fast, at what time of da
 
 ## Command line
 
-`meridian-cli.exe` lies beside `Meridian.exe` and uses the same builds, settings and results. It prints one line of JSON on stdout. Log lines go to stderr: read them or send them to a file, because a full pipe stops the flight.
+`meridian-cli.exe` lies beside `Meridian.exe` and uses the same builds, settings and results. It prints one line of JSON on stdout. Log lines go to stderr: read them or send them to a file, because a full pipe stops the run.
 
 ```powershell
 meridian-cli flight run --build <slug or name> --console series-s --json
+meridian-cli kit run --build <slug or name> --console series-s --json
 meridian-cli status --json
 meridian-cli status --run-id <id> --json
 meridian-cli parity --run-id <id> --json
 ```
 
-`flight run` prints its answer when the flight starts and ends when the flight ends. `--console` is `series-s` (default) or `series-x`. The app and the command line never fly at the same time, and **Abort** in the app also stops a flight from the command line. `--mcp` says that `meridian-mcp`, the server for AI assistants, asks for the flight: Meridian then refuses unless **Settings > Let AI assistants start flights** is on. It is off by default.
+`flight run` flies Freecam once. `kit run` does the whole Activity Kit for one console, leaves a results ZIP and can take hours. It uses the Activity Kit even when Freecam is chosen in the app. Both print their answer when the run starts and end when it ends. `--console` is `series-s` (default) or `series-x`. The app and the command line never run at the same time, and **Abort** in the app also stops a run from the command line. `kit run` changes nothing in the queue. It refuses a build that an older kit set up: press **Build** for it in the app first. `--mcp` says that `meridian-mcp`, the server for AI assistants, asks for the run: Meridian then refuses unless **Settings > Let AI assistants start runs** is on. It is off by default.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Done |
-| 1 | The flight failed or was cancelled |
+| 1 | The run failed, was cancelled or left no results ZIP |
 | 2 | Wrong arguments |
 | 3 | Another run is active |
 | 4 | Unknown build or run |
-| 5 | The flight cannot start, or there is no report |
+| 5 | The run cannot start, or there is no report |
 | 6 | Internal error |
 
-**`flight run`**
+**`flight run`** and **`kit run`**
 
 | Field | Type | Value |
 | --- | --- | --- |
 | `schema` | number | `1` |
-| `run_id` | string | For `status` and `parity`; also the name of the results folder |
+| `run_id` | string | For `status` and `parity`. For a flight also the name of the results folder |
 | `state` | string | `running` |
 | `build` | object | `slug`, `name` |
 | `console` | string | `series-s` or `series-x` |
@@ -172,14 +173,17 @@ meridian-cli parity --run-id <id> --json
 | `run_id`, `build`, `console`, `started_utc`, `updated_utc` | string or null | |
 | `kind` | string | `freecam`, `kit`, `build` or `unknown` |
 | `phase` | string or null | `starting`, `warmup`, `measured` or `saving` |
-| `scene`, `message` | string or null | What it does now, and why it ended |
-| `progress` | number or null | 0 to 1. Starts again with the measured flight |
+| `scene`, `message` | string or null | What it does now, and why it ended. A kit run shows the name of the pass |
+| `progress` | number or null | 0 to 1. Starts again with the measured flight. Null for a kit run |
 | `live_fps` | number or null | |
 | `result` | object or null | For a flight that ended, only with `--run-id`: `outcome` (`code`, `label`, `reason`), `complete`, `comparable`, `fps`, `low_1pct_fps`, `frames`, `has_parity_report` |
+| `result` of a kit run | object or null | `outcome`, `status`, `gate` (`PASS`, `HOLD`, `REJECT`), `console_values_held`, `fps`, `low_1pct_fps`, `low_01pct_fps`, `zip` (its file name), `has_parity_report` |
 
-Flights from before v0.3.0-beta have no record, so some of these fields are missing.
+Flights from before v0.3.0-beta have no record, so some of these fields are missing. Kit runs from v0.3.0 and before have no `result`.
 
-**`parity`** is the `gate_receipt.json` of the flight, with local paths replaced by `<path>`:
+**`parity`** is the `gate_receipt.json` of the flight or kit run, with local paths replaced by `<path>`:
+
+A receipt of the kit can have more or fewer of these fields.
 
 | Field | Value |
 | --- | --- |
@@ -196,7 +200,7 @@ Flights from before v0.3.0-beta have no record, so some of these fields are miss
 
 ## AI assistants (MCP)
 
-[`meridian-mcp`](https://github.com/ERROR890/meridian-mcp) is a small server over stdio that lets an assistant such as Claude Code or OpenCode start and read Freecam flights. It has the tools `run_flight`, `get_run_status` and `get_parity_report`, opens no network connection and only runs `meridian-cli.exe`. It is not in the release ZIP, so build it once:
+[`meridian-mcp`](https://github.com/ERROR890/meridian-mcp) is a small server over stdio that lets an assistant such as Claude Code or OpenCode start and read Freecam flights and Activity Kit runs. It has the tools `run_flight`, `run_kit`, `get_run_status` and `get_parity_report`, opens no network connection and only runs `meridian-cli.exe`. It is not in the release ZIP, so build it once:
 
 ```powershell
 git clone https://github.com/ERROR890/meridian-mcp
@@ -246,7 +250,7 @@ This writes the entry below to the global `opencode.json`:
 }
 ```
 
-Reading states and reports works right away. An assistant can start flights only while **Settings > Let AI assistants start flights** is on in Meridian. It is off by default.
+Reading states and reports works right away. An assistant can start flights and kit runs only while **Settings > Let AI assistants start runs** is on in Meridian. It is off by default.
 
 ## Features
 

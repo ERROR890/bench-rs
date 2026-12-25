@@ -11,12 +11,14 @@ use std::sync::LazyLock;
 
 const USAGE: &str = "Usage:
   meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--mcp] [--json]
+  meridian-cli kit run --build <slug or name> [--console series-s|series-x] [--mcp] [--json]
   meridian-cli status [--run-id <id>] [--json]
   meridian-cli parity --run-id <id> [--json]
 
-Prints one line of JSON. `flight run` prints it when the flight starts and ends with the flight.
---mcp says that meridian-mcp asks. Meridian then only flies when its setting for that is on.
-Exit codes: 0 done, 1 flight failed or cancelled, 2 wrong arguments, 3 another run is active,
+Prints one line of JSON. `flight run` and `kit run` print it when the run starts and end with the run.
+`flight run` flies Freecam once. `kit run` does the whole Activity Kit for one console and leaves a results ZIP.
+--mcp says that meridian-mcp asks. Meridian then only starts when its setting for that is on.
+Exit codes: 0 done, 1 run failed or cancelled, 2 wrong arguments, 3 another run is active,
 4 unknown build or run, 5 cannot start, or no report, 6 internal error.";
 
 const USAGE_ERROR: i32 = 2;
@@ -34,12 +36,13 @@ fn refusal(exit: i32, code: &str, message: &str) -> Refusal {
 }
 
 fn mcp_disabled() -> Refusal {
-    refusal(REFUSED, "mcp_disabled", "Meridian does not let AI assistants start flights. The user can allow it in Meridian under Settings.")
+    refusal(REFUSED, "mcp_disabled", "Meridian does not let AI assistants start flights and kit runs. The user can allow it in Meridian under Settings.")
 }
 
 #[derive(Debug, PartialEq)]
 enum Request {
-    Flight { build: String, console: Console, mcp: bool },
+    /// `kit`: the Activity Kit instead of a Freecam flight.
+    Run { kit: bool, build: String, console: Console, mcp: bool },
     Status { run_id: Option<String> },
     Parity { run_id: String },
 }
@@ -47,7 +50,7 @@ enum Request {
 fn parse(args: &[String]) -> Result<Request, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let (command, options) = match words.as_slice() {
-        ["flight", "run", rest @ ..] => ("flight", rest),
+        [kind @ ("flight" | "kit"), "run", rest @ ..] => (*kind, rest),
         ["status", rest @ ..] => ("status", rest),
         ["parity", rest @ ..] => ("parity", rest),
         _ => return Err("Unknown command.".into()),
@@ -57,10 +60,10 @@ fn parse(args: &[String]) -> Result<Request, String> {
     while let Some(option) = options.next() {
         // The output is always JSON. The option says so in scripts.
         if *option == "--json" { continue; }
-        if (command, *option) == ("flight", "--mcp") { mcp = true; continue; }
+        if matches!((command, *option), ("flight" | "kit", "--mcp")) { mcp = true; continue; }
         let slot = match (command, *option) {
-            ("flight", "--build") => &mut build,
-            ("flight", "--console") => &mut console,
+            ("flight" | "kit", "--build") => &mut build,
+            ("flight" | "kit", "--console") => &mut console,
             ("status" | "parity", "--run-id") => &mut run_id,
             _ => return Err(format!("Unknown option: {option}")),
         };
@@ -68,7 +71,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
         if slot.replace(value.to_string()).is_some() { return Err(format!("{option} is there twice.")); }
     }
     match command {
-        "flight" => Ok(Request::Flight {
+        "flight" | "kit" => Ok(Request::Run {
+            kit: command == "kit",
             build: build.ok_or("--build is missing.")?,
             console: console.map_or(Ok(Console::DEFAULT), |id| Console::parse(&id))?,
             mcp,
@@ -93,8 +97,9 @@ pub fn cli_main(args: Vec<String>) -> i32 {
     }
     let roots = flight_roots(&state);
     match request {
-        Request::Flight { mcp: true, .. } if !mcp_flights_allowed(&state) => answer(Err(mcp_disabled())),
-        Request::Flight { build, console, .. } => fly(active_project(&state), &build, console),
+        Request::Run { mcp: true, .. } if !mcp_flights_allowed(&state) => answer(Err(mcp_disabled())),
+        Request::Run { kit: true, build, console, .. } => run_kit(active_project(&state), &build, console),
+        Request::Run { build, console, .. } => fly(active_project(&state), &build, console),
         Request::Status { run_id } => answer(status(run_record::runs(), &roots, run_id.as_deref())),
         Request::Parity { run_id } => answer(parity(run_record::runs(), &roots, &run_id)),
     }
@@ -178,31 +183,95 @@ impl EventSink for Stderr {
     fn continue_queue(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(async {}) }
 }
 
+/// The lock for a run of the command line.
+fn lock_for_run(runs: &Runs) -> Result<Arc<RunLock>, Refusal> {
+    let lock = runs.acquire().map_err(|err| match err {
+        LockError::Busy => busy(runs.active()),
+        LockError::Unavailable(message) => refusal(INTERNAL, "start_failed", &message),
+    })?;
+    // One whose Meridian was ended still flies.
+    if memguard::process_snapshot().iter().any(|process| process.name.eq_ignore_ascii_case("virage.exe")) { return Err(busy(None)); }
+    Ok(lock)
+}
+
+fn new_runtime() -> Result<tokio::runtime::Runtime, Refusal> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|err| refusal(INTERNAL, "start_failed", &err.to_string()))
+}
+
+/// What both kinds of run print when they start.
+fn started(id: &str, slug: &str, name: &str, console: Console) -> Value {
+    json!({"schema": 1, "run_id": id, "state": "running", "build": {"slug": slug, "name": name}, "console": console.id()})
+}
+
+/// Ctrl+C ends the game too.
+async fn cancel_on_ctrl_c(runs: &Runs, id: String) {
+    while tokio::signal::ctrl_c().await.is_ok() { let _ = runs.request_cancel(&id); }
+}
+
+/// Everything before the kit starts, with the refusals of the window.
+fn prepare_kit(project: &Value, slug: &str, console: Console) -> Result<PreparedRun, String> {
+    if let Some(problem) = capture_problem(project, session_user::may_record_frames()) { return Err(problem); }
+    let mut prepared = prepare_run_for_opts(Some(slug.to_string()), false, None, Some(console))?;
+    // The window runs Build first. That can take long and change files, so here the user decides.
+    if stale_setup(&prepared, None, false).is_some() {
+        return Err(format!("{} was set up by an older kit. Press Build for it in Meridian first.", prepared.name));
+    }
+    prepared.pre_run_notes.extend(clear_old_stop(&prepared.guard_stop_root)?);
+    Ok(prepared)
+}
+
+/// Starts the Activity Kit for one build and console, prints the id of the run and stays until it ends.
+fn run_kit(project: &Value, build: &str, console: Console) -> i32 {
+    let runs = run_record::runs();
+    let prepared = find_build(&project_builds(project), build).and_then(|(slug, name)| {
+        // First the lock: the preparation writes to the kit.
+        let lock = lock_for_run(runs)?;
+        let prepared = prepare_kit(project, &slug, console).map_err(|message| refusal(REFUSED, "preflight_failed", &message))?;
+        Ok((prepared, lock, new_runtime()?, slug, name))
+    });
+    let (prepared, lock, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer(Err(refused)) };
+    runtime.block_on(async move {
+        match start_kit(Arc::new(Stderr), prepared, lock, &name) {
+            Ok((id, run)) => {
+                answer(Ok(started(&id, &slug, &name, console)));
+                tokio::spawn(cancel_on_ctrl_c(runs, id));
+                i32::from(!run.await)
+            }
+            Err(message) => answer(Err(refusal(INTERNAL, "start_failed", &message))),
+        }
+    })
+}
+
+/// Starts a prepared kit run. Returns its id and the rest of the run, which ends with true when there is a results ZIP.
+fn start_kit(sink: Arc<dyn EventSink>, mut prepared: PreparedRun, lock: Arc<RunLock>, name: &str) -> Result<(String, impl Future<Output = bool>), String> {
+    for note in &prepared.pre_run_notes { sink.send("run:log", json!({"stream": "stderr", "line": note})); }
+    let state = AppState::default();
+    let child = spawn_run_under_lock(&state.build_active, &state.job_pid, &mut prepared.command)?;
+    if let Ok(mut status) = state.job_status.lock() { *status = json!({}); }
+    let record = begin_record("kit", &prepared.target_slug, name, prepared.console);
+    let id = record.id().to_string();
+    let ctx = RunContext {
+        sink, app: None, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
+        abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active, _lock: Some(lock),
+    };
+    Ok((id, run_task_loop(ctx, child, prepared, false, Some(record))))
+}
+
 /// Starts the flight, prints its id and stays until it ends.
 fn fly(project: &Value, build: &str, console: Console) -> i32 {
     let runs = run_record::runs();
     let prepared = find_build(&project_builds(project), build).and_then(|(slug, name)| {
         // First the lock: the checks can change the driver.
-        let lock = runs.acquire().map_err(|err| match err {
-            LockError::Busy => busy(runs.active()),
-            LockError::Unavailable(message) => refusal(INTERNAL, "start_failed", &message),
-        })?;
-        // One whose Meridian was ended still flies.
-        if memguard::process_snapshot().iter().any(|process| process.name.eq_ignore_ascii_case("virage.exe")) { return Err(busy(None)); }
+        let lock = lock_for_run(runs)?;
         let flight = freecam_run::prepare_for_cli(Arc::new(Stderr), slug.clone(), lock).map_err(|message| refusal(REFUSED, "preflight_failed", &message))?;
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()
-            .map_err(|err| refusal(INTERNAL, "start_failed", &err.to_string()))?;
-        Ok((flight, runtime, slug, name))
+        Ok((flight, new_runtime()?, slug, name))
     });
     let (flight, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer(Err(refused)) };
     let begun = flight.begin(runs, console);
     let id = begun.run_id().to_string();
-    answer(Ok(json!({"schema": 1, "run_id": id, "state": "running", "build": {"slug": slug, "name": name}, "console": console.id()})));
+    answer(Ok(started(&id, &slug, &name, console)));
     let finished = runtime.block_on(async {
-        tokio::spawn(async move {
-            // Ctrl+C ends the game too.
-            while tokio::signal::ctrl_c().await.is_ok() { let _ = runs.request_cancel(&id); }
-        });
+        tokio::spawn(cancel_on_ctrl_c(runs, id));
         flight.run(runs, vec![console], Some(begun)).await
     });
     i32::from(!finished)
@@ -244,18 +313,25 @@ fn status(runs: &Runs, roots: &[PathBuf], id: Option<&str>) -> Result<Value, Ref
     answer["schema"] = json!(1);
     answer["result"] = match (&flight, &folder) {
         (Some(flight), Some(folder)) if answer["state"] != "running" => flight_result(flight, folder),
-        _ => Value::Null,
+        // A kit run keeps its result in its record.
+        _ => record.as_ref().filter(|record| id.is_some() && record["state"] != "running").map_or(Value::Null, |record| record["result"].clone()),
     };
     clean_strings(&mut answer);
     Ok(answer)
 }
 
-/// The saved log check of a flight.
+/// The saved gate receipt of a flight or a kit run.
 fn parity(runs: &Runs, roots: &[PathBuf], id: &str) -> Result<Value, Refusal> {
     let record = runs.read(id);
     if let Some(record) = &record {
-        if record["kind"] != "freecam" { return Err(refusal(REFUSED, "wrong_kind", "This is not a freecam flight.")); }
-        if record["state"] == "running" { return Err(refusal(REFUSED, "not_finished", "The flight has not ended yet.")); }
+        if record["kind"] != "freecam" && record["kind"] != "kit" { return Err(refusal(REFUSED, "wrong_kind", "This is not a freecam flight or a kit run.")); }
+        if record["state"] == "running" { return Err(refusal(REFUSED, "not_finished", "The run has not ended yet.")); }
+        if record["kind"] == "kit" {
+            let mut receipt = record["gate_receipt"].clone();
+            if !receipt.is_object() { return Err(refusal(REFUSED, "no_report", "The run left no gate receipt.")); }
+            clean_strings(&mut receipt);
+            return Ok(receipt);
+        }
     }
     let Some(folder) = flight_folder(roots, id) else {
         return Err(if record.is_some() { refusal(REFUSED, "no_report", "The flight left no results.") } else { refusal(UNKNOWN, "unknown_run", "Meridian has no such run.") });
@@ -279,13 +355,15 @@ mod tests {
 
     #[test]
     fn arguments_are_read_or_refused() {
-        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, mcp: false }));
-        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Flight { build: "larp".into(), console: Console::X, mcp: false }));
-        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, mcp: true }));
+        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Run { kit: false, build: "larp".into(), console: Console::S, mcp: false }));
+        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Run { kit: false, build: "larp".into(), console: Console::X, mcp: false }));
+        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Run { kit: false, build: "larp".into(), console: Console::S, mcp: true }));
+        assert_eq!(parse(&args("kit run --build larp --console series-x --mcp")), Ok(Request::Run { kit: true, build: "larp".into(), console: Console::X, mcp: true }));
         assert_eq!(parse(&args("status --json")), Ok(Request::Status { run_id: None }));
         assert_eq!(parse(&args("parity --run-id a --json")), Ok(Request::Parity { run_id: "a".into() }));
         for wrong in ["", "flight", "flight run", "flight run --build", "flight run --build a --build b", "flight run --build a --console ps5",
-            "parity", "status --build a", "status --run-id", "status --mcp", "flight run --build a --exe x"] {
+            "parity", "status --build a", "status --run-id", "status --mcp", "flight run --build a --exe x",
+            "kit", "kit run", "kit --build a", "build run --build a", "kit run --build a --run-id b"] {
             assert!(parse(&args(wrong)).is_err(), "{wrong}");
         }
     }
@@ -335,8 +413,18 @@ mod tests {
         record.finish("failed", r"Could not start D:\tools\virage.exe");
         assert_eq!(status(&runs, &roots, Some("a")).unwrap()["message"], "Could not start <path>");
         assert_eq!(code(parity(&runs, &roots, "a")), (5, "no_report".into()));
-        runs.begin("k", "kit", "Kit", None, "2026-12-23T10:00:00Z").finish("completed", "");
-        assert_eq!(code(parity(&runs, &roots, "k")), (5, "wrong_kind".into()));
+        runs.begin("b", "build", "Build", None, "2026-12-23T10:00:00Z").finish("completed", "");
+        assert_eq!(code(parity(&runs, &roots, "b")), (5, "wrong_kind".into()));
+
+        let kit = runs.begin("k", "kit", "Kit", Some("series-s"), "2026-12-23T10:00:00Z");
+        assert_eq!(code(parity(&runs, &roots, "k")), (5, "not_finished".into()));
+        kit.set(json!({"result": {"fps": 58.5, "zip": "k-ss.zip"}, "gate_receipt": {"overall": "HOLD", "runDir": r"D:\kit\results"}}));
+        assert_eq!(status(&runs, &roots, Some("k")).unwrap()["result"], Value::Null, "not before the end");
+        kit.finish("completed", "");
+        assert_eq!(status(&runs, &roots, Some("k")).unwrap()["result"], json!({"fps": 58.5, "zip": "k-ss.zip"}));
+        assert_eq!(parity(&runs, &roots, "k").unwrap(), json!({"overall": "HOLD", "runDir": "<path>"}));
+        runs.begin("none", "kit", "Kit", None, "2026-12-23T10:00:00Z").finish("failed", "");
+        assert_eq!(code(parity(&runs, &roots, "none")), (5, "no_report".into()));
         drop(lock);
 
         // A flight without a record.
@@ -350,5 +438,51 @@ mod tests {
             (&json!("completed"), &json!(60.0), &json!("ok"), &json!(true)));
         assert_eq!(parity(&runs, &roots, "old").unwrap()["parity"], json!({"status": "PASS", "detail": "<path>"}));
         assert_eq!(code(parity(&runs, &roots, "../freecam/old")), (4, "unknown_run".into()));
+    }
+
+    /// A stand-in for the kit: a PowerShell command in place of Start-Bench.ps1.
+    fn stand_in(script: &str, root: &Path) -> PreparedRun {
+        let mut command = tokio::process::Command::new("powershell");
+        command.args(["-NoProfile", "-Command", script]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        PreparedRun {
+            command, item_id: None, name: "Game".into(), kit_label: String::new(), pass_sequence: None, disk_guard_gb: 0.0, guard_roots: Vec::new(),
+            guard_stop_root: root.to_path_buf(), reset_paths: Vec::new(), configured_heap_mb: None, target_slug: "game".into(), console: Some(Console::S),
+            pre_run_notes: Vec::new(), game_names: Vec::new(),
+        }
+    }
+
+    fn context() -> RunContext {
+        let state = AppState::default();
+        *state.job_status.lock().unwrap() = json!({});
+        RunContext {
+            sink: Arc::new(Stderr), app: None, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
+            abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active, _lock: None,
+        }
+    }
+
+    #[test]
+    fn a_kit_run_without_a_window_reports_and_can_be_cancelled() {
+        let dir = build_repairs::ScratchFolder::new("cli-kit").unwrap();
+        let runs = Runs::new(dir.0.join("runs"));
+        let _lock = runs.acquire().unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut kit = stand_in("'game-ss : pid 1'; 'fps=61.5'; 'FAIRBENCH_ZIP=D:\\zips\\game-ss.zip'; exit 3", &dir.0);
+            let (ctx, record) = (context(), runs.begin("k", "kit", "Game", Some("series-s"), "2026-12-25T10:00:00Z"));
+            let mut child = kit.command.spawn().unwrap();
+            let finished = monitor_child(&ctx, &mut child, &kit, &record).await;
+            assert_eq!((finished.exit_code, finished.zip_marker.as_deref()), (3, Some("D:\\zips\\game-ss.zip")));
+            note_progress(&record, &ctx.job_status);
+            let now = status(&runs, &[], None).unwrap();
+            assert_eq!((&now["kind"], &now["phase"], &now["scene"], &now["live_fps"]), (&json!("kit"), &json!("measured"), &json!("game-ss"), &json!(61.5)));
+
+            // Abort in the window asks through the cancel file.
+            let mut kit = stand_in("Start-Sleep 60", &dir.0);
+            let (ctx, record) = (context(), runs.begin("c", "kit", "Game", Some("series-s"), "2026-12-25T10:00:00Z"));
+            let mut child = kit.command.spawn().unwrap();
+            runs.request_cancel("c").unwrap();
+            let start = Instant::now();
+            monitor_child(&ctx, &mut child, &kit, &record).await;
+            assert!(start.elapsed() < Duration::from_secs(30) && *ctx.abort_flag.lock().unwrap());
+        });
     }
 }

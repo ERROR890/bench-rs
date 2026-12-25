@@ -41,7 +41,7 @@ pub(crate) fn lock_for_app() -> Result<Option<Arc<RunLock>>, String> {
     match runs().acquire() {
         Ok(lock) => Ok(Some(lock)),
         Err(LockError::Unavailable(_)) => Ok(None),
-        Err(LockError::Busy) => Err("A run outside this Meridian window is active. Wait for it to finish. Abort can stop it if it is a freecam flight.".to_string()),
+        Err(LockError::Busy) => Err("A run outside this Meridian window is active. Wait for it to finish. Abort can stop it unless it is a build.".to_string()),
     }
 }
 
