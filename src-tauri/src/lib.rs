@@ -186,15 +186,61 @@ fn default_extra_vars(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
             ("--cta-gradient", "linear-gradient(135deg, var(--accent-2), var(--accent))"),
             ("--cta-text", "#FFFFFF"),
         ]),
-        "amber-vibe" => Some(vec![
-            ("--accent-bright", "#FFA873"),
-            ("--accent-2", "#FF2E93"),
-            ("--accent-3", "#00D4FF"),
-            ("--cta-gradient", "linear-gradient(135deg, var(--accent-2), var(--accent))"),
-            ("--cta-text", "#FFFFFF"),
-        ]),
         _ => None,
     }
+}
+
+/// The light themes. `"mode": "light"` turns on the light rules in styles.css; any theme file can use it.
+fn light_theme_seeds() -> [(&'static str, Value); 2] {
+    [
+        ("orchid.json", json!({
+            "id": "orchid",
+            "name": "Orchid",
+            "author": "Meridian",
+            "mode": "light",
+            "vars": {
+                "--bg-base": "#DDD1E0",
+                "--bg-panel": "#EFE7F1",
+                "--bg-sidebar": "#E8DDEB",
+                "--border-subtle": "#CBB8D0",
+                "--text": "#2C1F33",
+                "--muted": "#5E4B66",
+                "--dim": "#6C5975",
+                "--accent": "#A1328A",
+                "--accent-soft": "rgba(161, 50, 138, 0.15)",
+                "--accent-bright": "#84266F",
+                "--accent-2": "#7C4DBC",
+                "--accent-3": "#C2559F",
+                "--cta-text": "#FFFFFF"
+            }
+        })),
+        ("seafoam.json", json!({
+            "id": "seafoam",
+            "name": "Seafoam",
+            "author": "Meridian",
+            "mode": "light",
+            "vars": {
+                "--bg-base": "#C9DDDD",
+                "--bg-panel": "#E3EFEE",
+                "--bg-sidebar": "#D8E8E7",
+                "--border-subtle": "#AECACA",
+                "--text": "#14292C",
+                "--muted": "#3F5A5F",
+                "--dim": "#4C686D",
+                "--accent": "#0A6F78",
+                "--accent-soft": "rgba(10, 111, 120, 0.15)",
+                "--accent-bright": "#07575F",
+                "--accent-2": "#2B7FA8",
+                "--accent-3": "#2E9A80",
+                "--cta-text": "#FFFFFF"
+            }
+        })),
+    ]
+}
+
+fn write_theme(path: &Path, theme: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(theme).map_err(|e| e.to_string())?;
+    fs::write(path, text + "\n").map_err(|e| e.to_string())
 }
 
 fn seed_theme_files(dir: &Path) -> Result<(), String> {
@@ -202,13 +248,18 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
     let has_json = fs::read_dir(dir).map_err(|e| e.to_string())?
         .flatten()
         .any(|entry| entry.path().extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("json")).unwrap_or(false));
+    // Folders from before the light themes get them too. A file that is there stays as it is.
+    for (filename, theme) in light_theme_seeds() {
+        let path = dir.join(filename);
+        if !path.exists() { write_theme(&path, &theme)?; }
+    }
     if has_json {
         return Ok(());
     }
-    let seeds: [(&str, Value); 3] = [
+    let seeds: [(&str, Value); 2] = [
         ("nova-blue.json", json!({
             "id": "nova-blue",
-            "name": "Nova Blue",
+            "name": "Dora",
             "author": "Meridian",
             "vars": {
                 "--bg-base": "#040B18",
@@ -228,7 +279,7 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
         })),
         ("blue-pink.json", json!({
             "id": "blue-pink",
-            "name": "Blue Pink",
+            "name": "Luna",
             "author": "Meridian",
             "vars": {
                 "--bg-base": "#0D061B",
@@ -246,36 +297,22 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
                 "--cta-text": "#FFFFFF"
             }
         })),
-        ("amber-vibe.json", json!({
-            "id": "amber-vibe",
-            "name": "Amber Vibe",
-            "author": "Meridian",
-            "vars": {
-                "--bg-base": "#160814",
-                "--bg-panel": "rgba(10, 14, 24, 0.58)",
-                "--bg-sidebar": "rgba(8, 11, 20, 0.65)",
-                "--border-subtle": "rgba(255, 138, 76, 0.14)",
-                "--accent": "#FF8A4C",
-                "--accent-soft": "rgba(255, 138, 76, 0.16)",
-                "--glow-1": "rgba(255, 138, 76, 0.22)",
-                "--glow-2": "rgba(255, 46, 147, 0.20)",
-                "--accent-bright": "#FFA873",
-                "--accent-2": "#FF2E93",
-                "--accent-3": "#00D4FF",
-                "--cta-gradient": "linear-gradient(135deg, var(--accent-2), var(--accent))",
-                "--cta-text": "#FFFFFF"
-            }
-        })),
     ];
     for (filename, value) in seeds {
-        let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
-        fs::write(dir.join(filename), text + "\n").map_err(|e| e.to_string())?;
+        write_theme(&dir.join(filename), &value)?;
     }
     Ok(())
 }
 
+/// The orange theme of older versions. Its file stays in the folder, but the app does not list it.
+const RETIRED_THEME: &str = "amber-vibe";
+
+/// The themes in the folder next to the app. Theme files from older versions show the names of today.
 fn load_themes() -> Vec<Value> {
-    let dir = themes_dir();
+    load_themes_from(themes_dir())
+}
+
+fn load_themes_from(dir: PathBuf) -> Vec<Value> {
     let _ = seed_theme_files(&dir);
     let mut themes: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -292,7 +329,12 @@ fn load_themes() -> Vec<Value> {
             if id.is_empty() || name.is_empty() || !data.get("vars").map(|v| v.is_object()).unwrap_or(false) {
                 continue;
             }
-            if !seen_ids.insert(id.clone()) { continue; }
+            if id == RETIRED_THEME || !seen_ids.insert(id.clone()) { continue; }
+            let name = match (id.as_str(), name.as_str()) {
+                ("nova-blue", "Nova Blue") => "Dora".to_string(),
+                ("blue-pink", "Blue Pink") => "Luna".to_string(),
+                _ => name,
+            };
             let author = data.get("author").and_then(|v| v.as_str()).unwrap_or("Custom").to_string();
             if let Some(extras) = default_extra_vars(&id) {
                 if let Some(vars) = data.get_mut("vars").and_then(|v| v.as_object_mut()) {
@@ -324,7 +366,7 @@ fn load_themes() -> Vec<Value> {
         }
     }
     let order = |id: &str| -> usize {
-        match id { "nova-blue" => 0, "blue-pink" => 1, "amber-vibe" => 2, _ => 3 }
+        match id { "nova-blue" => 0, "blue-pink" => 1, "orchid" => 2, "seafoam" => 3, _ => 4 }
     };
     themes.sort_by(|a, b| {
         let ai = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -335,7 +377,8 @@ fn load_themes() -> Vec<Value> {
 }
 
 fn resolve_theme_id(value: &str, themes: &[Value]) -> String {
-    let needle = value.trim();
+    // Settings from older versions can hold the old name of a theme.
+    let needle = match value.trim() { "Nova Blue" => "nova-blue", "Blue Pink" => "blue-pink", other => other };
     for theme in themes {
         if theme.get("id").and_then(|v| v.as_str()) == Some(needle) {
             return needle.to_string();
@@ -681,7 +724,7 @@ fn read_state_from(path: &Path) -> Value {
             "local_builds": [],
             "build_registry": {}
         }],
-        "theme": "Nova Blue",
+        "theme": "nova-blue",
         QUEUE_ON_FREECAM: true
     });
     if let Some(message) = load_error { state[LOAD_ERROR] = json!(message); }
@@ -3455,7 +3498,7 @@ fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<V
         for (key, value) in obj {
             match key.as_str() {
                 "theme" => {
-                    let val = value.as_str().unwrap_or("Nova Blue");
+                    let val = value.as_str().unwrap_or("nova-blue");
                     let themes = load_themes();
                     theme_update = Some(resolve_theme_id(val, &themes));
                 }
@@ -6728,15 +6771,15 @@ fn preview_driver(window: tauri::WebviewWindow, dir: PathBuf) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
         let steps = [
-            ("benchmarks", "Nova Blue", "01_benchmarks.png"),
-            ("queue", "Nova Blue", "02_queue.png"),
-            ("results", "Nova Blue", "03_results.png"),
-            ("gates", "Nova Blue", "04_gates_logs.png"),
-            ("settings", "Nova Blue", "06_settings.png"),
-            ("benchmarks", "Blue Pink", "07_benchmarks_blue_pink.png"),
-            ("benchmarks", "Amber Vibe", "08_benchmarks_amber_vibe.png"),
-            ("results", "Blue Pink", "09_results_blue_pink.png"),
-            ("results", "Amber Vibe", "10_results_amber_vibe.png"),
+            ("benchmarks", "nova-blue", "01_benchmarks.png"),
+            ("queue", "nova-blue", "02_queue.png"),
+            ("results", "nova-blue", "03_results.png"),
+            ("gates", "nova-blue", "04_gates_logs.png"),
+            ("settings", "nova-blue", "06_settings.png"),
+            ("benchmarks", "blue-pink", "07_benchmarks_luna.png"),
+            ("benchmarks", "orchid", "08_benchmarks_orchid.png"),
+            ("results", "blue-pink", "09_results_luna.png"),
+            ("results", "seafoam", "10_results_seafoam.png"),
         ];
         for (view, theme, filename) in steps {
             let js = format!(
@@ -6846,6 +6889,44 @@ mod tests {
             writer.write_all(text.as_bytes()).expect("write zip entry");
         }
         writer.finish().expect("finish test zip");
+    }
+
+    #[test]
+    fn theme_folders_get_the_light_themes_and_keep_edited_files() {
+        let dir = std::env::temp_dir().join(format!("meridian-theme-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let files = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        seed_theme_files(&dir).unwrap();
+        assert_eq!(files(&dir), ["blue-pink.json", "nova-blue.json", "orchid.json", "seafoam.json"]);
+
+        // A folder from an older version, with one light theme the user changed.
+        for name in ["blue-pink.json", "orchid.json"] { fs::remove_file(dir.join(name)).unwrap(); }
+        fs::write(dir.join("seafoam.json"), "mine").unwrap();
+        seed_theme_files(&dir).unwrap();
+        assert_eq!(files(&dir), ["nova-blue.json", "orchid.json", "seafoam.json"]);
+        assert_eq!(fs::read_to_string(dir.join("seafoam.json")).unwrap(), "mine");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_theme_folders_show_four_themes_with_their_new_names() {
+        let dir = std::env::temp_dir().join(format!("meridian-theme-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (id, name) in [("nova-blue", "Nova Blue"), ("blue-pink", "Blue Pink"), ("amber-vibe", "Amber Vibe"), ("mine", "Mine")] {
+            fs::write(dir.join(format!("{id}.json")), json!({"id": id, "name": name, "vars": {}}).to_string()).unwrap();
+        }
+        let themes = load_themes_from(dir.clone());
+        let names: Vec<&str> = themes.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, ["Dora", "Luna", "Orchid", "Seafoam", "Mine"]);
+        assert_eq!(resolve_theme_id("Blue Pink", &themes), "blue-pink");
+        assert_eq!(resolve_theme_id("Luna", &themes), "blue-pink");
+        assert_eq!(resolve_theme_id("amber-vibe", &themes), "nova-blue");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

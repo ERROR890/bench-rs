@@ -254,18 +254,19 @@
       : themes.find((t) => t.id === themeOrName || t.name === themeOrName);
     appliedThemeVars.forEach((key) => document.documentElement.style.removeProperty(key));
     appliedThemeVars = [];
+    document.documentElement.dataset.mode = selected && selected.mode === "light" ? "light" : "dark";
     if (selected && selected.vars && typeof selected.vars === "object") {
       Object.entries(selected.vars).forEach(([key, value]) => {
         if (!/^--[A-Za-z0-9_-]+$/.test(key)) return;
         document.documentElement.style.setProperty(key, String(value));
         appliedThemeVars.push(key);
       });
-      document.body.dataset.theme = selected.name || selected.id || "Nova Blue";
+      document.body.dataset.theme = selected.name || selected.id || "Dora";
       document.body.dataset.themeId = selected.id || "";
       applyBackgroundAppearance(selected);
       return;
     }
-    const fallback = typeof themeOrName === "string" ? themeOrName : "Nova Blue";
+    const fallback = typeof themeOrName === "string" ? themeOrName : "Dora";
     document.body.dataset.theme = fallback;
     document.body.dataset.themeId = fallback.toLowerCase().replace(/\s+/g, "-");
     applyBackgroundAppearance(null);
@@ -667,7 +668,7 @@
     updateNav();
     updateTopbar();
     if (!state) return;
-    applyTheme(state.settings?.theme || (state.themes && state.themes[0] && state.themes[0].id) || "Nova Blue");
+    applyTheme(state.settings?.theme || (state.themes && state.themes[0] && state.themes[0].id) || "Dora");
     const project = state.project || {};
     const kitOptions = kitOptionsFor(project);
     const selectedKit = project.testKit || kitOptions[0];
@@ -2602,7 +2603,7 @@
       <div class="setting-row">
         <div class="label-col"><div class="label">${esc(f.label)}</div><div class="desc">${esc(f.desc)}</div></div>
         <input class="setting-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}"
-               style="width:46%;min-width:180px;background:rgba(9,13,22,.62);border:1px solid var(--border);border-radius:var(--radius-ctrl);padding:8px 10px;font-family:var(--mono);font-size:11px;outline:none;" />
+               style="width:46%;min-width:180px;background:var(--field,rgba(9,13,22,.62));border:1px solid var(--border);border-radius:var(--radius-ctrl);padding:8px 10px;font-family:var(--mono);font-size:11px;outline:none;" />
       </div>`).join("");
     return `<div class="view">
       <div class="settings-grid">
@@ -2623,9 +2624,9 @@
             ${selectHtml("settingsTheme",
               (state.themes && state.themes.length
                 ? state.themes
-                : (s.themeOptions || ["Nova Blue", "Blue Pink", "Amber Vibe"]).map((name) => ({ id: name, name }))
+                : (s.themeOptions || ["Dora", "Luna", "Orchid", "Seafoam"]).map((name) => ({ id: name, name }))
               ).map((t) => ({ value: t.id, label: t.name })),
-              s.theme || "Nova Blue")}
+              s.theme || "Dora")}
           </div>
           <div class="setting-row">
             <div class="label-col"><div class="label">Background Image</div></div>
@@ -2989,7 +2990,7 @@
   window.addEventListener("pywebviewready", initState);
 
   document.addEventListener("DOMContentLoaded", () => {
-    applyTheme("Nova Blue");
+    applyTheme("Dora");
     wireStatic();
     if (isTauri()) {
       initState();

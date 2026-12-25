@@ -78,11 +78,6 @@ button, select, textarea, input { font: inherit; color: inherit; }
   width: 680px; height: 640px; right: 10%; top: 22%;
   background: none;
 }
-body[data-theme="Blue Pink"] .ambient-b { right: -220px; top: -200px; bottom: auto; }
-body[data-theme="Blue Pink"] .ambient-c { right: 18%; top: 28%; }
-body[data-theme="Amber Vibe"] .ambient-a { left: auto; right: -180px; top: -240px; }
-body[data-theme="Amber Vibe"] .ambient-b { right: auto; left: -240px; bottom: -260px; }
-body[data-theme="Amber Vibe"] .ambient-c { right: auto; left: -280px; top: 24%; }
 
 .app-shell {
   position: relative;
@@ -643,9 +638,6 @@ input[type="range"] {
   width: 170px;
   cursor: pointer;
 }
-
-body[data-theme="Amber Vibe"] .topbar h1,
-body[data-theme="Amber Vibe"] .topbar .subtitle { text-shadow: 0 1px 10px rgba(0, 0, 0, .65); }
 
 /* Contrast hardening over bright wallpapers */
 #abortRun {
@@ -1333,3 +1325,68 @@ html, body { background-color: #070a0f !important; }
   .run-row-head { grid-template-columns: minmax(0, 1fr) 150px 52px 52px 12px; }
   .run-cell-date { display: none; }
 }
+
+/* Light themes ("mode": "light" in the theme file). The rules above are written for dark ones. */
+:root[data-mode="light"] {
+  color-scheme: light;
+  --field: color-mix(in srgb, var(--bg-panel) 55%, white);
+  --glass-strong: var(--bg-panel);
+  --surface: color-mix(in srgb, var(--text) 5%, transparent);
+  --surface-hover: color-mix(in srgb, var(--text) 9%, transparent);
+  --border-soft: color-mix(in srgb, var(--text) 13%, transparent);
+  --green: #14692F;
+  --amber: #7D4A00;
+  --red: #AB1F29;
+  --info: #0B5F86;
+  --violet: #6236B0;
+  scrollbar-color: color-mix(in srgb, var(--text) 28%, transparent) transparent;
+}
+:root[data-mode="light"] * { scrollbar-color: inherit; }
+:root[data-mode="light"], :root[data-mode="light"] body { background-color: var(--bg-base) !important; }
+:root[data-mode="light"] :is(.glass-panel, .glass-card, .topbar, .benchmarks-view .status-strip, .hardware-card) {
+  background-color: var(--bg-panel) !important;
+  border-color: var(--border-subtle) !important;
+}
+:root[data-mode="light"] .sidebar { background-color: var(--bg-sidebar) !important; }
+:root[data-mode="light"] .sidebar .glass-inset { border-color: var(--border-soft); }
+:root[data-mode="light"] :is(.console-card, .live-console, .queue-empty) { background-color: var(--field) !important; }
+:root[data-mode="light"] .queue-empty { border-color: var(--border-subtle); }
+:root[data-mode="light"] .live-console { color: var(--text); }
+:root[data-mode="light"] .nav-item:hover:not(.active) { background-color: var(--surface-hover) !important; border-color: var(--border-subtle) !important; }
+:root[data-mode="light"] :is(.select-wrap select, .setting-input, .modal textarea, .freecam-tool input) { background-color: var(--field); border-color: var(--border-subtle); }
+:root[data-mode="light"] :is(.select-wrap select, .setting-input, .modal textarea, .freecam-tool input):is(:hover, :focus) { border-color: var(--accent); }
+:root[data-mode="light"] .select-wrap select option { background: var(--field); }
+:root[data-mode="light"] .btn { background-color: var(--field) !important; border-color: var(--border-subtle) !important; }
+:root[data-mode="light"] .btn:hover:not(:disabled) { background-color: var(--bg-base) !important; border-color: var(--dim) !important; }
+:root[data-mode="light"] :is(.btn-primary, #runSelectedBuild) { background-color: var(--accent) !important; border-color: var(--accent) !important; color: var(--cta-text) !important; }
+:root[data-mode="light"] :is(.btn-primary, #runSelectedBuild):hover:not(:disabled) { background-color: var(--accent-bright) !important; border-color: var(--accent-bright) !important; }
+:root[data-mode="light"] :is(.btn-danger, #abortRun) {
+  background-color: color-mix(in srgb, var(--red) 12%, var(--bg-panel)) !important;
+  border-color: color-mix(in srgb, var(--red) 45%, transparent) !important;
+  color: var(--red) !important;
+}
+:root[data-mode="light"] :is(.btn-danger, #abortRun):hover:not(:disabled) { background-color: color-mix(in srgb, var(--red) 22%, var(--bg-panel)) !important; }
+:root[data-mode="light"] .btn-ghost { background-color: transparent !important; border-color: transparent !important; }
+:root[data-mode="light"] .btn-ghost:hover:not(:disabled) { background-color: var(--surface-hover) !important; }
+:root[data-mode="light"] :is(.table-wrap, thead th, .toolbar, .recent-stat, .gate-card, .stat, .info-cell, .pass-row, .build-count, .ref-pill, .fps-track) { background-color: var(--surface); }
+:root[data-mode="light"] .benchmarks-view .toolbar { background-color: transparent; }
+:root[data-mode="light"] :is(tbody td, .kv, .setting-row) { border-bottom-color: var(--border-soft); }
+:root[data-mode="light"] tbody tr:not(.selected):hover td { background-color: var(--surface); }
+:root[data-mode="light"] :is(.ref-pill, .status-label) { color: var(--muted); }
+:root[data-mode="light"] .status-label[title^="Why blocked"] { color: var(--red); }
+:root[data-mode="light"] :is(.tab-btn.active, .pill.cyan, .pill.platform) { color: var(--accent-bright); }
+:root[data-mode="light"] :is(.row-run, .row-action):hover { color: var(--text); }
+:root[data-mode="light"] :is(.sub-heading, .build-status.local) { color: var(--violet); }
+:root[data-mode="light"] .status-dot.local { background: var(--violet); }
+:root[data-mode="light"] :is(.pill.manual, .gate-card.manual .gate-status, .hash-line.manual-note, .gate-note) { color: var(--info); }
+:root[data-mode="light"] .gate-dot.manual { background: var(--info); }
+:root[data-mode="light"] :is(.pill.watchdog, .heap-retry-pill, .row-repair) { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, transparent); }
+:root[data-mode="light"] .pill.noframes { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 45%, transparent); }
+:root[data-mode="light"] .pill.cancelled { color: var(--muted); }
+:root[data-mode="light"] .inline-notice {
+  background: color-mix(in srgb, #F59E0B 20%, var(--bg-panel));
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  color: #5C3600;
+}
+:root[data-mode="light"] .modal-backdrop { background: color-mix(in srgb, var(--text) 38%, transparent); }
+:root[data-mode="light"] :is(.toast, .run-card, .results-bar) { background-color: var(--field) !important; box-shadow: 0 8px 24px color-mix(in srgb, var(--text) 22%, transparent) !important; }
