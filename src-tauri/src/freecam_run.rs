@@ -617,6 +617,7 @@ pub(crate) async fn start_recorder(app: AppHandle, state: State<'_, AppState>, s
     let prepared = tokio::task::spawn_blocking(move || {
         let stamp: String = memguard::utc_now_rfc3339().chars().filter(|c| c.is_ascii_digit()).collect();
         let project = active_project(&read_state()).clone();
+        if !session_user::may_record_frames() { return Err(NO_CAPTURE_RIGHT.into()); }
         let recorder = runner::Runner::to_record(&project, std::env::current_exe().ok().as_deref(), format!("route-{stamp}"))?;
         fs::create_dir_all(routes::own_folder(&project)).map_err(|err| format!("Could not create the folder for routes: {}", err))?;
         prepare(Arc::new(app), parts_for_prepare, slug, fps_cap, true, None, false, None, None, Some(Arc::new(recorder)))
@@ -781,6 +782,8 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
     let backend: Arc<dyn FlightBackend> = match backend {
         Some(backend) => backend,
         None => {
+            // The runner would refuse too, but it cannot name the button that helps.
+            if !session_user::may_record_frames() { return Err(NO_CAPTURE_RIGHT.into()); }
             let runner = runner::Runner::to_fly(project, program.as_deref(), route.as_deref())?;
             log(&*sink, "stdout", format!("Freecam: {}.", runner.what_flies()));
             Arc::new(runner)

@@ -3503,12 +3503,15 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
     (!is_2x).then(|| format!("{} is not Intel PresentMon 2. {}", display_path(file), fix))
 }
 
+/// Neither administrator rights nor the group that may record. The page finds its button by "Allow without admin".
+pub(crate) const NO_CAPTURE_RIGHT: &str = "Meridian cannot record frame times without administrator rights. Close Meridian, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.";
+
 /// Why no frame times could be recorded now. Checked before a run, so it does not fail minutes later without frames.
 #[cfg(windows)]
 fn capture_problem(project: &Value, may_record_frames: bool) -> Option<String> {
     if allow_no_etw(project) { return None; }
     if !may_record_frames {
-        return Some("Meridian cannot record frame times without administrator rights. Close Meridian, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.".to_string());
+        return Some(NO_CAPTURE_RIGHT.to_string());
     }
     presentmon_problem(project)
 }
