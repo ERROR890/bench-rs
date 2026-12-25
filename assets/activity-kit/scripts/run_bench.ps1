@@ -51,6 +51,10 @@ function Reset-BenchAttemptState {
     $script:failFast = $false
     $script:compileRetries = 0
     $script:oom = $null
+    # The results folder is used again for the same build: an old "ran out of memory" must not stand in for this run.
+    Get-ChildItem -LiteralPath $out -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'OUT-OF-MEMORY.json' -or $_.Name -like '*.OOM-KILL.txt' } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 }
 function Pre {
     if ($Preload -and -not $script:oom) {

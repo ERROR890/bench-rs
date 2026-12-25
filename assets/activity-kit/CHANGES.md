@@ -1,5 +1,11 @@
 # What changed
 
+## 26 Dec 2026: a good rerun is no longer reported as out of memory
+
+- When the memory watchdog had stopped a run, `OUT-OF-MEMORY.json` and `*.OOM-KILL.txt` stayed in the results folder. A
+  later run of the same build that finished was packed with them and shown as stopped by the watchdog. Both kits now
+  remove these files when a run starts. The frame rates were never affected.
+
 ## 25 Dec 2026: builds added by hand start again
 
 - `queue.txt` now has the name of the program that runs (`larp`), not the build's own name (`larp-6a9850`). Before, the

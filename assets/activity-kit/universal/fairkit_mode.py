@@ -1590,6 +1590,9 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
                    launch=None, builds_dir: str = "", build: str = ""):
     run_dir = results_root / name
     run_dir.mkdir(parents=True, exist_ok=True)
+    # The results folder is used again for the same build: an old "ran out of memory" must not stand in for this run.
+    for stale in (run_dir / "OUT-OF-MEMORY.json", *run_dir.glob("*.OOM-KILL.txt")):
+        remove_path_retry(stale)
     code = (code or "").strip().upper()
     log_path = results_root / f"{name}.log"
     started_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
