@@ -57,6 +57,13 @@ jobs:
           .venv/bin/pip install --quiet -r assets/activity-kit/universal/requirements.txt
           .venv/bin/python tools/test_universal_kit.py
 
+  linux-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: meridian-audit on Linux
+        run: cargo test --locked --manifest-path audit/Cargo.toml
+
   test:
     runs-on: windows-latest
     steps:

@@ -75,6 +75,8 @@ meridian-audit --freecam <freecam.json> --run <run.json> --frames <frames.csv>
 meridian-audit --receipt <gate_receipt.json> --fair <fair.json>
 ```
 
+On Linux, build the verifier alone (it needs neither Tauri nor a web view): `cargo build --release --locked --manifest-path audit/Cargo.toml`. The app itself does not run on Linux yet. For test runs of the Activity Kit through Proton, see `assets/activity-kit/docs/LINUX.md`.
+
 `--frames` defaults to a sibling `frames.csv` when omitted. G1, G2 and G4 are reported as `HOLD` (`not checked by offline receipt verifier`); the verifier never treats unchecked gates as `PASS`. G6 is also `HOLD` when the resolution, upscaler, frame generation or rendering GPU is not recorded.
 
 An Activity Kit run is judged by the parity rules of the app: `PASS`, `HOLD` or `REJECT`, whatever `overall` its receipt holds. `--frames` does not go with it.

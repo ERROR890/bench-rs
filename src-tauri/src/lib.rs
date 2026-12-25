@@ -14,6 +14,7 @@ mod audit;
 mod build_files;
 mod build_repairs;
 mod cli;
+mod console;
 mod family;
 mod flight_backend;
 mod freecam;
@@ -39,6 +40,7 @@ mod updater;
 
 pub use cli::cli_main;
 pub use integrity::audit_cli_main;
+use console::PRESENTMON_SHA256;
 use run_record::{RunLock, RunRecord, Runs};
 
 #[derive(Default)]
@@ -3344,9 +3346,6 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
         "version": env!("CARGO_PKG_VERSION"),
     })
 }
-
-/// SHA-256 of the Intel PresentMon 2.6.1 that the kit bundles and checks for.
-const PRESENTMON_SHA256: &str = "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a";
 
 /// Why the active kit could not record frame times, or None. Every run copies the bundled kit over the
 /// installed one, so the bundled PresentMon counts when there is one.
@@ -7001,6 +7000,12 @@ mod tests {
         assert!(!focus.contains("return True\n"), "focus_game must not end in an unchecked yes");
         assert!(source.contains("math.inf if entry.get(\"fair_kit_root\") else 5.0"));
         assert!(source.contains("import linux_run"));
+    }
+
+    #[test]
+    fn the_linux_verifier_has_the_version_of_the_app() {
+        let version = format!("\nname = \"meridian-audit\"\nversion = \"{}\"\n", env!("CARGO_PKG_VERSION"));
+        assert!(include_str!("../../audit/Cargo.toml").replace("\r\n", "\n").contains(&version), "audit/Cargo.toml needs {version}");
     }
 
     #[test]

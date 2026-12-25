@@ -1,4 +1,5 @@
 /target/
+/audit/target/
 /artifacts/
 .orch/
 logs/

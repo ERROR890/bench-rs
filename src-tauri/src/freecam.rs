@@ -14,12 +14,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub const TRACK: &str = "virage-reference";
+pub use crate::console::{Console, REFERENCE_TRACK_SHA256, TRACK};
+
 pub const ZONES: usize = 6;
-/// SHA-256 of the composite reference track; a different digest means the
-/// numbers are not comparable with reference flights.
-pub const REFERENCE_TRACK_SHA256: &str =
-    "2bac4a4037b3751c0e63d00b4e2539532c882459bea67dd40f024c6a37cb428c";
 
 const STARTUP_TIMEOUT_SECS: u32 = 2400;
 const TITLE_ID: &str = "7952987A";
@@ -116,53 +113,6 @@ const KEY_ALIASES: [(&str, &str); 21] = [
     ("weapon_texture_limit", "weapon_max_texture_quality"),
     ("texture_level_bias", "manual_mip_bias"),
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Console {
-    S,
-    X,
-}
-
-impl Console {
-    /// What a run from the queue flies with. The Freecam page starts with the same one.
-    pub const DEFAULT: Console = Console::S;
-
-    pub fn parse(text: &str) -> Result<Console, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "series-s" | "series_s" | "series s" | "s" => Ok(Console::S),
-            "series-x" | "series_x" | "series x" | "x" => Ok(Console::X),
-            _ => Err(format!("Unknown console profile '{text}'. Use series-s or series-x.")),
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            Console::S => "Series S",
-            Console::X => "Series X",
-        }
-    }
-
-    pub fn resolution(&self) -> &'static str {
-        match self {
-            Console::S => "1920x1080",
-            Console::X => "3840x2160",
-        }
-    }
-
-    pub fn id(&self) -> &'static str {
-        match self {
-            Console::S => "series-s",
-            Console::X => "series-x",
-        }
-    }
-
-    fn device(&self) -> &'static str {
-        match self {
-            Console::S => "series_s",
-            Console::X => "series_x",
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tool {
