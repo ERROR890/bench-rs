@@ -379,13 +379,18 @@ def send_input_event(backend: str, controller, event: dict):
 
 def take_screenshot(path: Path) -> bool:
     if sys.platform.startswith("linux") and \
-            (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland") and \
-            shutil.which("grim"):
-        try:
-            subprocess.run(["grim", str(path)], check=True, timeout=10, capture_output=True)
-            return True
-        except (OSError, subprocess.SubprocessError):
-            pass
+            (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland"):
+        for command in (["grim"], ["spectacle", "-b", "-n", "-f", "-o"], ["gnome-screenshot", "-f"]):
+            if not shutil.which(command[0]):
+                continue
+            try:
+                subprocess.run([*command, str(path)], check=True, timeout=10, capture_output=True)
+                if path.is_file():
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+        # mss reads the X11 screen, which is only black on Wayland: no picture is better than a black one.
+        return False
     if mss is None:
         return False
     try:
@@ -594,6 +599,8 @@ def main() -> int:
                         help="fairkit queue mode: optionally a queue.txt path (default: discover queue.txt)")
     parser.add_argument("--force", action="store_true",
                         help="queue mode: ignore results/done.txt and rerun completed builds")
+    parser.add_argument("--check", action="store_true",
+                        help="Linux queue mode: check Proton, MangoHud, the game and the builds, and start nothing")
     args = parser.parse_args()
     config_path = Path(args.config).resolve()
     config = json.loads(config_path.read_text(encoding="utf-8-sig"))
@@ -601,8 +608,8 @@ def main() -> int:
         parser.error("--queue requires a fairkit output_profile config")
     if str(config.get("output_profile", "universal")).lower() == "fairkit":
         from fairkit_mode import run_queue, run_suite
-        if args.queue is not None or config.get("queue") or config.get("queue_file"):
-            return run_queue(config, config_path, args.code, args.only, args.queue, args.force)
+        if args.queue is not None or args.check or config.get("queue") or config.get("queue_file"):
+            return run_queue(config, config_path, args.code, args.only, args.queue, args.force, args.check)
         return run_suite(config, config_path, args.code, args.only)
     root = config_path.parent
     results_root = (root / config.get("results_dir", "results")).resolve()

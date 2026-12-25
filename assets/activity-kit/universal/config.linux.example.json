@@ -1,0 +1,20 @@
+{
+  "output_profile": "fairkit",
+  "results_dir": "results",
+  "zips_dir": "zips",
+  "fair_test": true,
+  "memory_interval_seconds": 5,
+  "zip_limit_mb": 20,
+  "queue_file": "",
+  "queue_resume": true,
+  "stand_in_pad": true,
+  "linux": {
+    "game_exe": "/path/to/your/game/game_scarlett_master.exe",
+    "builds_dir": "/path/to/the/builds/folder",
+    "proton": "",
+    "steam_dir": "",
+    "mangohud": true,
+    "consoles": ["series-s", "series-x"],
+    "environment": {}
+  }
+}

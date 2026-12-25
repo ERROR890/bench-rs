@@ -127,6 +127,13 @@ function Write-FairCheck([string]$Out, [string]$Console, $Restores, [bool]$OwnSe
     $expect = [ordered]@{}
     foreach ($l in Get-Content (Join-Path $FairDir "profiles\$Console.expect")) { $k, $v = $l -split '=', 2; if ($k) { $expect[$k] = $v } }
     $findings = [System.Collections.Generic.List[object]]::new(); $held = -not $OwnSettings
+    # A pass without a game log has no read-back either: its console values are not known, so they did not "hold".
+    $ran = @('prologue-warm', 'openworld-warm', 'prologue', 'openworld', 'openworld-rtoff', 'city' | Where-Object { Test-Path -LiteralPath (Join-Path $Out "$_.json") })
+    foreach ($tag in $(if ($ran.Count) { $ran } else { 'all passes' })) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Out "$tag.game.log"))) {
+            $held = $false; $findings.Add([ordered]@{ pass = $tag; kind = 'no read-back'; detail = 'no game log of this pass: console values not verified' })
+        }
+    }
     foreach ($log in Get-ChildItem $Out -Filter *.game.log -ErrorAction SilentlyContinue) {
         $tag = $log.Name -replace '\.game\.log$', ''
         if ($tag -match '-probe\d+$') { continue }

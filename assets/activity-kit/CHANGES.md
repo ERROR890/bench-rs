@@ -1,5 +1,22 @@
 # What changed
 
+## 25 Dec 2026: Linux test version, and a gap in the fairness check closed
+
+- **No game log, no "held":** when a pass left no game log, `fair.json` still said that the console values held. Now it
+  says `no read-back` for that pass and `consoleValuesHeld` is false, in both kits. `gate_receipt.json` says HOLD. In the
+  PowerShell kit the run was already on HOLD for its missing log.
+- **Python kit, Linux:** `universal/run-linux.sh` runs the builds that Setup made on Windows through an installed Proton,
+  with frame times from MangoHud. See `docs/LINUX.md`. It has not run on a real Linux PC yet. Results say
+  `"platform": "linux-proton"` and are a category of their own.
+- **Python kit, both systems:**
+  - The `city` pass, `gate_receipt.json` and `run_summary.json`, with the same rules as the PowerShell kit.
+  - ZIPs have no user name, PC name or personal folders in their logs, and no save copies or crash dumps. A ZIP over the
+    limit is an error, not a silent result.
+  - Files of an earlier run of the same pass are removed first.
+- **Python kit on Linux, by IornMan1213** (pull request #6): keys are only pressed while the game is the front window, a
+  release is always sent, and the fair test waits for the draws in the window title. Before, 5 s of a menu could be
+  measured as the world.
+
 ## 24 Dec 2026: one Activity Kit
 
 Kit 3 and kit 4 are now one kit, the Activity Kit. It is kit 4 plus what kit 3 did better. Results say
