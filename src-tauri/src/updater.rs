@@ -23,6 +23,21 @@ const RELEASE_EXE: &str = "Meridian.exe";
 /// The name of the exe up to v0.2.0-rc3a. A folder that was updated from there still has it.
 const OLD_EXE: &str = "Dora-Bench.exe";
 const MAX_UPDATE_BYTES: usize = 512 * 1024 * 1024;
+const STABLE_ENDPOINTS: [&str; 2] = [
+    "https://raw.githubusercontent.com/ERROR890/meridian/updater/meridian-latest.json",
+    "https://raw.githubusercontent.com/ERROR890/bench-rs/updater/meridian-latest.json",
+];
+const BETA_ENDPOINTS: [&str; 2] = [
+    "https://raw.githubusercontent.com/ERROR890/meridian/updater/meridian-beta.json",
+    "https://raw.githubusercontent.com/ERROR890/bench-rs/updater/meridian-beta.json",
+];
+
+fn endpoints_for_channel(beta: bool) -> Result<Vec<tauri::Url>, String> {
+    let urls = if beta { BETA_ENDPOINTS } else { STABLE_ENDPOINTS };
+    urls.iter()
+        .map(|raw| tauri::Url::parse(raw).map_err(|err| format!("Invalid updater URL: {}", err)))
+        .collect()
+}
 const UPDATE_HELPER: &str = r#"param(
     [Parameter(Mandatory=$true)][string]$Zip,
     [Parameter(Mandatory=$true)][string]$Target,
@@ -160,8 +175,14 @@ fn helper_command(script: &Path, zip: &Path, target: &Path, exe: &Path, wait_pid
 
 #[tauri::command]
 pub(crate) async fn check_for_app_update(app: AppHandle) -> Result<Value, String> {
+    let beta = crate::beta_updates_enabled(&crate::read_state());
+    let channel = if beta { "beta" } else { "stable" };
+    let endpoints = endpoints_for_channel(beta)?;
     let update = app
-        .updater()
+        .updater_builder()
+        .endpoints(endpoints)
+        .map_err(|err| error_text(err))?
+        .build()
         .map_err(|err| error_text(err))?
         .check()
         .await
@@ -170,11 +191,13 @@ pub(crate) async fn check_for_app_update(app: AppHandle) -> Result<Value, String
         None => json!({
             "ok": true,
             "available": false,
+            "channel": channel,
             "currentVersion": env!("CARGO_PKG_VERSION"),
         }),
         Some(update) => json!({
             "ok": true,
             "available": true,
+            "channel": channel,
             "version": update.version,
             "currentVersion": update.current_version,
             "notes": update.body.unwrap_or_default(),
@@ -197,8 +220,13 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         .ok_or("Could not find Meridian's folder.")?;
     ensure_writable_folder(&target)?;
 
+    let beta = crate::beta_updates_enabled(&crate::read_state());
+    let endpoints = endpoints_for_channel(beta)?;
     let update = app
-        .updater()
+        .updater_builder()
+        .endpoints(endpoints)
+        .map_err(|err| error_text(err))?
+        .build()
         .map_err(|err| error_text(err))?
         .check()
         .await
@@ -281,6 +309,16 @@ mod tests {
         assert!(!endpoints.is_empty());
         for url in endpoints { assert!(url.as_str().unwrap().ends_with("/updater/meridian-latest.json"), "{url}"); }
         assert!(include_str!("../../tools/package.py").contains("MANIFEST = \"meridian-latest.json\""), "package.py writes another file");
+    }
+
+    #[test]
+    fn beta_channel_switches_to_beta_manifest() {
+        let stable = endpoints_for_channel(false).unwrap();
+        let beta = endpoints_for_channel(true).unwrap();
+        assert_eq!(stable.len(), 2);
+        assert_eq!(beta.len(), 2);
+        assert!(stable.iter().all(|u| u.as_str().ends_with("/updater/meridian-latest.json")));
+        assert!(beta.iter().all(|u| u.as_str().ends_with("/updater/meridian-beta.json")));
     }
 
     /// Runs the helper on a folder. It writes down what it would start.

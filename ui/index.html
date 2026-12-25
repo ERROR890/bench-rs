@@ -4,6 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Meridian</title>
+  <script>
+    try {
+      var b = JSON.parse(window.localStorage.getItem("meridian_boot_theme") || "null");
+      if (b && b.mode === "light") {
+        document.documentElement.dataset.mode = "light";
+        if (typeof b.bgBase === "string" && /^#[0-9a-fA-F]{6}$/.test(b.bgBase)) {
+          document.documentElement.style.setProperty("--bg-base", b.bgBase);
+        }
+      }
+    } catch (_) {}
+  </script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>

@@ -3264,8 +3264,9 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         "diskGuardMinFreeGb": RUN_MIN_FREE_GB,
         "telemetry_enabled": telemetry_enabled(state),
         "mcp_flights": mcp_flights_allowed(state),
+        "beta_updates": beta_updates_enabled(state),
         "animate_launcher": true,
-        "update_channel": "stable",
+        "update_channel": if beta_updates_enabled(state) { "beta" } else { "stable" },
         "statePath": state_path().to_string_lossy(),
     })
 }
@@ -3580,6 +3581,21 @@ fn set_telemetry_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Va
     write_state(&st)?;
     let project = active_project(&st);
     let message = if enabled { "Telemetry enabled" } else { "Telemetry disabled" };
+    let state_data = full_state(project, &st, live_status(&state, project), message);
+    Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
+}
+
+pub(crate) fn beta_updates_enabled(state: &Value) -> bool {
+    state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_beta_updates(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
+    let mut st = read_state();
+    st["beta_updates"] = json!(enabled);
+    write_state(&st)?;
+    let project = active_project(&st);
+    let message = if enabled { "Beta updates enabled" } else { "Beta updates disabled" };
     let state_data = full_state(project, &st, live_status(&state, project), message);
     Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
 }
@@ -4947,14 +4963,36 @@ fn queue_has_build(queue: &[Value], project: &Value, slug: &str, kit: &str) -> b
     queue.iter().any(|q| q.get("slug").and_then(|v| v.as_str()) == Some(slug) && item_kit(project, q) == kit)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliKitConsole {
+    Both,
+    One(freecam::Console),
+}
+
+impl CliKitConsole {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::One(console) => console.id(),
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        if text.eq_ignore_ascii_case("both") {
+            return Ok(Self::Both);
+        }
+        freecam::Console::parse(text).map(Self::One).map_err(|_| "console must be both, series-s or series-x.".into())
+    }
+}
+
 fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun, String> {
     prepare_run_for_opts(slug, queue_mode, None, None)
 }
 
 /// `heap_override` replaces the build's own NVIDIA heap profile for this run: the
 /// heap retry re-runs a failed build once with a forced 2048 MB profile.
-/// `cli_console` is set for a run from the command line: the Activity Kit for that console, whatever kit is chosen in the window.
-fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: Option<u32>, cli_console: Option<freecam::Console>) -> Result<PreparedRun, String> {
+/// `cli_console` is set for a run from the command line: the Activity Kit for that console (or both), whatever kit is chosen in the window.
+fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: Option<u32>, cli_console: Option<CliKitConsole>) -> Result<PreparedRun, String> {
     let st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
@@ -4982,12 +5020,16 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let requested_heap_mb = heap_override.or(build_config.nvidia_heap_mb);
     let configured_heap_mb = effective_nvidia_heap_mb(requested_heap_mb, nvidia_gpu_detected());
     let build_config = BuildConfig { nvidia_heap_mb: configured_heap_mb };
-    let explicit_profile = cli_console.map(|console| console.id().to_string()).or_else(|| bench_profile.as_ref()
-        .and_then(|p| p.get("profile").or_else(|| p.get("kit_profile")).or_else(|| p.get("kitProfile")))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| project.get("kit_profile").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
-        .map(normalize_profile));
+    let explicit_profile = match cli_console {
+        Some(CliKitConsole::Both) => None,
+        Some(CliKitConsole::One(console)) => Some(console.id().to_string()),
+        None => bench_profile.as_ref()
+            .and_then(|p| p.get("profile").or_else(|| p.get("kit_profile")).or_else(|| p.get("kitProfile")))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| project.get("kit_profile").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+            .map(normalize_profile),
+    };
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&target_slug).to_string();
     let revision = item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest").to_string();
     let build_source = build_source_for(&project, &item, &target_slug);
@@ -5040,19 +5082,33 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
             return prepare_fail(item_id.as_deref(), err);
         }
     }
-    let runner = root.join("Start-Bench.ps1");
-    if !runner.is_file() {
-        return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole Meridian release and keep the activity-kit folder next to the Meridian exe.".to_string());
-    }
-    eprintln!(
-        "[permission-reset] Start-Bench.ps1: script reset {}; Rust fallback reset always runs ({})",
-        if script_has_permission_reset(&runner) { "active" } else { "unavailable" },
-        runner.display()
-    );
-    let mut command = tokio::process::Command::new("powershell");
-    command.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner);
-    command.args(runner_args_for_build(&target_slug, build_config.nvidia_heap_mb));
-    hide_powershell_console(&mut command);
+    #[cfg(windows)]
+    let mut command = {
+        let runner = root.join("Start-Bench.ps1");
+        if !runner.is_file() {
+            return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole Meridian release and keep the activity-kit folder next to the Meridian exe.".to_string());
+        }
+        eprintln!(
+            "[permission-reset] Start-Bench.ps1: script reset {}; Rust fallback reset always runs ({})",
+            if script_has_permission_reset(&runner) { "active" } else { "unavailable" },
+            runner.display()
+        );
+        let mut command = tokio::process::Command::new("powershell");
+        command.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner);
+        command.args(runner_args_for_build(&target_slug, build_config.nvidia_heap_mb));
+        hide_powershell_console(&mut command);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let runner = root.join("universal").join("run-linux.sh");
+        if !runner.is_file() {
+            return prepare_fail(item_id.as_deref(), "Linux Activity Kit runner (universal/run-linux.sh) not found in the Activity Kit folder.".to_string());
+        }
+        let mut command = tokio::process::Command::new("sh");
+        command.arg(&runner);
+        command
+    };
     apply_family_env(&mut command, family);
     // Pass selected build paths through environment; Start-Bench.ps1 reads them.
     if let Some(profile_key) = explicit_profile.as_deref() {
@@ -5759,7 +5815,12 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                 "Build run failed (exit {}); retrying once with a 2048 MB NVIDIA shader heap (initial -NvidiaHeapMb 0).",
                 initial_exit_code
             )}));
-            let retry_prepared = prepare_run_for_opts(Some(slug), false, Some(2048), prepared.console.filter(|_| ctx.app.is_none()));
+            let retry_console = if ctx.app.is_none() {
+                Some(prepared.console.map_or(CliKitConsole::Both, CliKitConsole::One))
+            } else {
+                None
+            };
+            let retry_prepared = prepare_run_for_opts(Some(slug), false, Some(2048), retry_console);
             match retry_prepared {
                 Ok(mut retry_prepared) => {
                     let mut status_value = json!({
@@ -6871,6 +6932,24 @@ fn preview_driver(window: tauri::WebviewWindow, dir: PathBuf) {
     });
 }
 
+fn parse_hex_color(hex: &str) -> Option<tauri::window::Color> {
+    let raw = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if raw.len() != 6 || !raw.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some(tauri::window::Color(r, g, b, 255))
+}
+
+fn startup_window_color(state: &Value, themes: &[Value]) -> Option<tauri::window::Color> {
+    let id = current_theme_id(state, themes);
+    let theme = themes.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))?;
+    let bg = theme.get("vars")?.get("--bg-base")?.as_str()?;
+    parse_hex_color(bg)
+}
+
 pub fn run() {
     let mut startup = read_state();
     if select_freecam_on_launch(&mut startup) {
@@ -6883,6 +6962,12 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let _ = seed_theme_files(&themes_dir());
+            let themes = load_themes();
+            if let Some(color) = startup_window_color(&read_state(), &themes) {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_background_color(Some(color));
+                }
+            }
             hw_meta::warm_up_in_background();
             if let Ok(dir) = std::env::var("BENCH_STUDIO_PREVIEW_DIR") {
                 if !dir.trim().is_empty() {
@@ -6913,6 +6998,7 @@ pub fn run() {
             get_telemetry_enabled,
             set_telemetry_enabled,
             set_mcp_flights,
+            set_beta_updates,
             list_builds,
             add_builds_batch,
             import_local_build,
@@ -6964,6 +7050,23 @@ mod tests {
             writer.write_all(text.as_bytes()).expect("write zip entry");
         }
         writer.finish().expect("finish test zip");
+    }
+
+    #[test]
+    fn startup_window_color_matches_active_light_theme() {
+        let themes: Vec<Value> = light_theme_seeds().into_iter().map(|(_, v)| v).collect();
+        let orchid = json!({"theme": "orchid", "projects": [{"theme": "orchid"}]});
+        let seafoam = json!({"theme": "seafoam", "projects": [{"theme": "seafoam"}]});
+        assert_eq!(startup_window_color(&orchid, &themes), Some(tauri::window::Color(0xDD, 0xD1, 0xE0, 255)));
+        assert_eq!(startup_window_color(&seafoam, &themes), Some(tauri::window::Color(0xC9, 0xDD, 0xDD, 255)));
+        assert_eq!(parse_hex_color("invalid"), None);
+    }
+
+    #[test]
+    fn beta_updates_default_off_until_enabled() {
+        assert!(!beta_updates_enabled(&json!({})));
+        assert!(!beta_updates_enabled(&json!({"beta_updates": false})));
+        assert!(beta_updates_enabled(&json!({"beta_updates": true})));
     }
 
     #[test]

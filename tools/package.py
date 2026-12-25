@@ -4,8 +4,8 @@
   python tools/package.py release <exe> <outdir>  build the download and the update zip and print their SHA-256
   python tools/package.py internal <exe> <commit>
                                                   build a tester zip in artifacts/, not for publishing
-  python tools/package.py manifest <update zip> <sig> <outdir> [notes]
-                                                  write meridian-latest.json for the in-app updater
+  python tools/package.py manifest [--beta] <update zip> <sig> <outdir> [notes]
+                                                  write meridian-latest.json (or meridian-beta.json with --beta) for the in-app updater
 
 <exe> is target/release/meridian.exe. meridian-cli.exe and meridian-audit.exe must be beside it.
 
@@ -135,9 +135,10 @@ def build_release(exe, outdir, commit=None):
 
 # v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read latest.json and cannot install any update, so that file stays on v0.2.0-rc3.
 MANIFEST = "meridian-latest.json"
+BETA_MANIFEST = "meridian-beta.json"
 
 
-def build_manifest(zip_path, sig_path, outdir, notes=""):
+def build_manifest(zip_path, sig_path, outdir, notes="", beta=False):
     version = json.loads((REPO / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"]
     with zipfile.ZipFile(zip_path) as archive:
         names = archive.namelist()
@@ -155,7 +156,7 @@ def build_manifest(zip_path, sig_path, outdir, notes=""):
         "platforms": {"windows-x86_64": {"signature": signature, "url": url}},
     }
     outdir.mkdir(parents=True, exist_ok=True)
-    target = outdir / MANIFEST
+    target = outdir / (BETA_MANIFEST if beta else MANIFEST)
     target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(target)
     print("sha256", hashlib.sha256(target.read_bytes()).hexdigest())
@@ -167,8 +168,15 @@ elif len(sys.argv) == 4 and sys.argv[1] == "release":
     build_release(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3]))
 elif len(sys.argv) == 4 and sys.argv[1] == "internal":
     build_release(pathlib.Path(sys.argv[2]).resolve(), REPO / "artifacts", sys.argv[3])
-elif len(sys.argv) in (5, 6) and sys.argv[1] == "manifest":
-    build_manifest(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3]).resolve(),
-                   pathlib.Path(sys.argv[4]).resolve(), sys.argv[5] if len(sys.argv) == 6 else "")
+elif len(sys.argv) >= 2 and sys.argv[1] == "manifest":
+    args = sys.argv[2:]
+    beta = False
+    if args and args[0] == "--beta":
+        beta = True
+        args = args[1:]
+    if len(args) not in (3, 4):
+        sys.exit(__doc__)
+    build_manifest(pathlib.Path(args[0]).resolve(), pathlib.Path(args[1]).resolve(),
+                   pathlib.Path(args[2]).resolve(), args[3] if len(args) == 4 else "", beta=beta)
 else:
     sys.exit(__doc__)

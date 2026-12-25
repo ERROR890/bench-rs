@@ -254,7 +254,13 @@
       : themes.find((t) => t.id === themeOrName || t.name === themeOrName);
     appliedThemeVars.forEach((key) => document.documentElement.style.removeProperty(key));
     appliedThemeVars = [];
-    document.documentElement.dataset.mode = selected && selected.mode === "light" ? "light" : "dark";
+    const mode = selected && selected.mode === "light" ? "light" : "dark";
+    document.documentElement.dataset.mode = mode;
+    try {
+      const bgBase = selected && selected.vars && typeof selected.vars["--bg-base"] === "string"
+        ? selected.vars["--bg-base"] : "";
+      window.localStorage.setItem("meridian_boot_theme", JSON.stringify({ mode, bgBase }));
+    } catch (_) {}
     if (selected && selected.vars && typeof selected.vars === "object") {
       Object.entries(selected.vars).forEach(([key, value]) => {
         if (!/^--[A-Za-z0-9_-]+$/.test(key)) return;
@@ -390,6 +396,7 @@
       get_telemetry_enabled: async () => await tauriInvoke("get_telemetry_enabled"),
       set_telemetry_enabled: async (enabled) => await tauriInvoke("set_telemetry_enabled", { enabled: !!enabled }),
       set_mcp_flights: async (enabled) => await tauriInvoke("set_mcp_flights", { enabled: !!enabled }),
+      set_beta_updates: async (enabled) => await tauriInvoke("set_beta_updates", { enabled: !!enabled }),
       run_build: async (slug) => {
         const res = await tauriInvoke("run_selected_build", { slug: slug || null });
         if (res && res.ok) {
@@ -2553,13 +2560,26 @@
 
   function updateCardHtml() {
     const noticeClass = updateState.error ? "" : "hidden";
+    const betaEnabled = Boolean(state && state.beta_updates);
+    const channelLabel = betaEnabled ? "beta" : (state && state.update_channel) || "stable";
     return `<div class="glass-card" style="grid-column:1/-1;">
       <h2 class="card-title">App Updates</h2>
       <p class="card-sub">Meridian was called Dora Bench until v0.2.0-rc3a. Settings, builds and results are the same.</p>
       <p class="card-sub">Meridian checks GitHub only when you click Check for updates. No background update request is made. The download is verified before it is installed.</p>
       <div class="kv-list">
         <div class="kv"><span class="k">Installed version</span><span class="v">v${esc(state.version || "-")}</span></div>
+        <div class="kv"><span class="k">Channel</span><span class="v" id="updateChannel">${esc(channelLabel)}</span></div>
         <div class="kv"><span class="k">Status</span><span class="v" id="updateStatus">${esc(updateState.status || "Not checked yet.")}</span></div>
+      </div>
+      <div class="setting-row" style="margin-top:10px;">
+        <div class="label-col">
+          <div class="label">Receive beta updates</div>
+          <div class="desc">Check the opt-in beta channel (meridian-beta.json) for pre-release builds when you click Check for updates.</div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text);">
+          <input type="checkbox" id="settingsBetaUpdates" ${betaEnabled ? "checked" : ""} />
+          Beta channel
+        </label>
       </div>
       <div class="card-sub ${updateState.notes ? "" : "hidden"}" id="updateNotes" style="white-space:pre-wrap;margin-top:8px;">${esc(updateState.notes || "")}</div>
       <div class="inline-notice ${noticeClass}" id="updateNotice" role="alert">${esc(updateState.error || "")}</div>
@@ -2771,6 +2791,16 @@
     if (mcpFlights) mcpFlights.onchange = async () => {
       const result = await call("set_mcp_flights", mcpFlights.checked);
       if (!(result && result.ok)) mcpFlights.checked = !mcpFlights.checked;
+    };
+    const betaUpdates = $("#settingsBetaUpdates");
+    if (betaUpdates) betaUpdates.onchange = async () => {
+      const result = await call("set_beta_updates", betaUpdates.checked);
+      if (!(result && result.ok)) {
+        betaUpdates.checked = !betaUpdates.checked;
+      } else {
+        updateState = { busy: false, available: false, status: "Not checked yet.", notes: "", error: "" };
+        syncUpdateCard();
+      }
     };
     const refresh = $("#settingsRefresh");
     if (refresh) refresh.onclick = () => refreshState();
