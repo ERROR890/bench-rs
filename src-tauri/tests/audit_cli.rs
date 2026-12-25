@@ -45,6 +45,24 @@ game.exe,42,0xABC,DXGI,9990000,16.0,8.0\n");
 }
 
 #[test]
+fn freecam_and_run_take_the_frames_of_the_flight_runner() {
+    let dir = Dir::new("flight-frames");
+    let freecam = dir.write("freecam.json", "{}");
+    let run = dir.write("run.json", &json!({"summary": {"swap_chain": "00AB", "samples": 2, "fps_mean": 50.0}}).to_string());
+    let frames = |second: &str| dir.write("frames.csv", &format!("elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase\r\n\
+0.0,1000000,10000000,00AB,,1,flight\r\n0.016,1160000,10000000,00AB,{second},1,flight\r\n0.04,1400000,10000000,00AB,24.0,1,quarter\r\n"));
+    // Without --frames the file beside the receipts is read.
+    frames("16.0");
+    let (_, json, text) = audit(&["--freecam", &freecam, "--run", &run]);
+    assert_eq!((&json["gates"]["G5"]["status"], &json["gates"]["G3"]["status"]), (&json!("PASS"), &json!("HOLD")), "{json}");
+    assert_eq!(json["gates"]["G5"]["counts"]["frame_times"], 2, "{json}");
+    assert!(!text.contains("not a PresentMon capture"), "{text}");
+    let changed = frames("12.0");
+    let (code, json, _) = audit(&["--freecam", &freecam, "--run", &run, "--frames", &changed]);
+    assert_eq!((code, &json["gates"]["G5"]["status"]), (1, &json!("FAIL")), "{json}");
+}
+
+#[test]
 fn a_runner_receipt_without_picture_settings_does_not_pass_g6() {
     let dir = Dir::new("g6");
     let result = dir.write("result.json", &json!({"console": "series-x"}).to_string());

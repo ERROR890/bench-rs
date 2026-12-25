@@ -81,3 +81,5 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
       - name: cargo test
         run: cargo test --workspace --locked
+      - name: cargo test (the DLL in the game)
+        run: cargo test --locked --manifest-path flight/dll/Cargo.toml

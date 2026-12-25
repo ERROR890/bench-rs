@@ -16,6 +16,8 @@ mod build_repairs;
 mod cli;
 mod console;
 mod family;
+#[cfg(windows)]
+mod flight;
 mod flight_backend;
 mod freecam;
 mod flight_zip;
@@ -599,7 +601,8 @@ fn append_nvidia_heap_args(args: &mut Vec<String>, nvidia_heap_mb: Option<u32>) 
 /// and an unset profile defaults to 2048 MB on machines with an NVIDIA GPU. A
 /// default-sized shader heap can crash the NVIDIA driver (nvlddmkm Event 153) about
 /// 90 seconds into a run, which takes Meridian down with it, so NVIDIA builds no longer
-/// run unset.
+/// run unset. Heavy tracks need it most: with 512 MB, `virage-reference-v2` ended with
+/// 0x887A0005 in zone 6, and with 2048 MB the same build finished it.
 const NVIDIA_HEAP_DEFAULT_MB: u32 = 2048;
 
 /// Resolves the heap profile for a run: an explicit setting (user choice or the heap
@@ -7207,7 +7210,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             freecam_run::freecam_state,
-            freecam_run::set_freecam_tool,
+            freecam_run::set_freecam_track,
             freecam_run::start_recorder,
             freecam_run::tell_recorder,
             routes::set_freecam_backend,

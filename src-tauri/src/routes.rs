@@ -33,10 +33,10 @@ pub(crate) fn chosen(project: &Value, routes: &[Value]) -> Option<PathBuf> {
     route["file"].as_str().map(PathBuf::from)
 }
 
-/// `backend`: "virage" or "runner". `route`: a file of the list, or empty to leave the choice as it is.
+/// `backend`: "native" or "runner". `route`: a file of the list, or empty to leave the choice as it is.
 #[tauri::command]
 pub(crate) fn set_freecam_backend(backend: String, route: String) -> Result<Value, String> {
-    if !["virage", "runner"].contains(&backend.as_str()) { return Ok(json!({"ok": false, "message": "Unknown flight program."})); }
+    if crate::flight_backend::Program::named(&backend).is_none() { return Ok(json!({"ok": false, "message": "Unknown flight program."})); }
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["freecam_backend"] = json!(backend);

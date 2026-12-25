@@ -16,12 +16,6 @@ The app was called Dora Bench up to v0.2.0-rc3a. Its updater only takes a zip wh
 Dora Bench/ and that has Dora-Bench.exe, so the update zip keeps that layout. Without it the installed
 copies cannot update.
 
-A release holds this project's modified fork of upstream VIrage 0.7.3, the freecam tool
-(https://github.com/ERROR890/vIrager, tag v0.1.0-dora.2). It is not an official VIrage
-release and keeps the upstream GPL-3.0-or-later license. Put both of its zips in artifacts/ first, and
-attach its source zip (VIRAGE_SOURCE) to every release that holds it. The SHA-256 of its virage.exe and
-virage.dll are in PINS in src-tauri/src/freecam.rs.
-
 Files keep a fixed order and timestamp, so the same input gives the same zip.
 """
 import hashlib
@@ -37,26 +31,8 @@ ASSETS = REPO / "assets"
 KIT = "activity-kit"
 # The command line programs beside Meridian.exe. cargo build --release builds them too.
 TOOLS = ("meridian-cli.exe", "meridian-audit.exe")
-
-
-VIRAGE = "virage-v0.1.0-dora.2-win-x64.zip"
-VIRAGE_SHA = "d67c82b2eba827553b813b0970f5c9878584222ae3cb1a45bee9c4843408ec75"
-VIRAGE_SOURCE = "virage-v0.1.0-dora.2-source.zip"
-VIRAGE_SOURCE_SHA = "522ffa366e4c4a6e9986e6fdd59dc721dddda7666e945d80489ee4ec9b7409d8"
-
-
-def checked(name, sha):
-    path = REPO / "artifacts" / name
-    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
-        sys.exit(f"{path} is missing or not the file of the release. "
-                 "Get it from https://github.com/ERROR890/vIrager/releases/tag/v0.1.0-dora.2")
-    return path
-
-
-def virage_files():
-    with zipfile.ZipFile(checked(VIRAGE, VIRAGE_SHA)) as archive:
-        for name in sorted(name for name in archive.namelist() if not name.endswith("/")):
-            yield archive.read(name), "virage/" + name.split("/", 1)[1]
+# For the flight program that is compiled into them.
+FLIGHT_NOTICES = ("CREDITS.md", "licenses/windows-sys-LICENSE.txt")
 
 
 def kit_files():
@@ -87,9 +63,7 @@ Meridian {version} with later changes, commit {commit} of https://github.com/ERR
 The app still shows v{version}.
 Bench rules: {rules}. Don't rank its results together with results from other rules.
 
-Meridian: GPL-3.0-only, see LICENSE.
-virage/ holds this project's modified fork of VIrage (GPL-3.0-or-later), see virage/CREDITS.md and virage/CHANGES-DORA.md.
-Its source code is in source/{source}.
+Meridian: GPL-3.0-only, see LICENSE and flight/CREDITS.md.
 """
 
 
@@ -103,8 +77,9 @@ def program_files(exe, top, old_name=False):
         entries.append((exe, f"{top}/Dora-Bench.exe"))
     entries += [(exe.with_name(tool), f"{top}/{tool}") for tool in TOOLS]
     entries.append((REPO / "LICENSE", f"{top}/LICENSE"))
+    entries += [(REPO / "flight" / name, f"{top}/flight/{name}") for name in FLIGHT_NOTICES]
     entries += [(path, f"{top}/{KIT}/{rel}") for path, rel in kit_files()]
-    return entries + [(data, f"{top}/{rel}") for data, rel in virage_files()]
+    return entries
 
 
 def build_release(exe, outdir, commit=None):
@@ -119,18 +94,15 @@ def build_release(exe, outdir, commit=None):
     if commit:
         top = "Meridian INTERNAL TEST"
         rules = json.loads((ASSETS / KIT / "fair" / "switches.json").read_text("utf-8"))["rules"]
-        note = INTERNAL_NOTE.format(version=version, commit=commit, rules=rules, source=VIRAGE_SOURCE)
+        note = INTERNAL_NOTE.format(version=version, commit=commit, rules=rules)
         zips = {f"Meridian-{version}-INTERNAL-TEST-{commit}-win-x64.zip": program_files(exe, top) + [
-            (note.replace("\n", "\r\n").encode(), f"{top}/INTERNAL-TEST.txt"),
-            (checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA), f"{top}/source/{VIRAGE_SOURCE}")]}
+            (note.replace("\n", "\r\n").encode(), f"{top}/INTERNAL-TEST.txt")]}
     else:
         zips = {f"Meridian-{version}-win-x64.zip": program_files(exe, "Meridian"),
                 f"Meridian-{version}-update-win-x64.zip": program_files(exe, UPDATE_FOLDER, old_name=True)}
     for name, entries in zips.items():
         write_zip(outdir / name, entries)
         print("sha256", hashlib.sha256((outdir / name).read_bytes()).hexdigest())
-    if not commit:
-        print("attach to the release too:", checked(VIRAGE_SOURCE, VIRAGE_SOURCE_SHA))
 
 
 # v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read latest.json and cannot install any update, so that file stays on v0.2.0-rc3.

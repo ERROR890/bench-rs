@@ -3,6 +3,7 @@
 //! `meridian-audit` checks the receipt files a flight left behind. It does not start a flight
 //! and does not assume a gate passed when the receipt holds no evidence for it.
 
+use crate::console::Track;
 use crate::freecam::Console;
 use crate::pc_info::{self, ReportedGpu};
 use crate::receipt::{self, Verdict};
@@ -18,7 +19,7 @@ const USAGE: &str = "Usage:
   meridian-audit --receipt <gate_receipt.json> --fair <fair.json>
 
 The first form verifies a meridian-runner flight (`result.json` + PresentMon `frames.csv`).
-The second verifies a VIrage flight (`freecam.json` + `run.json` + PresentMon `frames.csv`).
+The second verifies a Freecam flight (`freecam.json` + `run.json` + `frames.csv` of the flight runner or PresentMon).
 The third verifies an Activity Kit run (`gate_receipt.json` + `fair.json`) by the app's parity rules.
 Without --frames, `frames.csv` is looked for beside the supplied receipt files.
 Prints structured JSON on stdout and a readable gate summary on stderr.
@@ -521,7 +522,7 @@ pub fn verify_receipts(paths: &ReceiptPaths) -> AuditReport {
             (GateResult::fail(format!("parity check unavailable: {}", load_errors.join("; "))), GpuCheck::Missing)
         };
         let frames_path = locate_frames(paths, freecam_path.as_deref(), run_path.as_deref());
-        let frames = check_frames(frames_path.as_deref(), None);
+        let frames = check_frames(frames_path.as_deref(), None, Some(run_doc.unwrap_or(&Value::Null)));
         gates.insert("G0", g0);
         gates.insert("G1", module_hold());
         gates.insert("G2", held_g2(&gpu_check));
@@ -541,7 +542,7 @@ pub fn verify_receipts(paths: &ReceiptPaths) -> AuditReport {
         };
         let frames_path = locate_frames(paths, result_path.as_deref(), None);
         let runtime = result_doc.and_then(|doc| doc.get("capture")).and_then(|capture| capture.get("runtime")).and_then(Value::as_str);
-        let frames = check_frames(frames_path.as_deref(), runtime);
+        let frames = check_frames(frames_path.as_deref(), runtime, None);
         let (g6, gpu_check) = match result_doc {
             Some(doc) => {
                 let docs = [doc];
@@ -748,7 +749,7 @@ fn check_g0_runner(result: &Value) -> GateResult {
     }
 }
 
-fn check_g0_virage(freecam: &Value, run: &Value) -> GateResult {
+pub(crate) fn check_g0_virage(freecam: &Value, run: &Value) -> GateResult {
     let mut reasons = Vec::new();
     if run.get("schema").and_then(Value::as_u64) != Some(2) {
         reasons.push("run.json schema is not 2".to_string());
@@ -851,11 +852,46 @@ fn check_g0_virage(freecam: &Value, run: &Value) -> GateResult {
             reasons.push("freecam.json measured.track_sha256 does not match run.json track.sha256".to_string());
         }
     }
+    reasons.extend(check_track(freecam, run));
     if reasons.is_empty() {
         GateResult::pass("freecam.json and run.json provenance hashes and versions match")
     } else {
         GateResult::fail(reasons.join("; "))
     }
+}
+
+/// A track that Meridian knows has one digest and one number of zones, and both files must agree with them. A digest
+/// that no known track has can still be a valid receipt, but not one that claims to be comparable.
+fn check_track(freecam: &Value, run: &Value) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let count = |value: &Value| value.as_array().map_or(0, Vec::len);
+    for (file, name, sha256, zones) in [
+        ("freecam.json", text_at(freecam, &["track"]), text_at(freecam, &["measured", "track_sha256"]), freecam["zones"].as_u64().unwrap_or(0) as usize),
+        ("run.json", text_at(run, &["track", "name"]), text_at(run, &["track", "sha256"]), count(&run["passes"])),
+    ] {
+        let named = name.and_then(Track::named);
+        let flown = sha256.and_then(Track::with_sha256);
+        // A name that is not recorded is no mismatch: G6 holds for it.
+        if let (Some(name), Some(sha256), true) = (name, sha256, named != flown) {
+            reasons.push(format!("{file} track '{name}' does not belong to the track SHA-256 {sha256}"));
+        }
+        if let Some(track) = named.filter(|track| track.zones != zones) {
+            reasons.push(format!("{file} has {zones} zones, but track '{}' has {}", track.name, track.zones));
+        }
+    }
+    if let Some(track) = text_at(freecam, &["track"]).and_then(Track::named) {
+        let passes = count(&freecam["measured"]["passes"]);
+        if passes != track.zones { reasons.push(format!("freecam.json measured has {passes} zones, but track '{}' has {}", track.name, track.zones)); }
+    }
+    let known = text_at(freecam, &["measured", "track_sha256"]).and_then(Track::with_sha256);
+    if known.is_none() && freecam.get("comparable").and_then(Value::as_bool) == Some(true) {
+        reasons.push("freecam.json comparable is true for a track that Meridian does not know".to_string());
+    }
+    let reference = freecam.get("reference_track").and_then(Value::as_bool);
+    if reference == Some(true) && known != Some(Track::default_track()) {
+        reasons.push("freecam.json reference_track is true for another track".to_string());
+    }
+    reasons
 }
 
 struct FrameAudit {
@@ -875,7 +911,12 @@ impl FrameAudit {
 
 }
 
-fn check_frames(path: Option<&Path>, expected_runtime: Option<&str>) -> FrameAudit {
+/// The columns of the `frames.csv` that Meridian's flight runner (and VIrage before it) writes, see `flight/frames.rs`.
+const FLIGHT_COLUMNS: [&str; 7] = ["elapsed_seconds", "qpc_ticks", "qpc_hz", "swap_chain", "frametime_ms", "pass", "phase"];
+
+/// Checks a `frames.csv` of PresentMon. `flight_run` is the `run.json` of a Freecam flight: only with it can the file
+/// also be the flight runner's own. A `meridian-runner` receipt says PresentMon measured it, so there it cannot.
+fn check_frames(path: Option<&Path>, expected_runtime: Option<&str>, flight_run: Option<&Value>) -> FrameAudit {
     let Some(path) = path else { return FrameAudit::missing(None) };
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -895,6 +936,7 @@ fn check_frames(path: Option<&Path>, expected_runtime: Option<&str>) -> FrameAud
         return FrameAudit { g3: GateResult::fail(reason.clone()), g5: GateResult::fail(reason) };
     };
     let header: Vec<&str> = header_line.split(',').map(str::trim).collect();
+    if let Some(run) = flight_run.filter(|_| header == FLIGHT_COLUMNS) { return check_flight_frames(lines, run); }
     let find = |name: &str| header.iter().position(|column| *column == name);
     let required = ["ProcessID", "SwapChainAddress", "PresentRuntime", "CPUStartQPC", "MsBetweenPresents", "MsGPUBusy"];
     let mut cols = BTreeMap::new();
@@ -1049,6 +1091,86 @@ fn check_frames(path: Option<&Path>, expected_runtime: Option<&str>) -> FrameAud
         GateResult::fail(g5_errors.join("; ")).with_counts(g5_counts)
     };
     FrameAudit { g3, g5 }
+}
+
+/// Checks the flight runner's own `frames.csv`: one row per observed DXGI present, with its QPC time. Every frame time is
+/// calculated again from those times, and the averages in `run.json` must come from exactly these frames.
+///
+/// The file has no process, runtime, GPU time or fence column. G3 therefore holds instead of passing on them.
+fn check_flight_frames<'a>(lines: impl Iterator<Item = &'a str>, run: &Value) -> FrameAudit {
+    const TOLERANCE_MS: f64 = 0.001;
+    let mut errors: Vec<String> = Vec::new();
+    let mut rows = 0usize;
+    let mut clock: Option<i64> = None;
+    // The last frame of each swap chain (QPC time and pass), and the number and sum of its frame times.
+    let mut chains: BTreeMap<&str, (i64, u64, usize, f64)> = BTreeMap::new();
+    for (line_index, line) in lines.enumerate() {
+        if line.trim().is_empty() { continue; }
+        let number = line_index + 2;
+        let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+        let &[_, ticks, hz, chain, frame_time, pass, phase] = cells.as_slice() else {
+            errors.push(format!("frames.csv line {number} has {} columns, expected {}", cells.len(), FLIGHT_COLUMNS.len()));
+            break;
+        };
+        rows += 1;
+        let (Ok(ticks), Some(hz), Ok(pass)) = (ticks.parse::<i64>(), hz.parse::<i64>().ok().filter(|hz| *hz > 0), pass.parse::<u64>()) else {
+            errors.push(format!("frames.csv line {number} has an invalid qpc_ticks, qpc_hz or pass"));
+            continue;
+        };
+        if chain.is_empty() || phase.is_empty() { errors.push(format!("frames.csv line {number} has no swap_chain or no phase")); }
+        if *clock.get_or_insert(hz) != hz { errors.push(format!("frames.csv line {number} has another qpc_hz than the lines before")); }
+        let before = chains.get(chain).copied();
+        let (mut count, mut sum) = before.map_or((0, 0.0), |(_, _, count, sum)| (count, sum));
+        // Between two passes the camera moves, so the first frame of a pass has no frame time.
+        let interval = before.filter(|(_, last_pass, ..)| *last_pass == pass).map(|(then, ..)| i128::from(ticks) - i128::from(then));
+        match (interval, frame_time) {
+            (Some(ticks), _) if ticks < 0 => errors.push(format!("frames.csv line {number} goes back in time")),
+            (None | Some(0), "") => {}
+            (None | Some(0), _) => errors.push(format!("frames.csv line {number} has a frame time, but no earlier frame of its pass")),
+            (Some(_), "") => errors.push(format!("frames.csv line {number} is missing frametime_ms")),
+            (Some(ticks), text) => {
+                let presented = (ticks * 1000) as f64 / hz as f64;
+                match text.parse::<f64>() {
+                    Ok(ms) if (ms - presented).abs() <= TOLERANCE_MS => { count += 1; sum += ms; }
+                    _ => errors.push(format!("frames.csv line {number} has frametime_ms '{text}', but its presents are {presented:.4} ms apart")),
+                }
+            }
+        }
+        chains.insert(chain, (ticks, pass, count, sum));
+    }
+    let frame_times: usize = chains.values().map(|(_, _, count, _)| count).sum();
+    if frame_times == 0 { errors.push("frames.csv has no frame times".to_string()); }
+
+    // The averages are those of the swap chain with the most frame times.
+    let mut g5_errors = errors.clone();
+    let summary = &run["summary"];
+    let recorded = (text_at(summary, &["swap_chain"]), summary["samples"].as_u64(), summary["fps_mean"].as_f64());
+    if let (Some(chain), Some(samples), Some(fps)) = recorded {
+        let (count, sum) = chains.get(chain).map_or((0, 0.0), |(_, _, count, sum)| (*count, *sum));
+        if count as u64 != samples { g5_errors.push(format!("run.json summary has {samples} frame times, frames.csv has {count} for swap chain {chain}")); }
+        if chains.values().any(|(_, _, other, _)| *other > count) { g5_errors.push(format!("run.json summary uses swap chain {chain}, but another one has more frames")); }
+        let measured = if sum > 0.0 { 1000.0 * count as f64 / sum } else { 0.0 };
+        if (measured - fps).abs() > 0.001 { g5_errors.push(format!("run.json summary has {fps:.3} FPS, the frames give {measured:.3}")); }
+    } else {
+        g5_errors.push("run.json summary has no swap_chain, samples or fps_mean to compare the frames with".to_string());
+    }
+
+    errors.truncate(6);
+    g5_errors.truncate(6);
+    let counts: BTreeMap<String, Value> = [("frames", rows), ("frame_times", frame_times), ("swap_chains", chains.len())].into_iter()
+        .map(|(name, count)| (name.to_string(), json!(count))).collect();
+    let g3 = if errors.is_empty() {
+        GateResult::hold(format!("flight runner frames.csv: {rows} presents in order; it records no process, runtime, GPU time or fence waits"))
+    } else {
+        GateResult::fail(errors.join("; "))
+    };
+    let g5 = if g5_errors.is_empty() {
+        GateResult::pass(format!("frame accounting: {rows} observed presents, {frame_times} frame times match their QPC times and the run.json averages; \
+            no frame-kind column, so G6 checks that frame generation is off"))
+    } else {
+        GateResult::fail(g5_errors.join("; "))
+    };
+    FrameAudit { g3: g3.with_counts(counts.clone()), g5: g5.with_counts(counts) }
 }
 
 fn flag_is_set(value: &str) -> bool {
@@ -1432,7 +1554,7 @@ fn check_g6_virage(freecam: &Value, run: &Value, docs: &[&Value], dirs: &[PathBu
         reasons.push("freecam.json reference_track is false for the reference track".to_string());
     }
     match (text_at(freecam, &["track"]), text_at(run, &["track", "name"])) {
-        (Some(ft), Some(rt)) if ft == rt => {}
+        (Some(ft), Some(rt)) if ft == rt => notes.push(format!("track {ft}")),
         (Some(ft), Some(rt)) => reasons.push(format!("track mismatch: freecam.json '{ft}' vs run.json '{rt}'")),
         _ => holds.push("track name not recorded in both freecam.json and run.json".to_string()),
     }
@@ -1539,6 +1661,10 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         list.iter().map(|arg| arg.to_string()).collect()
     }
 
+    fn zones(count: usize) -> Value {
+        Value::Array((1..=count).map(|index| json!({"index": index, "status": "complete"})).collect())
+    }
+
     fn virage_fixture(dir: &TestDir, settings_ini: Option<&str>, run_console: &str, freecam_console: &str) -> ReceiptPaths {
         dir.write("pc-info.json", pc_info_one_gpu());
         dir.write("frames.csv", &format!("{PRESENTMON_HEADER}\n{PRESENTMON_ROWS}"));
@@ -1560,10 +1686,11 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
             "comparable": true,
             "reference_track": true,
             "track": crate::freecam::TRACK,
+            "zones": 6,
             "virage_version": "0.1.0+dora.1",
             "tool": {"exe": "virage.exe", "version": "0.1.0+dora.1", "verified": true},
             "closest_values": [],
-            "measured": {"status": "complete", "complete": true, "frames": 3, "track_sha256": track}
+            "measured": {"status": "complete", "complete": true, "frames": 3, "track_sha256": track, "passes": zones(6)}
         });
         let run = json!({
             "schema": 2,
@@ -1579,6 +1706,7 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
             "boot_dll_sha256": HASH_C,
             "title_settings_sha256": HASH_D,
             "track": {"name": crate::freecam::TRACK, "sha256": track},
+            "passes": zones(6),
             "launch": {"args": ["--console", run_console]},
             "summary": {"samples": 3}
         });
@@ -1694,6 +1822,94 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         assert_eq!(report.verdict, GateStatus::Fail);
     }
 
+    const FLIGHT_HEADER: &str = "elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase";
+    /// Two passes of the flight runner: 16 and 24 ms, then 20 ms. That is 50 FPS.
+    const FLIGHT_ROWS: &str = "0.0,1000000,10000000,00AB,,1,flight\r\n0.016,1160000,10000000,00AB,16.0,1,quarter\r\n\
+0.04,1400000,10000000,00AB,24.0,1,quarter\r\n9.0,91000000,10000000,00AB,,2,flight\r\n9.02,91200000,10000000,00AB,20.0,2,flight\r\n";
+
+    /// The receipt of a flight with this `frames.csv` and this `summary` in its `run.json`.
+    fn flight_report(frames: &str, summary: Value) -> AuditReport {
+        let dir = TestDir::new("flight-frames");
+        let paths = virage_fixture(&dir, Some(&picture_ini("1920x1080")), "series-s", "series-s");
+        dir.write("frames.csv", frames);
+        let run = paths.run.as_ref().unwrap();
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(run).unwrap()).unwrap();
+        doc["summary"] = summary;
+        fs::write(run, doc.to_string()).unwrap();
+        verify_receipts(&paths)
+    }
+
+    fn flight_summary() -> Value { json!({"swap_chain": "00AB", "samples": 3, "fps_mean": 50.0}) }
+
+    #[test]
+    fn frames_of_the_flight_runner_pass_g5_and_hold_g3() {
+        let report = flight_report(&format!("{FLIGHT_HEADER}\r\n{FLIGHT_ROWS}"), flight_summary());
+        let (g3, g5) = (&report.gates["G3"], &report.gates["G5"]);
+        assert_eq!(g5.status, GateStatus::Pass, "{g5:?}");
+        assert_eq!((&g5.counts["frames"], &g5.counts["frame_times"], &g5.counts["swap_chains"]), (&json!(5), &json!(3), &json!(1)));
+        assert_eq!(g3.status, GateStatus::Hold, "the file has no evidence for G3: {g3:?}");
+        assert!(report.reasons.is_empty(), "{:?}", report.reasons);
+        assert_eq!(report.verdict, GateStatus::Hold);
+        // Another swap chain with fewer frames, such as an overlay, is not in the averages.
+        let overlay = "9.03,91300000,10000000,00CD,,2,flight\r\n9.04,91400000,10000000,00CD,10.0,2,flight\r\n";
+        let report = flight_report(&format!("{FLIGHT_HEADER}\r\n{FLIGHT_ROWS}{overlay}"), flight_summary());
+        assert_eq!(report.gates["G5"].status, GateStatus::Pass, "{:?}", report.gates["G5"]);
+    }
+
+    #[test]
+    fn frames_of_the_flight_runner_that_do_not_add_up_fail() {
+        for (from, to, word) in [
+            (",16.0,1", ",12.0,1", "16.0000 ms apart"),
+            (",16.0,1", ",,1", "is missing frametime_ms"),
+            (",16.0,1", ",NaN,1", "'NaN'"),
+            (",16.0,1,quarter", ",16.0,1", "has 6 columns"),
+            (",,2,flight", ",20.0,2,flight", "no earlier frame of its pass"),
+            ("1400000,", "1100000,", "goes back in time"),
+            ("1160000,10000000", "1160000,0", "invalid qpc_ticks"),
+            ("1160000,10000000", "1160000,20000000", "another qpc_hz"),
+            ("16.0,1,quarter", "16.0,1,", "no phase"),
+        ] {
+            assert!(FLIGHT_ROWS.contains(from), "{from}");
+            let report = flight_report(&format!("{FLIGHT_HEADER}\r\n{}", FLIGHT_ROWS.replacen(from, to, 1)), flight_summary());
+            for id in ["G3", "G5"] {
+                assert_eq!(report.gates[id].status, GateStatus::Fail, "{id} {to}");
+                assert!(report.gates[id].detail.contains(word), "{id} {to}: {}", report.gates[id].detail);
+            }
+        }
+        let empty = flight_report(&format!("{FLIGHT_HEADER}\r\n"), flight_summary());
+        assert!(empty.gates["G5"].detail.contains("no frame times"), "{}", empty.gates["G5"].detail);
+    }
+
+    #[test]
+    fn averages_that_are_not_those_of_the_frames_fail_g5() {
+        for (summary, word) in [
+            (json!({"swap_chain": "00AB", "samples": 4, "fps_mean": 50.0}), "has 4 frame times"),
+            (json!({"swap_chain": "00AB", "samples": 3, "fps_mean": 60.0}), "60.000 FPS"),
+            (json!({"swap_chain": "00CD", "samples": 3, "fps_mean": 50.0}), "another one has more frames"),
+            (json!({"samples": 3}), "no swap_chain"),
+            (Value::Null, "no swap_chain"),
+        ] {
+            let report = flight_report(&format!("{FLIGHT_HEADER}\r\n{FLIGHT_ROWS}"), summary);
+            assert_eq!(report.gates["G5"].status, GateStatus::Fail, "{word}");
+            assert!(report.gates["G5"].detail.contains(word), "{word}: {}", report.gates["G5"].detail);
+        }
+    }
+
+    #[test]
+    fn frames_of_another_layout_or_of_another_receipt_still_fail() {
+        // One column more or less is not the flight runner's file.
+        for header in ["elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass", "elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase,synthetic"] {
+            let report = flight_report(&format!("{header}\r\n"), flight_summary());
+            assert!(report.gates["G5"].detail.contains("not a PresentMon capture"), "{}", report.gates["G5"].detail);
+        }
+        // meridian-runner measures with PresentMon and says so in its receipt.
+        let dir = TestDir::new("flight-frames-runner");
+        let result = dir.write("result.json", &runner_result().to_string());
+        dir.write("frames.csv", &format!("{FLIGHT_HEADER}\r\n{FLIGHT_ROWS}"));
+        let report = verify_receipts(&ReceiptPaths { result: Some(result), ..ReceiptPaths::default() });
+        assert_eq!(report.gates["G5"].status, GateStatus::Fail);
+    }
+
     #[test]
     fn frames_go_with_a_runner_and_with_a_virage_receipt() {
         for list in [
@@ -1761,6 +1977,71 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
             let gate = verify_receipts(&paths).gates["G6"].clone();
             assert_eq!(gate.status, GateStatus::Hold, "{file} {key}: {}", gate.detail);
             assert!(gate.detail.contains(key), "{file} {key}: {}", gate.detail);
+        }
+    }
+
+    /// G0 of a clean receipt after `change` to its freecam.json and run.json.
+    fn g0_after(change: impl Fn(&mut Value, &mut Value)) -> GateResult {
+        let dir = TestDir::new("g0-track");
+        let paths = virage_fixture(&dir, Some(&picture_ini("1920x1080")), "series-s", "series-s");
+        let read = |path: &Option<PathBuf>| -> Value { serde_json::from_str(&fs::read_to_string(path.as_ref().unwrap()).unwrap()).unwrap() };
+        let (mut freecam, mut run) = (read(&paths.freecam), read(&paths.run));
+        change(&mut freecam, &mut run);
+        dir.write("freecam.json", &freecam.to_string());
+        dir.write("run.json", &run.to_string());
+        let report = verify_receipts(&paths);
+        if report.gates["G0"].status == GateStatus::Pass {
+            assert_eq!(report.gates["G6"].status, GateStatus::Pass, "{:?}", report.gates["G6"]);
+        }
+        report.gates["G0"].clone()
+    }
+
+    fn fly(track: &Track, freecam: &mut Value, run: &mut Value) {
+        freecam["track"] = json!(track.name);
+        freecam["zones"] = json!(track.zones);
+        freecam["reference_track"] = json!(track == Track::default_track());
+        freecam["measured"]["track_sha256"] = json!(track.sha256);
+        freecam["measured"]["passes"] = zones(track.zones);
+        run["track"] = json!({"name": track.name, "sha256": track.sha256});
+        run["passes"] = zones(track.zones);
+    }
+
+    #[test]
+    fn every_known_track_passes_with_its_own_digest_and_zones() {
+        for track in &crate::console::TRACKS {
+            let gate = g0_after(|freecam, run| fly(track, freecam, run));
+            assert_eq!(gate.status, GateStatus::Pass, "{}: {}", track.name, gate.detail);
+        }
+    }
+
+    #[test]
+    fn a_track_with_another_digest_or_another_number_of_zones_fails() {
+        let [v1, v2] = &crate::console::TRACKS;
+        type Change<'a> = Box<dyn Fn(&mut Value, &mut Value) + 'a>;
+        let cases: Vec<(&str, Change)> = vec![
+            ("freecam.json track 'virage-reference-v2' does not belong", Box::new(|f, r| { fly(v1, f, r); f["track"] = json!(v2.name); })),
+            ("run.json track 'virage-reference' does not belong", Box::new(|f, r| { fly(v2, f, r); r["track"]["name"] = json!(v1.name); })),
+            ("measured.track_sha256 does not match run.json", Box::new(|f, r| { fly(v2, f, r); f["measured"]["track_sha256"] = json!(v1.sha256); })),
+            ("track 'virage-reference-v2' does not belong", Box::new(|f, r| {
+                fly(v2, f, r);
+                f["measured"]["track_sha256"] = json!(HASH_A);
+                r["track"]["sha256"] = json!(HASH_A);
+            })),
+            ("track that Meridian does not know", Box::new(|f, r| {
+                f["track"] = json!("my-track");
+                f["measured"]["track_sha256"] = json!(HASH_A);
+                r["track"] = json!({"name": "my-track", "sha256": HASH_A});
+            })),
+            ("freecam.json has 6 zones, but track 'virage-reference-v2' has 7", Box::new(|f, r| { fly(v2, f, r); f["zones"] = json!(6); })),
+            ("run.json has 6 zones", Box::new(|f, r| { fly(v2, f, r); r["passes"] = zones(6); })),
+            ("freecam.json measured has 8 zones", Box::new(|f, r| { fly(v2, f, r); f["measured"]["passes"] = zones(8); })),
+            ("run.json has 7 zones, but track 'virage-reference' has 6", Box::new(|_, r| r["passes"] = zones(7))),
+            ("reference_track is true for another track", Box::new(|f, r| { fly(v2, f, r); f["reference_track"] = json!(true); })),
+        ];
+        for (word, change) in cases {
+            let gate = g0_after(change);
+            assert_eq!(gate.status, GateStatus::Fail, "{word}: {}", gate.detail);
+            assert!(gate.detail.contains(word), "{word}: {}", gate.detail);
         }
     }
 
