@@ -124,7 +124,8 @@ fn the_build_gets_its_settings_under_its_own_names() {
     });
     let text = fs::read_to_string(flown.run.join("environment.txt")).unwrap();
     let set: BTreeMap<&str, &str> = text.lines().filter_map(|line| line.split_once('=')).collect();
-    let run = flown.run.to_string_lossy();
+    // The flight resolves its folders. The temporary folder can have a short name (`RUNNER~1`), as on GitHub.
+    let run = crate::display_path(&flown.run.canonicalize().unwrap());
     for prefix in ["LARP_", "DEMO_", "VICTORY_"] {
         assert_eq!(set[format!("{prefix}DATA_DIR").as_str()], format!(r"{run}\data"), "{prefix}");
         assert!(set[format!("{prefix}GAME_DIR").as_str()].ends_with("game folder") && set[format!("{prefix}CACHE_DIR").as_str()].ends_with("cache"));
