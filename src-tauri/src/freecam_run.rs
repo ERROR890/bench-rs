@@ -324,6 +324,11 @@ impl Flight {
         format!("{}: {}", what, cause.trim_end_matches('.'))
     }
 
+    /// The Activity Kit's save in the open world. Without one, the game stops at its first-start pages, which wait for a person.
+    fn open_world_save(&self) -> Option<PathBuf> {
+        self.fair_dir.parent().map(|kit| kit.join("saves").join("openworld")).filter(|save| save.is_dir())
+    }
+
     /// The backend with everything a flight sets for it, ready to start.
     fn command(&self, console: &Console, plan: &freecam::Plan, folder: &Path) -> tokio::process::Command {
         let mut command = self.backend.command(plan);
@@ -367,7 +372,8 @@ impl Flight {
         let folder = self.root.join("recordings").join(format!("{}-{}", stamp, self.slug));
         let (cache_dir, _, settings) = self.console_files(&console, &folder)?;
         let plan = freecam::Plan { build_exe: self.build_exe.clone(), game_exe: self.game_exe.clone(), console, prefixes: self.prefixes.clone(),
-            title_settings: Some(settings), cache_dir, runs_dir: folder.clone() };
+            title_settings: Some(settings), save: self.open_world_save(), cache_dir, runs_dir: folder.clone() };
+        self.backend.prepare(&plan)?;
         let mut command = self.command(&console, &plan, &folder);
         command.stdin(std::process::Stdio::piped());
         if let Ok(mut status) = self.job_status.lock() {
@@ -414,9 +420,10 @@ impl Flight {
         fs::create_dir_all(&runs_dir).map_err(|err| format!("Could not create {}: {}", display_path(&runs_dir), err))?;
         let plan = freecam::Plan {
             build_exe: self.build_exe.clone(), game_exe: self.game_exe.clone(),
-            console: *console, prefixes: self.prefixes.clone(), title_settings: Some(settings.to_path_buf()), cache_dir: cache.to_path_buf(),
+            console: *console, prefixes: self.prefixes.clone(), title_settings: Some(settings.to_path_buf()), save: self.open_world_save(), cache_dir: cache.to_path_buf(),
             runs_dir: runs_dir.clone(),
         };
+        self.backend.prepare(&plan)?;
         let mut command = self.command(console, &plan, flight);
         let which = if warmup { "Warm-up" } else { "Measured" };
         self.set_live(console.label(), warmup, "Starting");
@@ -930,7 +937,7 @@ mod tests {
         let native = native(Some(&program), &TRACKS[1]).unwrap();
         let flight = flight(&dir.0, Arc::default(), native);
         let plan = freecam::Plan { build_exe: flight.build_exe.clone(), game_exe: flight.game_exe.clone(), console: Console::X, prefixes: vec!["DEMO_".into()],
-            title_settings: Some(dir.0.join("settings")), cache_dir: dir.0.join("cache"), runs_dir: dir.0.join("runs") };
+            title_settings: Some(dir.0.join("settings")), save: None, cache_dir: dir.0.join("cache"), runs_dir: dir.0.join("runs") };
         let command = flight.command(&Console::X, &plan, &dir.0);
         let args: Vec<String> = command.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!((command.as_std().get_program(), args[..3].join(" ").as_str()), (dir.0.join("meridian-cli.exe").as_os_str(), "flight-worker --track virage-reference-v2"));

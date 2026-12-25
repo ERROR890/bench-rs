@@ -68,6 +68,17 @@ impl FlightBackend for Runner {
         command
     }
 
+    /// The runner starts the game with exactly this data folder and adds only `settings.ini` to it.
+    fn prepare(&self, plan: &freecam::Plan) -> Result<(), String> {
+        let save = plan.save.as_ref().ok_or("The Activity Kit's open-world save was not found, and the game cannot start without a save. Unpack Meridian's ZIP again.")?;
+        let data = plan.runs_dir.join(DATA);
+        copy_tree(save, &data)?;
+        let Some(settings) = &plan.title_settings else { return Ok(()) };
+        let (from, title) = (settings.join("storage"), data.join(settings.file_name().unwrap_or_default()));
+        if from.is_dir() { copy_tree(&from, &title.join("storage"))?; }
+        Ok(())
+    }
+
     fn progress(&self, line: &str) -> Option<freecam::Progress> {
         let said: Value = serde_json::from_str(line.trim()).ok()?;
         let phase = match said["phase"].as_str()? {
@@ -173,7 +184,7 @@ mod tests {
     #[test]
     fn it_gets_the_options_of_the_contract() {
         let plan = freecam::Plan { build_exe: "D:/b/victory.exe".into(), game_exe: "D:/g/game.exe".into(), console: freecam::Console::S,
-            prefixes: vec!["VICTORY_".into()], title_settings: Some("D:/f/settings/7952987A".into()), cache_dir: "D:/c".into(), runs_dir: "D:/f/measured".into() };
+            prefixes: vec!["VICTORY_".into()], title_settings: Some("D:/f/settings/7952987A".into()), save: None, cache_dir: "D:/c".into(), runs_dir: "D:/f/measured".into() };
         let command = runner().command(&plan);
         let args: Vec<String> = command.as_std().get_args().map(|arg| arg.to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(args, ["fly", "--route", "D:/routes/pier.json", "--build", "D:/b/victory.exe", "--game", "D:/g/game.exe", "--console", "series-s",
@@ -182,6 +193,26 @@ mod tests {
         let recorded: Vec<String> = recorder.as_std().get_args().map(|arg| arg.to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(recorded[..5], ["--record-route", "my pier", "--routes", "D:/w/routes", "--build"]);
         assert_eq!(recorded[4..], args[3..]);
+    }
+
+    #[test]
+    fn the_game_starts_from_a_copy_of_the_save() {
+        let dir = build_repairs::ScratchFolder::new("runner-save").unwrap();
+        let (save, settings) = (dir.0.join("openworld"), dir.0.join("settings").join("7952987A"));
+        fs::create_dir_all(save.join("7952987A/saves")).unwrap();
+        fs::write(save.join("7952987A/saves/0"), "progress").unwrap();
+        fs::create_dir_all(settings.join("storage/settings")).unwrap();
+        fs::write(settings.join("storage/settings/settings.xml"), "console").unwrap();
+        let mut plan = freecam::Plan { build_exe: "b.exe".into(), game_exe: "g.exe".into(), console: freecam::Console::S, prefixes: Vec::new(),
+            title_settings: Some(settings), save: Some(save.clone()), cache_dir: dir.0.join("cache"), runs_dir: dir.0.join("warmup") };
+        runner().prepare(&plan).unwrap();
+        let copy = dir.0.join("warmup").join(DATA).join("7952987A");
+        assert_eq!(fs::read_to_string(copy.join("saves/0")).unwrap(), "progress");
+        assert_eq!(fs::read_to_string(copy.join("storage/settings/settings.xml")).unwrap(), "console");
+        fs::write(copy.join("saves/0"), "played").unwrap();
+        assert_eq!(fs::read_to_string(save.join("7952987A/saves/0")).unwrap(), "progress");
+        plan.save = None;
+        assert!(runner().prepare(&plan).unwrap_err().contains("save"));
     }
 
     #[test]

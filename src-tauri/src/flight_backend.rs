@@ -36,6 +36,8 @@ pub(crate) trait FlightBackend: Send + Sync {
     fn command(&self, plan: &freecam::Plan) -> tokio::process::Command;
     /// What a line of its output says about the progress.
     fn progress(&self, line: &str) -> Option<freecam::Progress>;
+    /// Puts what the program needs into the folders of `plan`, before `command` starts.
+    fn prepare(&self, _plan: &freecam::Plan) -> Result<(), String> { Ok(()) }
     /// What an exit code other than 0 means.
     fn explain_exit(&self, exit: i32) -> Option<&'static str>;
     /// Reads the newest run in `runs_dir`. `exit_note` is the meaning of the exit code, which the run can take back.

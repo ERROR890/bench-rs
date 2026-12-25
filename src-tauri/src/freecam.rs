@@ -117,6 +117,8 @@ pub struct Plan {
     pub console: Console,
     pub prefixes: Vec<String>,
     pub title_settings: Option<PathBuf>,
+    /// A save of the title to start from. It stays as it is: a flight plays on a copy.
+    pub save: Option<PathBuf>,
     pub cache_dir: PathBuf,
     pub runs_dir: PathBuf,
 }
