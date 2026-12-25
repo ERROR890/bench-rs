@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PLATFORM = "linux-proton"
@@ -35,6 +36,25 @@ def settings(config: dict) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def apply_env_overrides(config: dict, only: str | None = None, environ=None) -> tuple[dict, str | None]:
+    """Apply Meridian BENCH_* environment overrides onto a copy of config and --only."""
+    env = os.environ if environ is None else environ
+    linux = dict(settings(config))
+    game_exe = (env.get("BENCH_GAME_EXE") or "").strip()
+    if game_exe:
+        linux["game_exe"] = game_exe
+    builds_dir = (env.get("BENCH_BUILD_DIR") or "").strip()
+    if builds_dir:
+        linux["builds_dir"] = builds_dir
+    profile = (env.get("BENCH_PROFILE") or "").strip().lower()
+    if profile in ("series-s", "series-x"):
+        linux["consoles"] = [profile]
+    slug = (env.get("BENCH_BUILD_SLUG") or "").strip()
+    effective_only = only or (slug or None)
+    updated = {**config, "linux": linux} if (linux or "linux" in config) else dict(config)
+    return updated, effective_only
+
+
 def expand(value) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(str(value))))
 
@@ -42,6 +62,64 @@ def expand(value) -> Path:
 def wine_path(path) -> str:
     """A Linux path as a Windows program under Proton sees it: Z: is the whole file system."""
     return "Z:" + str(path).replace("/", "\\")
+
+
+_CMD_SAFE = re.compile(r"^[A-Za-z0-9_./:\\-]+$")
+
+
+def _cmd_quote(arg: str) -> str:
+    """Quote an argument for a Windows .cmd script without altering simple flags or paths."""
+    text = str(arg)
+    if text and _CMD_SAFE.match(text):
+        return text
+    escaped = re.sub(r'(\\*)"', r'\1\1\\"', text)
+    escaped = re.sub(r'(\\+)$', r'\1\1', escaped)
+    escaped = escaped.replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def _cmd_redirect_path(path: Path) -> str:
+    wpath = wine_path(Path(path).resolve()).replace("%", "%%")
+    return f'"{wpath}"'
+
+
+def is_proton_run(command) -> bool:
+    return (isinstance(command, (list, tuple)) and len(command) >= 3
+            and Path(str(command[0])).name == "proton" and str(command[1]) == "run"
+            and str(command[2]).lower() != "cmd.exe")
+
+
+def wrap_proton_command(command, stdout_path: Path, stderr_path: Path | None = None, work_dir: Path | None = None):
+    """Wrap `proton run <exe> <args...>` in a temporary .cmd script so stdout/stderr are preserved.
+
+    GE-Proton 11-17 drops stdout from `proton run`, while `proton run` is still required for vkd3d-proton,
+    DXVK, and NVAPI DLL overrides. Redirecting inside `cmd.exe /c <script.cmd>` keeps all DLL overrides and
+    writes stdout/stderr directly to host-visible files on Z:. Returns (wrapped_command, cmd_file_or_None).
+    """
+    if not is_proton_run(command):
+        return list(command), None
+    proton, exe, args = str(command[0]), str(command[2]), list(command[3:])
+    exe_win = wine_path(exe) if exe.startswith("/") else exe
+    stdout_path = Path(stdout_path).resolve()
+    stdout_path.parent.mkdir(parents=True, exist_ok=True)
+    if stderr_path is not None:
+        stderr_path = Path(stderr_path).resolve()
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        redir = f"> {_cmd_redirect_path(stdout_path)} 2> {_cmd_redirect_path(stderr_path)}"
+    else:
+        redir = f"> {_cmd_redirect_path(stdout_path)} 2>&1"
+    cmdline = " ".join([_cmd_quote(exe_win), *(_cmd_quote(a) for a in args)])
+    script_dir = Path(work_dir).resolve() if work_dir is not None else stdout_path.parent
+    script_dir.mkdir(parents=True, exist_ok=True)
+    fd, raw_path = tempfile.mkstemp(prefix="ufk-proton-", suffix=".cmd", dir=str(script_dir))
+    cmd_file = Path(raw_path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(f"@echo off\r\n{cmdline} {redir}\r\nexit /b %ERRORLEVEL%\r\n")
+    except Exception:
+        cmd_file.unlink(missing_ok=True)
+        raise
+    return [proton, "run", "cmd.exe", "/c", wine_path(cmd_file)], cmd_file
 
 
 # ---------------------------------------------------------------- Proton
@@ -179,7 +257,7 @@ def build_environment(info: dict, name: str, here: Path, builds_dir: Path, kit_r
         values = {"CACHE_DIR": wine_path(cache), "FRAME_RATE": "60", "RESOLUTION": "1920x1080",
                   "DLSS_PATH": wine_path(here / "dlss"), "FSR_PATH": wine_path(here / "fsr"),
                   "STREAMLINE_DIR": wine_path(here / "streamline"), "SDL_PATH": wine_path(here), "UPSCALER": "dlss",
-                  "UPSCALER_SCALE": "0.6667", "FRAME_GENERATION": "0", "SUBRENDER_WORKERS": "8", "NVPROFILE": "0",
+                  "UPSCALER_SCALE": "0.6667", "FRAME_GENERATION": "0", "NVPROFILE": "0",
                   "OWNED": "9PN4LLBR8RCH,9PLVSSH8849X",
                   "MNK_BINDINGS": wine_path(kit_root / "builds" / "bindings.ini")}
         if prefix != "LARP":
@@ -250,24 +328,49 @@ class Launch:
                 else:
                     arguments += [folder] + (["--pipelines"] if step == "prepare-shaders" else [])
             log = log_dir / f"prep-{step}.log"
+            cmd, cmd_file = wrap_proton_command(self.command(*arguments), log, None, work_dir=log_dir)
             try:
-                with log.open("wb") as handle:
-                    done = subprocess.run(self.command(*arguments), cwd=self.here, env=environment, stdout=handle,
-                                          stderr=subprocess.STDOUT, timeout=2400, check=False)
+                if cmd_file is not None:
+                    done = subprocess.run(cmd, cwd=self.here, env=environment, capture_output=True,
+                                          timeout=2400, check=False)
+                    if (not log.is_file() or log.stat().st_size == 0) and (done.stdout or done.stderr):
+                        log.write_bytes((done.stdout or b"") + (done.stderr or b""))
+                else:
+                    with log.open("wb") as handle:
+                        done = subprocess.run(cmd, cwd=self.here, env=environment, stdout=handle,
+                                              stderr=subprocess.STDOUT, timeout=2400, check=False)
                 lines.append(f"{step} exit {done.returncode}")
             except subprocess.TimeoutExpired:
                 lines.append(f"{step} stopped after 2400 s: the shaders are only partly prepared")
             except OSError as exc:
                 lines.append(f"{step} did not start: {exc}")
+            finally:
+                if cmd_file is not None:
+                    cmd_file.unlink(missing_ok=True)
             self.stop()
         return lines
 
     def _output(self, command, environment) -> str:
+        self.compat.mkdir(parents=True, exist_ok=True)
+        out_file = None
+        cmd_file = None
         try:
+            if is_proton_run(command):
+                fd, raw_out = tempfile.mkstemp(prefix="ufk-probe-", suffix=".log", dir=str(self.compat))
+                os.close(fd)
+                out_file = Path(raw_out)
+                command, cmd_file = wrap_proton_command(command, out_file, None, work_dir=self.compat)
             done = subprocess.run(command, cwd=self.here, env=environment, capture_output=True, timeout=120, check=False)
+            if out_file is not None and out_file.is_file() and out_file.stat().st_size > 0:
+                return out_file.read_text(encoding="utf-8", errors="replace")
             return (done.stdout + b"\n" + done.stderr).decode("utf-8", errors="replace")
         except (OSError, subprocess.TimeoutExpired):
             return ""
+        finally:
+            if cmd_file is not None:
+                cmd_file.unlink(missing_ok=True)
+            if out_file is not None:
+                out_file.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- frame times
