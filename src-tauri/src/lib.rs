@@ -8182,9 +8182,11 @@ mod tests {
         };
         // A kit folder as found on a PC: it names SYSTEM, the administrators and the owner, but not the user.
         let locked = |kit: &Path| {
+            fs::create_dir_all(kit).unwrap();
+            icacls(kit, &["/inheritance:r", "/grant", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-3-4:(OI)(CI)F"]);
+            // Written afterwards, as a run does: not every Windows takes rights away from files that are there already.
             fs::create_dir_all(kit.join("scripts")).unwrap();
             fs::write(kit.join("scripts/bench.ps1"), "x").unwrap();
-            icacls(kit, &["/inheritance:r", "/grant", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-3-4:(OI)(CI)F"]);
         };
         let account = own_account().unwrap();
         let named = |path: &Path| icacls(path, &[]).contains(&format!("{}:", account.to_lowercase()));
