@@ -81,8 +81,35 @@ fn find_by_slug<'a>(project: &'a Value, key: &str, slug: &str) -> Option<&'a Val
 }
 
 /// The build's `build-info.json`: from the kit's `work\build-info\<slug>.json`, else made from the
-/// project's local build record or registry/queue entry so the metadata is always present.
+/// project's local build record or registry/queue entry so the metadata is always present. A build that was added as a
+/// program only has no source there: then its own `BUILD.txt` says which release it is.
 pub(crate) fn build_info_for(project: &Value, slug: &str, build_name: &str) -> Value {
+    let mut info = known_build_info(project, slug, build_name);
+    if text(&info, "source").is_empty() {
+        let exe = find_by_slug(project, "local_builds", slug).map(|local| text(local, "exe")).filter(|exe| !exe.is_empty());
+        if let (Some(release), Some(info)) = (exe.and_then(|exe| release_of(Path::new(exe))), info.as_object_mut()) { info.extend(release); }
+    }
+    info
+}
+
+/// The release that `BUILD.txt` names, in the folder of the build's program or the one above. The file counts only when it
+/// has the SHA-256 of exactly this program, so it cannot be of another version.
+fn release_of(exe: &Path) -> Option<serde_json::Map<String, Value>> {
+    let note = exe.ancestors().skip(1).take(2).find_map(|dir| fs::read_to_string(dir.join("BUILD.txt")).ok())?;
+    let sha256 = crate::sha256_file(exe);
+    if sha256.len() != 64 || !note.to_ascii_lowercase().contains(&sha256.to_ascii_lowercase()) { return None; }
+    let source = regex::Regex::new(r"https://github\.com/[A-Za-z0-9_.-]+/([A-Za-z0-9_-]+)").ok()?.captures(&note)?;
+    let line = |key: &str| note.lines().find_map(|line| line.trim().strip_prefix(key)).map(str::trim).filter(|value| !value.is_empty());
+    let mut found = serde_json::Map::new();
+    found.insert("source".to_string(), json!(&source[0]));
+    found.insert("display".to_string(), json!(&source[1]));
+    found.insert("version".to_string(), json!(line("Tag:")?));
+    if let Some(commit) = line("Commit:") { found.insert("commit".to_string(), json!(commit)); }
+    found.insert("sha256".to_string(), json!(sha256));
+    Some(found)
+}
+
+fn known_build_info(project: &Value, slug: &str, build_name: &str) -> Value {
     let work = crate::work_dir(project);
     if !slug.is_empty() && !work.as_os_str().is_empty() {
         let path = work.join("build-info").join(format!("{}.json", slug));
@@ -288,6 +315,28 @@ mod tests {
         // A second time writes over the first one and leaves nothing behind.
         write_with(&flight, &test_metadata()).unwrap();
         assert_eq!(fs::read_dir(dir.0.join("zips")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_build_added_as_a_program_is_named_by_its_build_txt() {
+        let dir = crate::build_repairs::ScratchFolder::new("flightrelease").unwrap();
+        let bin = dir.0.join("Larp").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(dir.0.join("build-info")).unwrap();
+        fs::write(bin.join("larp.exe"), "MZ program").unwrap();
+        let project = json!({"build_dir": dir.0.to_string_lossy(), "local_builds": [{"slug": "larp-1", "name": "larp", "exe": bin.join("larp.exe").to_string_lossy(), "version": "local"}]});
+        fs::write(dir.0.join("build-info/larp-1.json"), r#"{"name":"larp-1","display":"larp","commit":"local"}"#).unwrap();
+        let info = || build_info_for(&project, "larp-1", "larp");
+        assert_eq!((&info()["display"], info().get("source")), (&json!("larp"), None));
+
+        let note = |sha: &str| fs::write(dir.0.join("Larp/BUILD.txt"), format!("LarpRTX - Windows\nNot official: https://github.com/someone/larp-rtx (a fork).\nTag: v0.4.2\nCommit: c5d6\nlarp.exe SHA-256: {sha}\n")).unwrap();
+        note(&"AB".repeat(32));
+        assert_eq!(info().get("source"), None, "a BUILD.txt of another program");
+        let sha = crate::sha256_file(&bin.join("larp.exe"));
+        note(&sha.to_uppercase());
+        for (key, value) in [("name", "larp-1"), ("display", "larp-rtx"), ("source", "https://github.com/someone/larp-rtx"), ("version", "v0.4.2"), ("commit", "c5d6"), ("sha256", sha.as_str())] {
+            assert_eq!(info()[key], json!(value), "{key}");
+        }
     }
 
     #[test]
