@@ -17,7 +17,7 @@ Dora Bench/ and that has Dora-Bench.exe, so the update zip keeps that layout. Wi
 copies cannot update.
 
 A release holds this project's modified fork of upstream VIrage 0.7.3, the freecam tool
-(https://github.com/ERROR890/vIrager, tag v0.1.0-dora.1). It is not an official VIrage
+(https://github.com/ERROR890/vIrager, tag v0.1.0-dora.2). It is not an official VIrage
 release and keeps the upstream GPL-3.0-or-later license. Put both of its zips in artifacts/ first, and
 attach its source zip (VIRAGE_SOURCE) to every release that holds it. The SHA-256 of its virage.exe and
 virage.dll are in PINS in src-tauri/src/freecam.rs.
@@ -39,17 +39,17 @@ KIT = "activity-kit"
 TOOLS = ("meridian-cli.exe", "meridian-audit.exe")
 
 
-VIRAGE = "virage-v0.1.0-dora.1-win-x64.zip"
-VIRAGE_SHA = "7bd4fd070525351598eb75aeee0d4349af45d71604197cc2f941bd4b057a0feb"
-VIRAGE_SOURCE = "virage-v0.1.0-dora.1-source.zip"
-VIRAGE_SOURCE_SHA = "64600700e2f58f3305818051d78a6261c2d736502d1d43a1599510bde0e5f907"
+VIRAGE = "virage-v0.1.0-dora.2-win-x64.zip"
+VIRAGE_SHA = "d67c82b2eba827553b813b0970f5c9878584222ae3cb1a45bee9c4843408ec75"
+VIRAGE_SOURCE = "virage-v0.1.0-dora.2-source.zip"
+VIRAGE_SOURCE_SHA = "522ffa366e4c4a6e9986e6fdd59dc721dddda7666e945d80489ee4ec9b7409d8"
 
 
 def checked(name, sha):
     path = REPO / "artifacts" / name
     if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
         sys.exit(f"{path} is missing or not the file of the release. "
-                 "Get it from https://github.com/ERROR890/vIrager/releases/tag/v0.1.0-dora.1")
+                 "Get it from https://github.com/ERROR890/vIrager/releases/tag/v0.1.0-dora.2")
     return path
 
 

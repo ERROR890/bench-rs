@@ -23,13 +23,18 @@ const TITLE_ID: &str = "7952987A";
 const DEFAULT_FPS_CAP: u32 = 240;
 
 /// Meridian's modified fork of upstream VIrage 0.7.3 (GPL-3.0-or-later), not an official VIrage release:
-/// https://github.com/ERROR890/vIrager (tag `v0.1.0-dora.1`).
-pub const FORK_VERSION: &str = "0.1.0+dora.1";
+/// https://github.com/ERROR890/vIrager (tag `v0.1.0-dora.2`).
+pub const FORK_VERSION: &str = "0.1.0+dora.2";
 
 // VIrage release pins: the exe and dll digests must match as a pair.
-const PINS: [(&str, &str, &str); 4] = [
+const PINS: [(&str, &str, &str); 5] = [
     (
         FORK_VERSION,
+        "f9a3c0916cca9f95c09ee68afdc0bb6f2344c3d6a5aecccf1980f1172018ae2c",
+        "c778b10ccd0895b95afa41652e99b32149049c10086c4c8b4a3e547a8cef8b83",
+    ),
+    (
+        "0.1.0+dora.1",
         "c40a7fb252724c2d6f76ab4ad748049b2f4e19a77c023385b204c0982f5ef571",
         "f355287bdc07ca237b9f6050a290bf4ae443b2db6d7e2489d3302e7dd2ce00fa",
     ),
@@ -1174,6 +1179,8 @@ pub fn explain_exit(code: i32) -> Option<&'static str> {
         18 => "Frame intervals were missing or unreadable, so the run has no numbers. Read victory.log in the run folder.",
         19 => "A support tool failed: load counters, the Windows trace or process cleanup. Retry, and use an administrator terminal if it repeats.",
         20 => "virage.dll never reached the game. Check that the port runs the game, then try a load-dlls variable or a mods folder.",
+        21 => "VIrage rejected a measured run or could not write its results. Check the run folder and victory.log, then retry.",
+        22 => "VIrage could not set up the flight: the route is missing, the game build was not verified, or the hooks were refused. Check the track and game files, then retry.",
         _ => return None,
     })
 }
@@ -1481,6 +1488,13 @@ mod tests {
     fn tool_pin_pairs() {
         assert_eq!(
             match_pins(
+                "f9a3c0916cca9f95c09ee68afdc0bb6f2344c3d6a5aecccf1980f1172018ae2c",
+                "c778b10ccd0895b95afa41652e99b32149049c10086c4c8b4a3e547a8cef8b83"
+            ),
+            Some("0.1.0+dora.2")
+        );
+        assert_eq!(
+            match_pins(
                 "c40a7fb252724c2d6f76ab4ad748049b2f4e19a77c023385b204c0982f5ef571",
                 "f355287bdc07ca237b9f6050a290bf4ae443b2db6d7e2489d3302e7dd2ce00fa"
             ),
@@ -1520,17 +1534,18 @@ mod tests {
     #[test]
     fn tool_pin_halves_must_match() {
         let (_, new_exe, new_dll) = PINS[0];
-        let (_, old_exe, old_dll) = PINS[1];
+        let (old_ver, old_exe, old_dll) = PINS[1];
+        assert_eq!(old_ver, "0.1.0+dora.1");
         assert_eq!(known_pin_version(new_exe, new_dll), Ok(Some(FORK_VERSION)));
-        assert_eq!(known_pin_version(old_exe, old_dll), Ok(Some("0.7.3+dora.2")));
+        assert_eq!(known_pin_version(old_exe, old_dll), Ok(Some(old_ver)));
         assert_eq!(known_pin_version("0000", "0000"), Ok(None));
         let err = known_pin_version(new_exe, old_dll).unwrap_err();
-        assert!(err.contains(FORK_VERSION) && err.contains("0.7.3+dora.2"), "{err}");
+        assert!(err.contains(FORK_VERSION) && err.contains(old_ver), "{err}");
         assert!(err.contains("virage.exe") && err.contains("tools\\virage.dll"), "{err}");
         let err = known_pin_version(new_exe, "0000").unwrap_err();
         assert!(err.contains(FORK_VERSION) && err.contains("not from a known"), "{err}");
         let err = known_pin_version("0000", old_dll).unwrap_err();
-        assert!(err.contains("0.7.3+dora.2") && err.contains("not from a known"), "{err}");
+        assert!(err.contains(old_ver) && err.contains("not from a known"), "{err}");
     }
 
     #[test]
@@ -2233,7 +2248,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
     #[test]
     fn exit_codes_have_one_sentence_each() {
         assert!(explain_exit(0).is_none());
-        let codes = [1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+        let codes = [1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
         let mut seen: Vec<&str> = Vec::new();
         for code in codes {
             let text = explain_exit(code).unwrap_or_else(|| panic!("no text for exit code {code}"));
