@@ -116,7 +116,7 @@
         updateRecorder();
         if (said.phase === "saved" && said.file) {
           routeName = "";
-          await call("set_freecam_backend", "runner", said.file);
+          await call("set_freecam_route", said.file);
           await loadFreecam();
         }
       });
@@ -306,8 +306,7 @@
       }),
       open_folder: async (path) => await tauriInvoke("open_folder", { path }),
       freecam_state: async () => await tauriInvoke("freecam_state"),
-      set_freecam_track: async (track) => await tauriInvoke("set_freecam_track", { track }),
-      set_freecam_backend: async (backend, route = "") => await tauriInvoke("set_freecam_backend", { backend, route }),
+      set_freecam_route: async (route) => await tauriInvoke("set_freecam_route", { route }),
       delete_route: async (file) => await tauriInvoke("delete_route", { file }),
       start_recorder: async (form) => await tauriInvoke("start_recorder", {
         slug: form.slug, console: form.consoles === "both" ? "series-s" : form.consoles, fpsCap: Number(form.cap),
@@ -747,7 +746,7 @@
       `<div class="hardware-card" title="${esc(value)}"><div class="hardware-label">${label}</div><div class="hardware-value">${esc(value)}</div></div>`).join("")}</div>`;
   }
 
-  const FREECAM_KIT_DESC = "VIrage flies the same 6-zone camera route for every build, at Series S settings. You can choose Series X on the Freecam page. Results are kept separate from kit results.";
+  const FREECAM_KIT_DESC = "Meridian flies the camera along the same track for every build, at Series S settings. You can choose Series X on the Freecam page. Results are kept separate from kit results.";
   const ACTIVITY_KIT_DESC = "Plays from save games with scripted input: warm-ups 180 s, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each.";
 
   function kitDescription(label) {
@@ -979,7 +978,7 @@
     return builds.find((card) => card && card.slug === selectedBuildSlug) || null;
   }
 
-  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. 2048 MB is recommended: with the driver's 512 MB, heavy tracks such as Reference v2 can crash. Meridian sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
+  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. 2048 MB is recommended: with the driver's 512 MB, long flights can crash. Meridian sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
 
   // What the driver holds now, not what the menu asks for.
   function heapPills(heap) {
@@ -2187,13 +2186,13 @@
     try {
       freecam = await bridge.freecam_state();
     } catch (err) {
-      freecam = { native: { ok: false, message: String(err) }, history: [] };
+      freecam = { runner: { ok: false, message: String(err) }, history: [] };
     }
     if (current === "freecam" || current === "results" || current === "benchmarks") renderView();
   }
 
   function renderFreecamCompare(history) {
-    // The newest full flight of each build, per track or route, console, frame rate cap, VIrage version and kit rules: only those are comparable.
+    // The newest full flight of each build, per track or route, console, frame rate cap and kit rules (and VIrage version up to v0.3): only those are comparable.
     const groups = new Map();
     for (const flight of history) {
       const fps = flight.measured?.fps;
@@ -2271,37 +2270,25 @@
     </div>`;
   }
 
-  const FREECAM_BACKENDS = [
-    { value: "native", label: "Meridian (default)" },
-    { value: "runner", label: "Meridian routes (test version)" },
-  ];
-
-  /** True when the chosen flight program has all it needs for a flight. */
+  /** True when the flight program has all it needs for a flight. */
   function freecamToolReady() {
-    return freecam?.backend === "runner" ? Boolean(freecam.runner?.ok && freecam.routes?.length) : Boolean(freecam?.native?.ok);
+    return Boolean(freecam?.runner?.ok && freecam.routes?.length);
   }
 
   function renderRouteRows() {
+    if (!freecam) return `<span></span><div class="hint">Loading...</div>`;
     const routes = freecam.routes || [];
     const route = routes.find((r) => r.file === freecam.route);
+    const about = (r) => r.track ? `${r.name} (track, ${r.zones} zones)` : r.name;
     const note = !freecam.runner?.ok ? freecam.runner?.message || "Meridian's own flight program is missing."
       : !route ? "There is no route yet. Record one below."
-      : `${Math.round(route.seconds)} s, ${route.time_of_day || "-"}, weather ${route.weather || "-"}. ${route.bundled ? "Comes with Meridian." : "Recorded on this PC."}`;
-    return `<label class="field-label" for="freecamRoute">Route</label>
+      : `${Math.round(route.seconds)} s, ${route.track ? "starts at " : ""}${route.time_of_day || "-"}, weather ${route.weather || "-"}. ${route.bundled ? "Comes with Meridian." : "Recorded on this PC."} The queue flies it too.`;
+    return `<label class="field-label" for="freecamRoute">Track or route</label>
           <div class="freecam-tool">
-            ${routes.length ? selectHtml("freecamRoute", routes.map((r) => ({ value: r.file, label: r.name, title: cleanPath(r.file) })), freecam.route) : `<div class="hint">None</div>`}
+            ${routes.length ? selectHtml("freecamRoute", routes.map((r) => ({ value: r.file, label: about(r), title: cleanPath(r.file) })), freecam.route) : `<div class="hint">None</div>`}
             ${route && !route.bundled ? `<button class="btn btn-sm btn-danger" id="freecamRouteDelete">Delete</button>` : ""}
           </div>
           <span></span><div class="hint ${freecam.runner?.ok && route ? "" : "freecam-warn"}">${esc(note)}</div>`;
-  }
-
-  function renderTrackRows() {
-    const tracks = freecam?.tracks || [];
-    if (!tracks.length) return "";
-    const options = tracks.map((track, index) => ({ value: track.name, label: `${track.label}, ${track.zones} zones${index ? "" : " (default)"}`, title: track.name }));
-    return `<label class="field-label" for="freecamTrack">Track</label>
-          ${selectHtml("freecamTrack", options, freecam.track)}
-          <span></span><div class="hint">Reference v2 has 7 zones: it flies the fast drive twice, at 150 and at 220 km/h, so each flight takes about 3 minutes longer. Its results are only compared with other v2 flights. The queue flies with this track too.</div>`;
   }
 
   /** The state of the recorder in words, and which of its buttons work now. */
@@ -2354,12 +2341,6 @@
     Object.entries(view.enabled).forEach(([id, on]) => { $(`#${id}`).disabled = !on; });
   }
 
-  function renderNativeRows() {
-    const note = freecam?.native?.ok ? "Meridian's built-in flight runner (0.1.0+meridian.1). Flights along the same track and runner version are compared together."
-      : freecam?.native?.message || "Meridian's flight program is missing.";
-    return `<span></span><div class="hint ${freecam?.native?.ok ? "" : "freecam-warn"}">${esc(freecam ? note : "Loading...")}</div>`;
-  }
-
   function renderFreecam() {
     const history = Array.isArray(freecam?.history) ? freecam.history : [];
     const builds = (state.builds || []).filter((card) => card && !card.blocked && buildHasExe(card));
@@ -2367,18 +2348,13 @@
       freecamForm.slug = (builds.find((card) => card.slug === selectedBuildSlug) || builds[0] || {}).slug || "";
     }
     const running = Boolean(state.live?.running);
-    const own = freecam?.backend === "runner";
-    const zones = freecam?.tracks?.find((track) => track.name === freecam.track)?.zones;
     const ready = freecamToolReady() && freecamForm.slug && !running;
     return `<div class="view">
       <div class="glass-card">
         <h2 class="card-title">Freecam Flight</h2>
-        <p class="card-sub">${own ? "Flies the camera along the chosen route." : `Flies the same camera route${zones ? ` through ${zones} zones` : ""} for every build.`} The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
+        <p class="card-sub">Flies the camera along the same track or route for every build. The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
         <div class="freecam-form">
-          <label class="field-label" for="freecamBackend">Flight program</label>
-          ${selectHtml("freecamBackend", FREECAM_BACKENDS, freecam?.backend || "native")}
-          ${own ? renderRouteRows() : `${renderNativeRows()}
-          ${renderTrackRows()}`}
+          ${renderRouteRows()}
           <label class="field-label" for="freecamBuild">Build</label>
           ${builds.length ? selectHtml("freecamBuild", builds.map((card) => ({ value: card.slug, label: card.name || card.slug })), freecamForm.slug)
             : `<div class="hint">No build has an exe yet. Build one on the Benchmarks page first.</div>`}
@@ -2396,7 +2372,7 @@
         </div>
         <div class="flight-why ${freecamNotice ? "" : "hidden"}" id="freecamNotice" role="status">${esc(freecamNotice)}</div>
       </div>
-      ${own ? renderRecorder() : ""}
+      ${renderRecorder()}
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
         <span class="state" id="liveState">IDLE</span>
@@ -2426,13 +2402,7 @@
 
   function wireFreecam() {
     const on = (sel, event, fn) => { const el = $(sel); if (el) el[event] = () => fn(el); };
-    on("#freecamBackend", "onchange", async (el) => { await call("set_freecam_backend", el.value); await loadFreecam(); });
-    on("#freecamTrack", "onchange", async (el) => {
-      const result = await call("set_freecam_track", el.value);
-      showFreecamNotice(result?.ok ? "" : result?.message);
-      await loadFreecam();
-    });
-    on("#freecamRoute", "onchange", async (el) => { await call("set_freecam_backend", "runner", el.value); await loadFreecam(); });
+    on("#freecamRoute", "onchange", async (el) => { await call("set_freecam_route", el.value); await loadFreecam(); });
     on("#freecamRouteDelete", "onclick", async () => {
       const route = freecam.routes.find((r) => r.file === freecam.route);
       if (!route || !window.confirm(`Delete the route "${route.name}"? This cannot be undone. Results of earlier flights stay.`)) return;

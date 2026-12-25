@@ -1,6 +1,6 @@
 /target/
 /audit/target/
-/flight/dll/target/
+/runner/target/
 /artifacts/
 .orch/
 logs/

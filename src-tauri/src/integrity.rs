@@ -1671,7 +1671,7 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         if let Some(ini) = settings_ini {
             dir.write("settings/7952987A/settings.ini", ini);
         }
-        let track = crate::freecam::REFERENCE_TRACK_SHA256;
+        let track = crate::console::REFERENCE_TRACK_SHA256;
         let freecam = json!({
             "kind": "freecam",
             "slug": "larp-6a9850",

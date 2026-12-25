@@ -1,2 +1,0 @@
-# Only for the tests of Meridian: two short passes for flight/testdata/fake_port.rs.
-include = [{ track = "test-zone" }]

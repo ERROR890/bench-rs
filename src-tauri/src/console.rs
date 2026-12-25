@@ -7,11 +7,11 @@ pub const TRACK: &str = "virage-reference";
 pub const REFERENCE_TRACK_SHA256: &str =
     "2bac4a4037b3751c0e63d00b4e2539532c882459bea67dd40f024c6a37cb428c";
 
-/// A VIrage track that Meridian knows. Flights are compared per track, by `sha256`: it is VIrage's own digest of the
-/// track file and of every zone file it includes, so it is not the digest of the file alone.
+/// A track of VIrage, which flew Meridian's flights up to v0.3. Meridian no longer has the tracks, only what it needs
+/// to read and check saved flights. `sha256` covers the track file and every zone file it includes.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Track {
-    /// VIrage's name for it, and its file in `tracks` without `.toml`.
+    /// VIrage's name for it.
     pub name: &'static str,
     pub sha256: &'static str,
     pub zones: usize,
@@ -45,14 +45,6 @@ impl Track {
     /// The track of a saved setting. An empty or unknown value means the default.
     pub fn stored(name: &str) -> &'static Track {
         Track::named(name).unwrap_or_else(Track::default_track)
-    }
-
-    /// The track that someone asked for by name.
-    pub fn parse(text: &str) -> Result<&'static Track, String> {
-        Track::named(text).ok_or_else(|| {
-            let known: Vec<&str> = TRACKS.iter().map(|track| track.name).collect();
-            format!("Unknown track '{text}'. Use {}.", known.join(" or "))
-        })
     }
 }
 
@@ -125,14 +117,9 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_value_falls_back_to_the_default_and_a_typed_one_does_not() {
+    fn an_unknown_saved_name_means_the_default() {
         for (saved, name) in [("virage-reference-v2", TRACKS[1].name), ("virage-reference", TRACK), ("", TRACK), ("virage-reference-v3", TRACK)] {
             assert_eq!(Track::stored(saved).name, name, "{saved}");
-        }
-        assert_eq!(Track::parse(" virage-reference-v2 "), Ok(&TRACKS[1]));
-        for wrong in ["", "v3", "virage-reference-v3", "../virage-reference"] {
-            let error = Track::parse(wrong).unwrap_err();
-            assert!(error.contains("virage-reference or virage-reference-v2"), "{error}");
         }
     }
 }

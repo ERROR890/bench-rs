@@ -5,15 +5,14 @@
 use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
-pub use crate::console::{Console, Track, REFERENCE_TRACK_SHA256, TRACK};
+pub use crate::console::{Console, Track, TRACK};
 
 const TITLE_ID: &str = "7952987A";
 const DEFAULT_FPS_CAP: u32 = 240;
@@ -87,27 +86,6 @@ pub struct Tool {
     pub exe: PathBuf,
     pub version: Option<String>,
     pub verified: bool,
-}
-
-pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let read = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
-        };
-        hasher.update(&buf[..read]);
-    }
-    Ok(hex(&hasher.finalize()))
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1046,11 +1024,6 @@ fn low_1pct(values: &[f64]) -> Option<f64> {
     }
 }
 
-/// VIrage counts the frames a game hands to DXGI, so it sees none of a game that uses Vulkan.
-pub fn vulkan_message(build: &str) -> String {
-    format!("'{build}' shows its frames through Vulkan. Freecam can only count DirectX frames, so it cannot measure this build. Use the Activity Kit for it.")
-}
-
 /// For a flight that VIrage ended as frozen (exit code 14) without having counted one frame since the
 /// game started: such a game most likely did not freeze.
 pub const NEVER_COUNTED: &str = "VIrage counted no frame of this build at all, not even while it loaded. The build may show its frames through Vulkan, and freecam can only count DirectX frames. Use the Activity Kit for it.";
@@ -1068,63 +1041,12 @@ pub fn never_counted(run_dir: &Path) -> bool {
     })
 }
 
-/// One plain sentence per VIrage exit code: what went wrong and what to try.
-/// Exit code 0 and unknown codes have nothing to explain.
-pub fn explain_exit(code: i32) -> Option<&'static str> {
-    Some(match code {
-        1 => "The flight stopped without a specific cause. Read the reason in run.json in the run folder.",
-        2 => "The command line, track or local files were invalid and no run was started. Check the paths and the track name.",
-        3 => "All zones flew but other programs loaded the PC too much during the capture. Close them and fly again for comparable numbers.",
-        4 => "The flight was cancelled by the operator. Start it again when the PC is free.",
-        10 => "The camera flight stopped with a scenario error. Read failure.event in run.json, fix the track or settings and retry.",
-        11 => "No flight started in time. A first launch can compile shaders for a long time; check the game starts, then retry.",
-        12 => "A flight had started but an expected event did not arrive in time. Check victory.log to see where it stopped, then retry.",
-        13 => "The game process ended during the flight. Its exit code is in run.json; check the game and the port, then retry.",
-        14 => "No frame was presented for 20 s (12 s with the official VIrage) during the capture, so the game froze. Lower the settings or check the build, then retry.",
-        15 => "The port could not write a game save. Check that its data folder is writable, then retry.",
-        16 => "Background load stayed above the limits before the launch. Close other programs and wait for the PC to be idle.",
-        17 => "The flight events did not match the track order, timing or start position. Check the track and the build, then retry.",
-        18 => "Frame intervals were missing or unreadable, so the run has no numbers. Read victory.log in the run folder.",
-        19 => "A support tool failed: load counters, the Windows trace or process cleanup. Retry, and use an administrator terminal if it repeats.",
-        20 => "virage.dll never reached the game. Check that the port runs the game, then try a load-dlls variable or a mods folder.",
-        21 => "The flight program rejected a measured run or could not write its results. Check the run folder and victory.log, then retry.",
-        22 => "The flight program could not set up the flight: the route is missing, the game build was not verified, or the hooks were refused. Check the track and game files, then retry.",
-        _ => return None,
-    })
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Progress {
     pub zone: u32,
     pub zones: u32,
     pub phase: String,
     pub fraction: f64,
-}
-
-/// One line of virage.exe stdout as flight progress, or None when the line
-/// says nothing about progress (zone previews, the run folder, the final
-/// status line, unknown events).
-pub fn progress(line: &str) -> Option<Progress> {
-    let rest = line.trim().strip_prefix("Flyover: pass ")?;
-    let (index, event) = rest.split_once(' ')?;
-    let (zone_text, zones_text) = index.split_once('/')?;
-    let zone: u32 = zone_text.parse().ok()?;
-    let zones: u32 = zones_text.parse().ok()?;
-    if zones == 0 {
-        return None;
-    }
-    let (phase, fraction) = match event.trim() {
-        "setup teleport" | "setup spawn" => ("Setting up", 0.05),
-        "phase warmup" => ("Warming up", 0.12),
-        "phase flight" => ("Flying", 0.25),
-        "checkpoint quarter" => ("Flying 25%", 0.50),
-        "checkpoint half" => ("Flying 50%", 0.70),
-        "checkpoint three_quarters" => ("Flying 75%", 0.88),
-        "finish flyover" => ("Recorded", 1.0),
-        _ => return None,
-    };
-    let done = f64::from(zone.saturating_sub(1)) + fraction;
-    Some(Progress { zone, zones, phase: phase.to_string(), fraction: (done / f64::from(zones)).min(1.0) })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1134,16 +1056,12 @@ pub struct Meta<'a> {
     pub fps_cap: u32,
     pub started_utc: &'a str,
     pub tool: &'a Tool,
-    /// The track the flight was asked to fly.
-    pub track: &'static Track,
 }
 
 /// The flight summary saved as freecam.json. Results are local only, so the
-/// summary always carries ranked false and marks whether the measured flight
-/// ran the reference track (`reference_track`, only the default one) and whether
-/// it is complete and ran the track it was asked to fly (`comparable`).
+/// summary always carries ranked false. The backend adds which route flew and
+/// whether the numbers can be compared (`FlightBackend::describe`).
 pub fn summary(meta: &Meta, warmup: Option<&Report>, measured: Option<&Report>) -> Value {
-    let flew = |sha256: &str| measured.is_some_and(|r| r.track_sha256.as_deref() == Some(sha256));
     json!({
         "kind": "freecam",
         "build": meta.build,
@@ -1151,14 +1069,8 @@ pub fn summary(meta: &Meta, warmup: Option<&Report>, measured: Option<&Report>) 
         "console_label": meta.console.label(),
         "fps_cap": effective_cap(meta.fps_cap),
         "started_utc": meta.started_utc,
-        "track": meta.track.name,
-        "zones": meta.track.zones,
         "ranked": false,
         "tool": serde_json::to_value(meta.tool).unwrap_or(Value::Null),
-        // From VIrage's own report, so a flight without one stays unlabelled.
-        "virage_version": measured.or(warmup).and_then(|r| r.virage_version.as_deref()),
-        "reference_track": flew(REFERENCE_TRACK_SHA256),
-        "comparable": measured.is_some_and(Report::complete) && flew(meta.track.sha256),
         "status": match measured { Some(r) => json!(r.status), None => Value::Null },
         "complete": measured.map(Report::complete).unwrap_or(false),
         "warmup": match warmup { Some(r) => report_json(r), None => Value::Null },
@@ -1350,6 +1262,7 @@ pub fn history(root: &Path) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::console::REFERENCE_TRACK_SHA256;
     use std::fs;
 
     struct TempDir(PathBuf);
@@ -1392,17 +1305,6 @@ mod tests {
         assert!(page.contains(&format!("consoles: \"{}\"", Console::DEFAULT.id())), "the page starts with the same console");
         assert_eq!(x.resolution(), "3840x2160");
         assert_eq!(x.id(), "series-x");
-    }
-
-    #[test]
-    fn sha256_of_empty_file() {
-        let guard = TempDir::new("shaempty");
-        let path = guard.path().join("empty.bin");
-        fs::write(&path, b"").unwrap();
-        assert_eq!(
-            sha256_file(&path).unwrap(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
     }
 
     fn kit() -> Value {
@@ -1960,82 +1862,7 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         fs::write(&file, "qpc_ticks,qpc_hz,swap_chain,sync_interval,flags\n1,10,0x1,0,0\n").unwrap();
         assert!(!never_counted(&dir), "it froze later");
         fs::remove_dir_all(&dir).unwrap();
-        for text in [vulkan_message("qfv"), NEVER_COUNTED.to_string()] {
-            assert!(text.contains("Use the Activity Kit") && !text.contains('\u{2014}'));
-        }
-    }
-
-    #[test]
-    fn exit_codes_have_one_sentence_each() {
-        assert!(explain_exit(0).is_none());
-        let codes = [1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
-        let mut seen: Vec<&str> = Vec::new();
-        for code in codes {
-            let text = explain_exit(code).unwrap_or_else(|| panic!("no text for exit code {code}"));
-            assert!(text.ends_with('.'), "code {code} should be a full sentence");
-            assert!(!text.contains('\u{2014}'), "no em dashes in user messages");
-            assert!(!seen.contains(&text), "code {code} repeats an earlier text");
-            seen.push(text);
-        }
-        for unknown in [5, 9, 42, 99, -1] {
-            assert!(explain_exit(unknown).is_none(), "code {unknown} is not a VIrage code");
-        }
-    }
-
-    #[test]
-    fn progress_line_sequence() {
-        let preview = [
-            "Track virage-reference: pass 1/6 abismo-key-road",
-            "Track virage-reference: pass 2/6 vice-city-downtown-1",
-            "Track virage-reference: pass 3/6 atlantic-coast",
-            "Track virage-reference: pass 4/6 port-gellhorn-road",
-            "Track virage-reference: pass 5/6 jason-house",
-            "Track virage-reference: pass 6/6 fast-drive",
-        ];
-        for line in preview {
-            assert!(progress(line).is_none(), "preview line must not be progress: {line}");
-        }
-        assert!(progress("Run: D:\\runs\\flight1").is_none());
-        let sequence = [
-            ("Flyover: pass 1/6 setup teleport", 1u32, "Setting up", 0.05),
-            ("Flyover: pass 1/6 phase warmup", 1, "Warming up", 0.12),
-            ("Flyover: pass 1/6 phase flight", 1, "Flying", 0.25),
-            ("Flyover: pass 1/6 checkpoint quarter", 1, "Flying 25%", 0.50),
-            ("Flyover: pass 1/6 checkpoint half", 1, "Flying 50%", 0.70),
-            ("Flyover: pass 1/6 checkpoint three_quarters", 1, "Flying 75%", 0.88),
-            ("Flyover: pass 1/6 finish flyover", 1, "Recorded", 1.0),
-            ("Flyover: pass 2/6 setup teleport", 2, "Setting up", 0.05),
-            ("Flyover: pass 2/6 phase flight", 2, "Flying", 0.25),
-            ("Flyover: pass 6/6 finish flyover", 6, "Recorded", 1.0),
-        ];
-        for (line, zone, phase, fraction) in sequence {
-            let step = progress(line).unwrap();
-            assert_eq!(step.zone, zone, "line {line}");
-            assert_eq!(step.zones, 6, "line {line}");
-            assert_eq!(step.phase, phase, "line {line}");
-            // The fraction covers the whole flight, not only the current zone.
-            let expected = (f64::from(zone - 1) + fraction) / 6.0;
-            assert!((step.fraction - expected).abs() < 1e-9, "line {line}");
-        }
-        assert!(progress("complete: D:\\runs\\flight1\\run.json").is_none());
-        assert!(progress("Flyover: pass x/6 phase flight").is_none());
-        assert!(progress("Flyover: pass 1/6 some unknown event").is_none());
-        assert!(progress("").is_none());
-    }
-
-    #[test]
-    fn progress_of_seven_zones() {
-        assert!(progress("Track virage-reference-v2: pass 7/7 fast-drive/220kmh-day-night").is_none());
-        for (line, zone, fraction) in [
-            ("Flyover: pass 1/7 finish flyover", 1u32, 1.0 / 7.0),
-            ("Flyover: pass 6/7 finish flyover", 6, 6.0 / 7.0),
-            ("Flyover: pass 7/7 checkpoint half", 7, 6.7 / 7.0),
-            ("Flyover: pass 7/7 finish flyover", 7, 1.0),
-        ] {
-            let step = progress(line).unwrap();
-            assert_eq!((step.zone, step.zones), (zone, 7), "line {line}");
-            assert!((step.fraction - fraction).abs() < 1e-9, "line {line}");
-        }
+        assert!(NEVER_COUNTED.contains("Use the Activity Kit") && !NEVER_COUNTED.contains('\u{2014}'));
     }
 
     fn zone_passes_json() -> Value {
@@ -2570,7 +2397,6 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             fps_cap: 0,
             started_utc: "2026-12-22T10:15:30Z",
             tool: &tool,
-            track: Track::default_track(),
         };
         let warmup = sample_report("contaminated", Some(REFERENCE_TRACK_SHA256), Some(50.0));
         let measured = sample_report("complete", Some(REFERENCE_TRACK_SHA256), Some(61.0));
@@ -2581,15 +2407,10 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         assert_eq!(summary["console_label"], json!("Series X"));
         assert_eq!(summary["fps_cap"], json!(240), "a requested 0 cap means 240");
         assert_eq!(summary["started_utc"], json!("2026-12-22T10:15:30Z"));
-        assert_eq!(summary["track"], json!(TRACK));
-        assert_eq!(summary["zones"], json!(6));
         assert_eq!(summary["ranked"], json!(false), "results are local only");
-        assert_eq!(summary["reference_track"], json!(true));
-        assert_eq!(summary["comparable"], json!(true));
         assert_eq!(summary["status"], json!("complete"));
         assert_eq!(summary["tool"]["verified"], json!(true));
         assert_eq!(summary["tool"]["version"], json!("0.1.0+meridian.1"));
-        assert_eq!(summary["virage_version"], json!("0.1.0+meridian.1"), "from run.json");
         assert_eq!(summary["measured"]["status"], json!("complete"));
         assert_eq!(summary["measured"]["fps"], json!(61.0));
         assert_eq!(summary["measured"]["fps_mean_of_passes"], json!(61.0));
@@ -2607,46 +2428,26 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             fps_cap: 240,
             started_utc: "2026-12-22T10:15:30Z",
             tool: &tool,
-            track: Track::default_track(),
         };
         let summary = summary(&meta, None, None);
         assert!(summary["measured"].is_null());
         assert!(summary["warmup"].is_null());
         assert!(summary["status"].is_null());
-        assert_eq!(summary["reference_track"], json!(false));
-        assert_eq!(summary["comparable"], json!(false));
+        assert_eq!(summary["complete"], json!(false));
         assert_eq!(summary["ranked"], json!(false));
     }
 
-    #[test]
-    fn summary_flags_foreign_track() {
-        let tool = Tool { exe: PathBuf::from(r"D:\Meridian\meridian-cli.exe"), version: None, verified: false };
-        let meta = Meta {
-            build: "mybuild",
-            console: Console::S,
-            fps_cap: 240,
-            started_utc: "2026-12-22T10:15:30Z",
-            tool: &tool,
-            track: Track::default_track(),
-        };
-        let measured = sample_report(
-            "complete",
-            Some("0000000000000000000000000000000000000000000000000000000000000000"),
-            Some(60.0),
-        );
-        let summary = summary(&meta, None, Some(&measured));
-        assert_eq!(summary["reference_track"], json!(false));
-        assert_eq!(summary["comparable"], json!(false), "numbers are not comparable without the reference track");
-    }
-
-    /// The saved summary of a complete flight that was asked to fly `asked` and reported `sha256`.
+    /// What Meridian up to v0.3 saved for a complete flight that was asked to fly `asked` and reported `sha256`.
     fn flown(asked: &'static Track, sha256: Option<&str>) -> Value {
         let tool = Tool { exe: PathBuf::from(r"D:\Meridian\meridian-cli.exe"), version: None, verified: false };
-        let meta = Meta { build: "mybuild", console: Console::S, fps_cap: 240, started_utc: "2026-12-25T10:15:30Z", tool: &tool, track: asked };
+        let meta = Meta { build: "mybuild", console: Console::S, fps_cap: 240, started_utc: "2026-12-25T10:15:30Z", tool: &tool };
         let mut report = sample_report("complete", sha256, Some(60.0));
         while report.passes.len() < asked.zones { report.passes.push(report.passes[0].clone()); }
         report.zones = asked.zones;
-        summary(&meta, None, Some(&report))
+        let mut flight = summary(&meta, None, Some(&report));
+        (flight["track"], flight["zones"]) = (json!(asked.name), json!(asked.zones));
+        (flight["reference_track"], flight["comparable"]) = (json!(sha256 == Some(REFERENCE_TRACK_SHA256)), json!(sha256 == Some(asked.sha256)));
+        flight
     }
 
     #[test]

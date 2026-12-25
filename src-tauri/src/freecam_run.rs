@@ -1,10 +1,9 @@
-//! Freecam benchmark: starts the user's own VIrage (`virage.exe`) as a normal child process, first a
+//! Freecam benchmark: starts `meridian-runner` as a normal child process, first a
 //! warm-up flight that fills the shader cache, then the measured flight. Everything stays in
 //! `<work folder>\freecam`; the kits, their results and the game folder are not touched.
 use super::*;
-use crate::console::TRACKS;
-use crate::freecam::{self, Console, Track};
-use crate::flight_backend::{EventSink, FlightBackend, Program};
+use crate::freecam::{self, Console};
+use crate::flight_backend::{EventSink, FlightBackend};
 use crate::{audit, preflight};
 
 pub(crate) const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
@@ -495,7 +494,7 @@ impl Flight {
 
     /// Writes freecam.json (numbers) and gate_receipt.json (log check) into the flight folder.
     fn save(&self, console: &Console, flight: &Path, started_utc: &str, warmup: Option<&Flown>, measured: Option<&Flown>, wiped: Option<bool>) {
-        let meta = freecam::Meta { build: &self.name, console: *console, fps_cap: self.fps_cap, started_utc, tool: self.backend.tool(), track: self.backend.track() };
+        let meta = freecam::Meta { build: &self.name, console: *console, fps_cap: self.fps_cap, started_utc, tool: self.backend.tool() };
         let warm_report = warmup.and_then(|flown| flown.report.as_ref());
         let report = measured.and_then(|flown| flown.report.as_ref());
         let mut summary = freecam::summary(&meta, warm_report, report);
@@ -505,9 +504,7 @@ impl Flight {
         summary["rules"] = self.switches["rules"].clone();
         summary["nvidia_heap"] = json!(self.nvidia_heap);
         summary["cancelled"] = json!(self.aborted());
-        let other_track = freecam::track_mismatch(&summary);
-        if let Some(reason) = &other_track { log(&*self.sink, "stderr", format!("Freecam: {}", reason)); }
-        summary["note"] = json!(measured.or(warmup).and_then(|flown| flown.exit_note).or(other_track.as_deref()));
+        summary["note"] = json!(measured.or(warmup).and_then(|flown| flown.exit_note));
         if let Some(flown) = measured.or(warmup) {
             if !flown.report.as_ref().is_some_and(|r| r.complete()) {
                 // The game's exit code only says that it was ended, so it is no crash.
@@ -542,7 +539,6 @@ impl Flight {
                 summary["comparable"] = json!(false);
                 checked.hold(&reason);
             }
-            if let Some(reason) = &other_track { checked.hold(reason); }
             let run_status = if report.is_some_and(|r| r.complete()) { "COMPLETED" } else { "FAILED" };
             let run_dir = flight.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let mut receipt = checked.to_json(&run_dir, &memguard::utc_now_rfc3339(), run_status);
@@ -588,18 +584,6 @@ fn last_fps(log: &str) -> Option<String> {
     })
 }
 
-/// The track that this project flies.
-fn chosen_track(project: &Value) -> &'static Track { Track::stored(text(project, "freecam_track")) }
-
-/// Meridian's built-in flight runner for `track`.
-#[cfg(windows)]
-fn native(program: Option<&Path>, track: &'static Track) -> Result<Arc<dyn FlightBackend>, String> {
-    Ok(Arc::new(crate::flight_backend::Native::new(program, track)?))
-}
-
-#[cfg(not(windows))]
-fn native(_: Option<&Path>, _: &'static Track) -> Result<Arc<dyn FlightBackend>, String> { Err("Meridian's flight program needs Windows.".into()) }
-
 #[tauri::command]
 pub(crate) async fn freecam_state() -> Value {
     tokio::task::spawn_blocking(|| {
@@ -613,24 +597,10 @@ pub(crate) async fn freecam_state() -> Value {
         }
         let own = runner::find_tool(project, std::env::current_exe().ok().as_deref());
         let routes = routes::list(project, own.as_ref().ok().map(|tool| tool.exe.as_path()));
-        let route = routes::chosen(project, &routes).map(|file| display_path(&file));
-        let tracks: Vec<Value> = TRACKS.iter().map(|track| json!({"name": track.name, "label": track.label, "zones": track.zones})).collect();
-        json!({"tracks": tracks, "track": chosen_track(project).name, "backend": Program::chosen(project).id(),
-            "native": native(std::env::current_exe().ok().as_deref(), chosen_track(project)).map_or_else(|message| json!({"ok": false, "message": message}), |_| json!({"ok": true})),
-            "runner": {"ok": own.is_ok(), "message": own.err()}, "routes": routes, "route": route, "root": root.to_string_lossy(),
+        let route = routes::chosen(project, &routes).map(|route| display_path(&route.file));
+        json!({"runner": {"ok": own.is_ok(), "message": own.err()}, "routes": routes, "route": route, "root": root.to_string_lossy(),
             "game": text(project, "game"), "history": history})
     }).await.unwrap_or(Value::Null)
-}
-
-/// The track for flights, also for the ones in the queue.
-#[tauri::command]
-pub(crate) fn set_freecam_track(track: String) -> Result<Value, String> {
-    let track = match Track::parse(&track) { Ok(track) => track, Err(message) => return Ok(json!({"ok": false, "message": message})) };
-    let mut st = read_state();
-    let idx = active_index(&st);
-    st["projects"][idx]["freecam_track"] = json!(track.name);
-    write_state(&st)?;
-    Ok(json!({"ok": true}))
 }
 
 /// Starts the game with the route recorder. `console`: "series-s" or "series-x".
@@ -649,7 +619,7 @@ pub(crate) async fn start_recorder(app: AppHandle, state: State<'_, AppState>, s
         let project = active_project(&read_state()).clone();
         let recorder = runner::Runner::to_record(&project, std::env::current_exe().ok().as_deref(), format!("route-{stamp}"))?;
         fs::create_dir_all(routes::own_folder(&project)).map_err(|err| format!("Could not create the folder for routes: {}", err))?;
-        prepare(Arc::new(app), parts_for_prepare, slug, fps_cap, true, None, false, None, None, None, Some(Arc::new(recorder)))
+        prepare(Arc::new(app), parts_for_prepare, slug, fps_cap, true, None, false, None, None, Some(Arc::new(recorder)))
     }).await.map_err(|err| err.to_string())?;
     let flight = match prepared { Ok(flight) => Flight { lock, ..flight }, Err(message) => return refuse(message) };
     {
@@ -733,7 +703,7 @@ async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, conso
         let app_for_prepare: Arc<dyn EventSink> = Arc::new(app);
         let parts_for_prepare = parts.clone();
         let item_id_for_prepare = queue_item_id.clone();
-        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare, None, None, None)).await.map_err(|err| err.to_string())? {
+        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare, None, None)).await.map_err(|err| err.to_string())? {
             Ok(flight) => flight,
             Err(message) => {
                 if let Some(id) = queue_item_id.as_deref() { set_queue_status(Some(id), "error", &message); }
@@ -783,15 +753,14 @@ impl From<&AppState> for AppStateParts {
 }
 
 /// The flight of the command line: one build, with the console settings, cap and warm-up of a queued flight.
-/// `track` and `program`: the ones for this flight, or None for the project's own.
-pub(crate) fn prepare_for_cli(sink: Arc<dyn EventSink>, slug: String, track: Option<&'static Track>, program: Option<Program>, lock: Arc<RunLock>) -> Result<Flight, String> {
-    let flight = prepare(sink, AppStateParts::from(&AppState::default()), slug, 240, false, None, false, None, track, program, None)?;
+/// `route`: the name of the track or route for this flight, or None for the project's own.
+pub(crate) fn prepare_for_cli(sink: Arc<dyn EventSink>, slug: String, route: Option<String>, lock: Arc<RunLock>) -> Result<Flight, String> {
+    let flight = prepare(sink, AppStateParts::from(&AppState::default()), slug, 240, false, None, false, None, route, None)?;
     Ok(Flight { lock: Some(lock), ..flight })
 }
 
-/// `track` and `flies`: what flies in place of the project's track and flight program. `backend`: what flies in place of
-/// any of them, for the route recorder.
-fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>, track: Option<&'static Track>, flies: Option<Program>, backend: Option<Arc<dyn FlightBackend>>) -> Result<Flight, String> {
+/// `route`: the name of what flies in place of the project's track or route. `backend`: the route recorder.
+fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>, route: Option<String>, backend: Option<Arc<dyn FlightBackend>>) -> Result<Flight, String> {
     let st = read_state();
     let project = active_project(&st);
     let mut slug = slug.trim().to_string();
@@ -809,25 +778,16 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
     let source = build_source_for(project, &item, &slug);
     if let Some(reason) = blocked_build_reason(&slug, &name, &source) { return Err(reason); }
     let program = std::env::current_exe().ok();
-    let flies = flies.unwrap_or_else(|| Program::chosen(project));
-    let own_runner = backend.is_some() || flies == Program::Runner;
-    let backend: Arc<dyn FlightBackend> = if let Some(backend) = backend {
-        backend
-    } else if own_runner {
-        if track.is_some() { return Err("A track is only for Meridian's built-in flight runner, and this project is set to custom Meridian routes. Choose Meridian on the Freecam page first.".into()); }
-        log(&*sink, "stdout", "Freecam: Meridian's custom-route runner.".to_string());
-        Arc::new(runner::Runner::to_fly(project, program.as_deref())?)
-    } else {
-        let track = track.unwrap_or_else(|| chosen_track(project));
-        let native = native(program.as_deref(), track)?;
-        log(&*sink, "stdout", format!("Freecam: Meridian native flight runner {}.", native.tool().version.as_deref().unwrap_or("")));
-        log(&*sink, "stdout", format!("Freecam: track {}, {} zones ({}).", track.label, track.zones, track.name));
-        native
+    let backend: Arc<dyn FlightBackend> = match backend {
+        Some(backend) => backend,
+        None => {
+            let runner = runner::Runner::to_fly(project, program.as_deref(), route.as_deref())?;
+            log(&*sink, "stdout", format!("Freecam: {}.", runner.what_flies()));
+            Arc::new(runner)
+        }
     };
     let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
     if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
-    // VIrage counts DirectX frames only. The runner measures with PresentMon, which sees Vulkan too.
-    if !own_runner && preflight::probe_exe(&build_exe).is_ok_and(|probe| probe.vulkan_only()) { return Err(freecam::vulkan_message(&name)); }
     let game_exe = PathBuf::from(text(project, "game"));
     if !game_exe.is_file() { return Err("Set the game's exe in Settings first.".into()); }
     let work = work_dir(project);
@@ -891,7 +851,7 @@ mod tests {
         fn continue_queue(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> { Box::pin(async {}) }
     }
 
-    /// Stands in for virage.exe: runs a command line and says that all zones flew.
+    /// Stands in for meridian-runner.exe: runs a command line and says that all zones flew.
     struct Pretend { tool: freecam::Tool, line: &'static str }
 
     impl FlightBackend for Pretend {
@@ -902,7 +862,13 @@ mod tests {
             command.args(["/D", "/C", self.line]);
             command
         }
-        fn progress(&self, line: &str) -> Option<freecam::Progress> { freecam::progress(line) }
+        fn progress(&self, line: &str) -> Option<freecam::Progress> {
+            let (zone, zones) = line.strip_prefix("zone ")?.trim().split_once('/')?;
+            let (zone, zones) = (zone.parse().ok()?, zones.parse().ok()?);
+            Some(freecam::Progress { zone, zones, phase: "Recorded".into(), fraction: f64::from(zone) / f64::from(zones) })
+        }
+        fn live_log(&self, _: &Path) -> Option<PathBuf> { None }
+        fn describe(&self, _: &mut Value) {}
         fn explain_exit(&self, _: i32) -> Option<&'static str> { None }
         fn read(&self, _: &Path, _: i32, exit_note: Option<&'static str>) -> Result<Landed, String> {
             let pass = |index| freecam::Pass { index, name: String::new(), status: "complete".into(), fps: Some(60.0), low1: None, p50_ms: None,
@@ -924,24 +890,16 @@ mod tests {
             fps_cap: 240, skip_warmup: true, nvidia_heap: None }
     }
 
-    fn tool() -> freecam::Tool { freecam::Tool { exe: PathBuf::from("D:/Meridian/meridian-cli.exe"), version: Some("0.1.0+meridian.1".into()), verified: true } }
+    fn tool() -> freecam::Tool { freecam::Tool { exe: PathBuf::from("D:/Meridian/runner/meridian-runner.exe"), version: Some("0.1.0".into()), verified: true } }
 
-    #[cfg(windows)]
     #[test]
-    fn meridians_own_program_sits_beside_it() {
-        let dir = build_repairs::ScratchFolder::new("freecam-native").unwrap();
+    fn a_flight_sets_the_environment_of_the_build() {
+        let dir = build_repairs::ScratchFolder::new("freecam-environment").unwrap();
         fs::create_dir_all(&dir.0).unwrap();
-        let program = dir.0.join("Meridian.exe");
-        assert!(native(Some(&program), &TRACKS[1]).err().unwrap().contains("meridian-cli.exe"));
-        fs::write(dir.0.join("meridian-cli.exe"), "MZ").unwrap();
-        let native = native(Some(&program), &TRACKS[1]).unwrap();
-        let flight = flight(&dir.0, Arc::default(), native);
+        let flight = flight(&dir.0, Arc::default(), Arc::new(Pretend { tool: tool(), line: "echo ok" }));
         let plan = freecam::Plan { build_exe: flight.build_exe.clone(), game_exe: flight.game_exe.clone(), console: Console::X, prefixes: vec!["DEMO_".into()],
             title_settings: Some(dir.0.join("settings")), save: None, cache_dir: dir.0.join("cache"), runs_dir: dir.0.join("runs") };
         let command = flight.command(&Console::X, &plan, &dir.0);
-        let args: Vec<String> = command.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        assert_eq!((command.as_std().get_program(), args[..3].join(" ").as_str()), (dir.0.join("meridian-cli.exe").as_os_str(), "flight-worker --track virage-reference-v2"));
-        for pair in [["--console", "series-x"], ["--env-prefix", "DEMO_"]] { assert!(args.windows(2).any(|args| args == pair), "{args:?}"); }
         let set: std::collections::HashMap<String, Option<String>> = command.as_std().get_envs()
             .map(|(name, value)| (name.to_string_lossy().into_owned(), value.map(|v| v.to_string_lossy().into_owned()))).collect();
         for (name, value) in freecam::environment(&flight.switches, &flight.prefixes, &Console::X, 240) {
@@ -966,7 +924,7 @@ mod tests {
     fn a_flight_reports_to_its_record_and_saves_its_results() {
         let dir = build_repairs::ScratchFolder::new("flight").unwrap();
         let (runs, sink) = (Runs::new(dir.0.join("runs")), Arc::new(Heard::default()));
-        let mut flight = flight(&dir.0, sink.clone(), Arc::new(Pretend { tool: tool(), line: "echo Flyover: pass 6/6 finish flyover" }));
+        let mut flight = flight(&dir.0, sink.clone(), Arc::new(Pretend { tool: tool(), line: "echo zone 6/6" }));
         flight.skip_warmup = false;
         flight.lock = runs.acquire().ok();
         let begun = flight.begin(&runs, Console::S);
@@ -1037,47 +995,6 @@ mod tests {
         fs::write(own.join("switches.json"), "{}").unwrap();
         assert_eq!(readable_fair_dir([Some(own.clone()), Some(bundled)]), Some(own));
         assert_eq!(readable_fair_dir([None, None]), None);
-    }
-
-    #[test]
-    fn a_project_flies_its_own_track_and_the_default_without_one() {
-        let [v1, v2] = &TRACKS;
-        for (project, track) in [(json!({}), v1), (json!({"freecam_track": ""}), v1), (json!({"freecam_track": "gone"}), v1), (json!({"freecam_track": 2}), v1),
-            (json!({"freecam_track": v2.name}), v2)] {
-            assert_eq!(chosen_track(&project), track, "{project}");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_flight_along_the_second_track_is_saved_as_one() {
-        let dir = build_repairs::ScratchFolder::new("track-save").unwrap();
-        fs::create_dir_all(&dir.0).unwrap();
-        fs::write(dir.0.join("meridian-cli.exe"), "MZ").unwrap();
-        let v2 = &TRACKS[1];
-        let backend = native(Some(&dir.0.join("Meridian.exe")), v2).unwrap();
-        let flight = flight(&dir.0, Arc::default(), backend);
-        let saved = |sha256: &str| {
-            let passes: Vec<Value> = (1..=7).map(|index| json!({"index": index, "part": "zone", "name": format!("pass-{index}"), "status": "complete",
-                "summary": {"samples": 10, "fps_mean": 60.0}})).collect();
-            let run = dir.0.join(sha256).join("measured/run");
-            fs::create_dir_all(&run).unwrap();
-            fs::write(run.join("run.json"), json!({"status": "complete", "track": {"name": v2.name, "sha256": sha256}, "passes": passes,
-                "summary": {"samples": 70, "fps_mean": 60.0}}).to_string()).unwrap();
-            let landed = flight.backend.read(&dir.0.join(sha256).join("measured"), 0, None).unwrap();
-            let flown = Flown { report: Some(landed.report), log: String::new(), exit_note: None, guard_stop: None, closest: Vec::new() };
-            flight.save(&Console::S, &dir.0.join(sha256), "2026-12-25T10:00:00Z", None, Some(&flown), None);
-            let read = |name: &str| -> Value { serde_json::from_str(&fs::read_to_string(dir.0.join(sha256).join(name)).unwrap()).unwrap() };
-            (read("freecam.json"), read("gate_receipt.json"))
-        };
-        let (summary, receipt) = saved(v2.sha256);
-        assert_eq!((&summary["track"], &summary["zones"], &summary["complete"], &summary["comparable"], &summary["reference_track"], &summary["note"]),
-            (&json!(v2.name), &json!(7), &json!(true), &json!(true), &json!(false), &Value::Null));
-        assert_eq!(receipt["comparable"], true);
-        let (summary, receipt) = saved(TRACKS[0].sha256);
-        assert_eq!((&summary["comparable"], &receipt["comparable"]), (&json!(false), &json!(false)));
-        assert!(summary["note"].as_str().unwrap().contains("VIrage reported the SHA-256 of virage-reference."), "{summary}");
-        assert!(receipt["parity"]["detail"].as_str().unwrap().starts_with("Not comparable"), "{receipt}");
     }
 
     #[test]
