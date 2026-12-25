@@ -33,7 +33,9 @@ RT_LOW_INI = {"bvh_quality": "low", "rt_directional_shadows": "low", "rt_local_s
 
 
 def fair_dir(kit_root: Path) -> Path:
-    return Path(kit_root) / "fair"
+    folder = Path(kit_root) / "fair"
+    # A config without fair_kit_root names its own folder: the kit this file is in has the same files.
+    return folder if folder.is_dir() else Path(__file__).resolve().parent.parent / "fair"
 
 
 def load_switches(kit_root: Path):
@@ -223,6 +225,26 @@ def read_log(path: Path) -> str:
 
 # The game calls its quality level 4 Custom: a read-back may print the name or the number.
 LEVEL_4_KEYS = ("volumetrics_quality", "water_quality")
+# Linux only: Wayland can refuse screenshots, and then a black picture would go unseen.
+NO_PICTURES = "no screenshots"
+
+
+PASSES = ("prologue-warm", "openworld-warm", "prologue", "openworld", "openworld-rtoff", "city")
+
+
+def read_json(path: Path):
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def passes_that_ran(out: Path):
+    """The passes with a summary, in the kit's order (probe runs left out)."""
+    tags = [p.stem for p in sorted(Path(out).glob("*.json"))
+            if not re.search(r"-probe\d+$", p.stem) and "reached_world" in read_json(p)]
+    return sorted(tags, key=lambda tag: PASSES.index(tag) if tag in PASSES else len(PASSES))
 
 
 def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_settings: bool):
@@ -235,6 +257,13 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
     cuts, harmless = load_cuts(kit_root)
     findings = []
     held = not own_settings
+    # A pass without a game log has no read-back either: its console values are not known, so they did not "hold".
+    ran = passes_that_ran(out)
+    for tag in ran or ["all passes"]:
+        if not (out / f"{tag}.game.log").is_file():
+            held = False
+            findings.append({"pass": tag, "kind": "no read-back",
+                             "detail": "no game log of this pass: console values not verified"})
     for log in sorted(out.glob("*.game.log")):
         tag = log.name[:-len(".game.log")]
         if re.search(r"-probe\d+$", tag):
@@ -291,6 +320,10 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
     for folder in sorted(out.glob("shots_*")):
         if folder.is_dir() and is_black(folder):
             findings.append({"pass": folder.name[6:], "kind": "black picture", "detail": "most screenshots are black"})
+    if sys.platform.startswith("linux"):
+        for tag in ran:
+            if not any((out / f"shots_{tag}").glob("*.png")):
+                findings.append({"pass": tag, "kind": NO_PICTURES, "detail": "a black picture would not have been seen"})
     detail = {}
     for path in sorted(out.glob("*.shots.json")):
         try:
@@ -303,6 +336,114 @@ def write_fair_check(kit_root: Path, out: Path, console: str, restores, own_sett
         "consoleValuesHeld": held, "ranOnOwnSettings": own_settings, "restored": list(restores),
         "findings": findings, "imageDetail": detail}, indent=2), encoding="ascii")
     print(f"fair check: console values held {held}, restored {len(restores)}, findings {len(findings)}")
+
+
+# ---------------------------------------------------------------- gate_receipt.json and run_summary.json
+
+FG_ON = (re.compile(r"\bfg_enabled\s*=\s*true|\bframe[_ ]?generation\s*[:=]\s*(on|1|true)\b|POST_REARM_GRACE", re.I),
+         re.compile(r"\b[A-Z0-9_]+_(FRAME_GENERATION|FRAMEGEN)\s*=\s*(?i:1|true|on)\b"))
+PARITY_KINDS = ("no read-back", "console values not held", "not in read-back", "shortcut active", "black picture")
+PARITY_FAILS = ("shortcut active", "console values not held", "black picture")
+
+
+def frame_generation(out: Path, tag: str):
+    """True, False (nothing in the log says so) or None (no log), as Test-FrameGeneration."""
+    text = "\n".join(read_log(p) for p in (Path(out) / f"{tag}.game.log", Path(out) / f"{tag}.game.err.log") if p.is_file())
+    if not text.strip():
+        return None
+    return any(rule.search(text) for rule in FG_ON)
+
+
+def write_gate_audit(out: Path, name: str, console: str, restored, started_utc: str, platform: str):
+    """The verdict of the run: the same gates and files as Write-WarnOnlyAudit in scripts\\run_bench.ps1."""
+    out = Path(out)
+    fair = read_json(out / "fair.json")
+    restored = list(restored)
+    rows = []
+    for tag in PASSES:
+        summary = read_json(out / f"{tag}.json")
+        if summary:
+            rows.append({"pass": tag, "reachedWorld": bool(summary.get("reached_world")),
+                         "crashed": bool(summary.get("crashed")), "avgFps": summary.get("avg_fps"),
+                         "totalFrames": summary.get("total_frames"), "frameTimeSource": summary.get("frame_time_source"),
+                         "rayTracing": summary.get("ray_tracing"), "started": summary.get("started"),
+                         "finished": summary.get("finished"), "fg_enabled": frame_generation(out, tag)})
+    findings = list(fair.get("findings") or [])
+    held = bool(fair.get("consoleValuesHeld"))
+    issues = [f"{f.get('kind')} [{f.get('pass')}]" for f in findings if f.get("kind") in PARITY_KINDS]
+    warnings = []
+    if not held:
+        warnings.append(f"PARITY_WARN: {'; '.join(issues) or 'console values not held'}; continuing (warn-only)")
+    for f in findings:
+        if f.get("kind") in PARITY_KINDS:
+            line = f"PARITY_WARN: {f['kind']} [{f.get('pass')}]{' - ' + f['what'] if f.get('what') else ''}; continuing (warn-only)"
+            if line not in warnings:
+                warnings.append(line)
+
+    by_tag = {row["pass"]: row for row in rows}
+    measured = [row for row in rows if not row["pass"].endswith("-warm")]
+    frames = lambda row: int(row["totalFrames"] or 0)
+    city = by_tag.get("city")
+    crashed = any(row["crashed"] for row in rows)
+    g1 = "HOLD" if "prologue" not in by_tag else "FAIL" if crashed else "PASS"
+    g4 = "HOLD" if city is None else "PASS" if frames(city) > 0 else "FAIL"
+
+    on = [row["pass"] for row in measured if row["fg_enabled"]]
+    unknown = [row["pass"] for row in measured if row["fg_enabled"] is None]
+    fg_restored = [r for r in restored if re.search(r"_(FRAME_GENERATION|FRAME_GENERATOR|FRAMEGEN)$", r)]
+    if on:
+        item5 = "FAIL", f"frame generation was on in: {', '.join(on)}"
+    elif not measured:
+        item5 = "HOLD", "no measured pass to check for frame generation"
+    elif unknown:
+        item5 = "HOLD", f"no game log to check for frame generation in: {', '.join(unknown)}"
+    elif fg_restored:
+        item5 = "HOLD", f"the build got its own value back for {', '.join(fg_restored)}"
+    else:
+        item5 = "PASS", "frame generation forced off, and no measured pass logged it on"
+
+    fails = [f"{f['kind']} [{f.get('pass')}]{': ' + f['what'] if f.get('what') else ''}"
+             for f in findings if f.get("kind") in PARITY_FAILS]
+    unread = [str(f.get("pass")) for f in findings if f.get("kind") == "no read-back"]
+    if fair.get("ranOnOwnSettings"):
+        fails.append("ran on the build's own settings")
+    if fails:
+        parity = "FAIL", "; ".join(fails)
+    elif not fair:
+        parity = "HOLD", "no fair.json: console values and shortcuts not checked"
+    elif unread:
+        parity = "HOLD", f"no read-back, so console values not checked in: {', '.join(unread)}"
+    elif not held:
+        parity = "HOLD", "console values not confirmed"
+    elif restored:
+        parity = "HOLD", f"the build got its own value back for {', '.join(restored)}"
+    elif any(f.get("kind") == NO_PICTURES for f in findings):
+        parity = "HOLD", "no screenshots, so black pictures not checked"
+    else:
+        parity = "PASS", "console values held, no shortcut found"
+
+    gates = {key: {"status": status, "detail": detail} for key, (status, detail) in {
+        "G1": (g1, "prologue pass outputs and completion evidence"),
+        "G2": ("PASS" if "openworld-rtoff" in by_tag else "HOLD", "openworld-rtoff ray tracing telemetry evidence"),
+        "G3": ("PASS" if any(frames(row) > 0 for row in measured) else "HOLD",
+               f"measured passes with frame counts: {len(measured)}"),
+        "G4": (g4, "city pass loop/mesh evidence"), "Item5": item5, "Parity": parity}.items()}
+    warnings += [f"GATE_WARN: {key} {gate['status']} - {gate['detail']}; continuing (warn-only)"
+                 for key, gate in gates.items() if gate["status"] != "PASS"]
+    statuses = {gate["status"] for gate in gates.values()}
+    overall = "REJECT" if "FAIL" in statuses else "HOLD" if "HOLD" in statuses else "PASS"
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    receipt = {"generatedUtc": now, "runDir": f"results\\{name}", "overall": overall, "runStatus": "COMPLETED",
+               "platform": platform, "gates": gates,
+               "parity": {"consoleValuesHeld": held, "findings": findings, "warnings": issues}}
+    summary = {"overallStatus": "COMPLETED", "kit": "Activity Kit", "platform": platform, "console": console,
+               "startedUtc": started_utc, "finishedUtc": now, "gateOverall": overall, "consoleValuesHeld": held,
+               "warnings": warnings, "passes": rows}
+    for file, value in (("gate_receipt.json", receipt), ("run_summary.json", summary)):
+        (out / file).write_text(json.dumps(value, indent=2), encoding="utf-8")
+    print(f"Gate audit written (warn-only): overall={overall} "
+          + " ".join(f"{key}={gate['status']}" for key, gate in gates.items()))
+    return receipt
 
 
 def mark_site(run_dir: Path, console: str, rt_kind: str):
@@ -470,14 +611,26 @@ class FairRun:
 
     def _bench(self, base, tag, restore, duration=None, shot=None):
         entry = self._entry(base, tag, restore, duration, shot)
+        run_dir = Path(entry["_run_dir"])
+        # A pass that writes no log must not get the log of the pass before it.
+        for path in (self.log_dir / "play.log", self.log_dir / "play.log.err",
+                     run_dir / f"{tag}.game.log", run_dir / f"{tag}.game.err.log"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        started = time.time()
         summary = self.run_pass(entry)
-        for src, dst in (("play.log", f"{tag}.game.log"), ("play.log.err", f"{tag}.game.err.log")):
-            path = self.log_dir / src
-            if path.is_file():
+        for src, own, dst in (("play.log", f"{tag}.stdout.log", f"{tag}.game.log"),
+                              ("play.log.err", f"{tag}.stderr.log", f"{tag}.game.err.log")):
+            # The kit's launchers write play.log. A build started by its own command (Linux) prints to the bench.
+            for path in (self.log_dir / src, run_dir / own):
                 try:
-                    shutil.copyfile(path, Path(entry["_run_dir"]) / dst)
+                    if path.is_file() and path.stat().st_size and path.stat().st_mtime >= started - 2:
+                        shutil.copyfile(path, run_dir / dst)
+                        break
                 except OSError:
-                    pass
+                    continue
         if summary.get("out_of_memory"):
             self.oom = summary["out_of_memory"]
             return False, summary

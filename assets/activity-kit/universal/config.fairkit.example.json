@@ -120,6 +120,26 @@
       "save_target": "results/example-build-ss/data_openworld",
       "package_dir": "../builds/example",
       "input_events": []
+    },
+    {
+      "tag": "city",
+      "enabled": true,
+      "cwd": "..",
+      "platform_commands": {
+        "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "..\\builds\\example\\play.ps1"],
+        "linux": ["./example-build", "--benchmark"]
+      },
+      "duration_seconds": 300,
+      "world_timeout_seconds": 1200,
+      "screenshot_interval_seconds": 10,
+      "gpu_vendor": "auto",
+      "gpu_index": 0,
+      "console": "series-s",
+      "ray_tracing": "on (high)",
+      "save_source": "../saves/city",
+      "save_target": "results/example-build-ss/data_city",
+      "package_dir": "../builds/example",
+      "input_events": []
     }
   ]
 }

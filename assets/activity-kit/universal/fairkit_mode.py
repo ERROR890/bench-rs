@@ -15,6 +15,7 @@ import io
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import statistics
@@ -30,6 +31,7 @@ import psutil
 from universal_fairkit import (GpuSampler, gpu_sample, select_input_backend, send_input_event,
                                key_object, linux_keycode)
 import fair_mode
+import linux_run
 
 MIB = 1048576
 
@@ -254,9 +256,11 @@ def fairkit_vram(sampler: GpuSampler):
 # ---------------------------------------------------------------- frame times
 
 def frame_summary(path: Path, presentmon: str | None):
-    candidates = ["FrameTime", "MsBetweenPresents", "msBetweenPresents"]
+    candidates = ["FrameTime", "MsBetweenPresents", "msBetweenPresents", "frametime_ms", "frametime"]
     if not path.is_file():
-        if not (presentmon and Path(presentmon).exists()):
+        if sys.platform.startswith("linux"):
+            why = "no MangoHud log and no capture file"
+        elif not (presentmon and Path(presentmon).exists()):
             why = "PresentMon not found"
         else:
             # What PresentMon itself said, rather than a guess (12 Dec: lost events were reported as missing rights).
@@ -299,7 +303,7 @@ def frame_summary(path: Path, presentmon: str | None):
     ordered = sorted(times)
     at = lambda q: ordered[min(len(ordered) - 1, int(math.floor(q * (len(ordered) - 1))))]
     return {
-        "source": f"presentmon ({column})",
+        "source": f"{'mangohud' if column.startswith('frametime') else 'presentmon'} ({column})",
         "total_frames": len(times),
         "median_ms": round(at(0.5), 1),
         "p90_ms": round(at(0.9), 1),
@@ -314,7 +318,13 @@ def frame_summary(path: Path, presentmon: str | None):
 
 # ---------------------------------------------------------------- screenshots
 
-def focus_game(window):
+def _linux_active_window():
+    out = command_output(["xdotool", "getactivewindow"], timeout=3)
+    return out.strip() if out else None
+
+
+def focus_game(window) -> bool:
+    """Brings the game to the front. True only when it really is: keys must never go to another window."""
     if sys.platform == "win32":
         if window and window.get("hwnd"):
             user32 = ctypes.windll.user32
@@ -337,19 +347,23 @@ def focus_game(window):
             except Exception:
                 return False
         return False
-    if window and window.get("window_id") and shutil.which("xdotool"):
+    if not (window and window.get("window_id")):
+        return False
+    window_id = str(window["window_id"])
+    if _linux_active_window() != window_id:
         try:
-            subprocess.run(["xdotool", "windowactivate", "--sync", str(window["window_id"])],
+            subprocess.run(["xdotool", "windowactivate", "--sync", window_id],
                            timeout=3, capture_output=True, check=False)
         except (OSError, subprocess.TimeoutExpired):
-            pass
-    return True
+            return False
+    return _linux_active_window() == window_id
 
 
 def send_key(backend, controller, window, name, action):
     if backend not in {"pynput", "ydotool"}:
         return controller
-    if not focus_game(window):
+    # A release is always sent: a key must not stay down because the game lost the front.
+    if action != "up" and not focus_game(window):
         return controller
     if backend == "pynput" and controller is None:
         from universal_fairkit import keyboard
@@ -359,15 +373,9 @@ def send_key(backend, controller, window, name, action):
 
 
 def capture_shot(path: Path, window):
-    if sys.platform.startswith("linux") and \
-            (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland") and \
-            not (window and window.get("rect")):
-        try:
-            from universal_fairkit import take_screenshot
-            if take_screenshot(path):
-                return True
-        except Exception:
-            pass
+    if sys.platform.startswith("linux") and linux_run.is_wayland():
+        from universal_fairkit import take_screenshot
+        return take_screenshot(path)
     try:
         import mss
         import mss.tools
@@ -455,6 +463,7 @@ def pc_info(presentmon: str | None, kit_date: str | None = None):
         from universal_fairkit import gpu_inventory
         info["gpus"] = [{"name": item.get("model") or item.get("vendor_id"), "driver": item.get("driver_version")}
                         for item in gpu_inventory()]
+        info["os"] = linux_run.os_name()
         info["laptop"] = any(Path("/sys/class/power_supply").glob("BAT*")) if Path("/sys/class/power_supply").is_dir() else False
     if info.get("ramGb") is None:
         info["ramGb"] = round(psutil.virtual_memory().total / (1024 ** 3), 1)
@@ -550,6 +559,26 @@ def process_name_matches(name: str, proc_name: str) -> bool:
     return actual == wanted or actual == wanted + ".exe" or actual.removesuffix(".exe") == wanted.removesuffix(".exe")
 
 
+def is_process(proc, proc_name: str) -> bool:
+    """Linux cuts a process name after 15 characters, and Wine keeps the program's Windows path in argument 0."""
+    if process_name_matches(proc.info.get("name", ""), proc_name):
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    program = (proc.info.get("cmdline") or [""])[0]
+    return "\\" in program and process_name_matches(program.rsplit("\\", 1)[-1], proc_name)
+
+
+def has_ended(proc) -> bool:
+    """Linux gives no exit code for a process the bench did not start itself, so a crash has to be seen this way."""
+    try:
+        return not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.Error, OSError):
+        return False
+
+
 def _ancestor_pids():
     pids = {os.getpid()}
     try:
@@ -572,7 +601,7 @@ def find_tracked_process(launcher_ps, proc_name: str, pattern: str | None):
         iterator = []
     for proc in iterator:
         try:
-            if proc.pid in excluded or not process_name_matches(proc.info.get("name", ""), proc_name):
+            if proc.pid in excluded or not is_process(proc, proc_name):
                 continue
             if pattern and not re.search(pattern, " ".join(proc.info.get("cmdline") or [])):
                 continue
@@ -606,7 +635,7 @@ def kill_processes_by_name(proc_name: str, pattern: str | None = None):
             return
         for proc in iterator:
             try:
-                if proc.pid in excluded or not process_name_matches(proc.info.get("name", ""), proc_name):
+                if proc.pid in excluded or not is_process(proc, proc_name):
                     continue
                 if pattern and not re.search(pattern, " ".join(proc.info.get("cmdline") or [])):
                     continue
@@ -713,12 +742,12 @@ def _resolve_from(base: Path, value) -> Path:
 
 
 def build_queue_entries(config: dict, kit_root: Path, queue_entry: dict, console: str, name: str,
-                          results_root: Path, fair: bool = False):
+                          results_root: Path, fair: bool = False, launch=None):
     kit_cfg = parse_kit_config(kit_root)
-    game_exe = kit_cfg.get("game_exe") or ""
+    game_exe = str(launch.game_exe) if launch else kit_cfg.get("game_exe") or ""
     package_dir = Path(game_exe).parent if game_exe else kit_root
-    play = _resolve_from(kit_root, queue_entry["play"])
-    preload = _resolve_from(kit_root, queue_entry["preload"]) if queue_entry.get("preload") else None
+    play = None if launch else _resolve_from(kit_root, queue_entry["play"])
+    preload = _resolve_from(kit_root, queue_entry["preload"]) if queue_entry.get("preload") and not launch else None
     rt_on, rt_off = rt_setup(queue_entry["rt"], "on"), rt_setup(queue_entry["rt"], "off")
     has_rt = queue_entry["rt"] != "none"
     warm = int(config.get("queue_warm_seconds", 180))
@@ -729,7 +758,8 @@ def build_queue_entries(config: dict, kit_root: Path, queue_entry: dict, console
 
     def make(tag, save, setup, duration, shot, preload_before=False):
         data_dir = results_root / name / f"data_{save}"
-        environment = {queue_entry["data_env"]: str(data_dir)}
+        environment = {**launch.environment(), f"{launch.prefix}_DATA_DIR": linux_run.wine_path(data_dir)} if launch \
+            else {queue_entry["data_env"]: str(data_dir)}
         for item in setup["env"]:
             key, _, value = item.partition("=")
             if key:
@@ -738,8 +768,8 @@ def build_queue_entries(config: dict, kit_root: Path, queue_entry: dict, console
         if setup["env"]:
             environment["BENCH_ENV"] = ";".join(setup["env"])
         entry = {
-            "tag": tag, "enabled": True, "cwd": ".",
-            "command": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(play)],
+            "tag": tag, "enabled": True, "cwd": str(launch.here) if launch else ".",
+            "command": launch.play(console) if launch else ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(play)],
             "duration_seconds": duration, "world_timeout_seconds": world_timeout,
             "start_timeout_seconds": int(config.get("queue_start_timeout_seconds", 300)),
             "screenshot_interval_seconds": shot,
@@ -747,7 +777,7 @@ def build_queue_entries(config: dict, kit_root: Path, queue_entry: dict, console
             "ray_tracing": setup["label"], "environment": environment,
             "save_source": str(kit_root / "saves" / save), "save_target": str(data_dir),
             "package_dir": str(package_dir), "input_events": [],
-            "track_process_name": queue_entry["process"], "track_command_regex": pattern,
+            "track_process_name": launch.exe.stem if launch else queue_entry["process"], "track_command_regex": pattern,
             "code_overlay": True, "mandatory": bool(queue_entry["mandatory"]),
         }
         if setup.get("ini") and not fair:
@@ -763,6 +793,9 @@ def build_queue_entries(config: dict, kit_root: Path, queue_entry: dict, console
             for item in setup["env"]:
                 environment.pop(item.partition("=")[0], None)
             environment.pop("BENCH_ENV", None)
+        if launch:
+            entry["linux"] = {"proton": True, "mangohud": launch.mangohud}
+            entry["preload_before"] = bool(preload_before)
         if preload is not None:
             entry["preload_script"] = str(preload)
             entry["preload_before"] = bool(preload_before)
@@ -775,6 +808,8 @@ def build_queue_entries(config: dict, kit_root: Path, queue_entry: dict, console
     entries.append(make("openworld", "openworld", rt_on, measured, 10))
     if has_rt or fair:                       # the fair test lowers ray tracing through settings.ini for every build
         entries.append(make("openworld-rtoff", "openworld", rt_off, rtoff, 30, preload_before=True))
+    if fair and (kit_root / "saves" / "city").is_dir():
+        entries.append(make("city", "city", rt_on, measured, 10))
     return entries
 
 
@@ -825,7 +860,9 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     duration = int(entry.get("duration_seconds", 300))
     world_timeout = int(entry.get("world_timeout_seconds", 420))
     world_draws = int(entry.get("world_draws_threshold", 200))
-    no_title_start = float(entry.get("no_title_world_start_seconds", 5))
+    # The fair test waits for the draws in the title: 5 s after the start a game under Proton still shows its menu.
+    no_title_start = float(entry.get("no_title_world_start_seconds", math.inf if entry.get("fair_kit_root") else 5.0))
+    draws_seen = False
     shot_interval = max(0.0, float(entry.get("screenshot_interval_seconds", 10)))
     memory_interval = max(1.0, float(config.get("memory_interval_seconds", 5)))
     gpu_vendor = str(entry.get("gpu_vendor", config.get("gpu_vendor", "auto"))).lower()
@@ -839,8 +876,9 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
         presentmon = None
 
     track_name = str(entry.get("track_process_name") or entry.get("process_name") or "")
-    track_pattern = entry.get("track_command_regex") or entry.get("process_command_regex") or \
-        (r"\srun\s.*--execute|\splay\s" if track_name else None)
+    # An empty track_command_regex in the config takes every process of that name.
+    track_pattern = entry["track_command_regex"] if "track_command_regex" in entry else \
+        entry.get("process_command_regex") or (r"\srun\s.*--execute|\splay\s" if track_name else None)
     start_timeout = float(entry.get("start_timeout_seconds", 300))
     overlay_enabled = bool(entry.get("code_overlay", bool(track_name)))
     if track_name:
@@ -873,6 +911,10 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     before = snapshot(package_dir)
 
     shots = run_dir / f"shots_{tag}"
+    # Last time's files must not stand in for a pass that writes none.
+    remove_path_retry(shots)
+    for stale in run_dir.glob(f"{tag}.*"):
+        remove_path_retry(stale)
     shots.mkdir(parents=True, exist_ok=True)
     stdout_path = run_dir / f"{tag}.stdout.log"
     stderr_path = run_dir / f"{tag}.stderr.log"
@@ -894,9 +936,21 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
             env[str(k)] = str(v)
     if code:
         env["BENCH_RUN_CODE"] = code
+    mangohud_dir = None
+    if key == "linux" and (entry.get("linux") or {}).get("mangohud"):
+        mangohud_dir = run_dir / f"mangohud_{tag}"
+        remove_path_retry(mangohud_dir)
+        mangohud_dir.mkdir(parents=True)
+        env.update(linux_run.mangohud_environment(mangohud_dir))
+    if key == "linux" and not shutil.which("xdotool"):
+        print("xdotool is not installed: the bench can't read the window title or check which window is in front, "
+              "so it presses no keys.", file=sys.stderr)
 
     started = dt.datetime.now()
     input_backend = select_input_backend(str(entry.get("input_backend", "auto")).lower())
+    if input_backend == "none" and (entry.get("title_enter", True) or entry.get("input_events")):
+        print("No way to press keys in this session (on Wayland: install ydotool and start ydotoold, or log in to "
+              "X11).", file=sys.stderr)
     events = sorted(entry.get("input_events", []), key=lambda e: float(e.get("at_seconds", 0)))
     next_event = 0
     held_keys = set()
@@ -932,6 +986,7 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     grows = ["t,gpu_util_pct,vram_used_mb,vram_total_mb,source"]
     mrows = ["t,game_ws_mb,game_private_mb,system_commit_mb,free_ram_mb"]
     world_start = None
+    world_clock = None
     last_world = 0.0
     crashed = False
     end = "time"
@@ -962,9 +1017,9 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                     break
             if tracked_resolved and track_name and tracked_ps is not None:
                 exit_code = process_exit_code(tracked_ps)
-                if exit_code is not None:
+                if exit_code is not None or (key != "windows" and has_ended(tracked_ps)):
                     crashed = True
-                    end = f"exited code {exit_code}"
+                    end = f"exited code {'unknown' if exit_code is None else exit_code}"
                     break
             elif process.poll() is not None:
                 crashed = True
@@ -978,9 +1033,11 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                 overlay_proc = start_code_overlay(root, code, overlay_pid)
             fps, draws = parse_title(window["title"] if window else "")
             if world_start is None:
-                start_now = draws >= world_draws or (draws < 0 and elapsed >= no_title_start)
+                draws_seen = draws_seen or draws >= 0
+                start_now = draws >= world_draws or (not draws_seen and elapsed >= no_title_start)
                 if start_now:
                     world_start = now
+                    world_clock = time.time()
                     if presentmon and not pm_started:
                         stop_old_recordings()
                         try:
@@ -1075,6 +1132,10 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                                 controller = send_key(input_backend, controller, window, "l", "down")
                                 time.sleep(0.25)
                                 controller = send_key(input_backend, controller, window, "l", "up")
+                        elif w_down:
+                            controller = send_key(input_backend, controller, window, "w", "up")
+                            pad_down.discard("w")
+                            w_down = False
                     except Exception as exc:
                         input_error = str(exc)
                         print(f"stand-in pad disabled: {input_error}", file=sys.stderr)
@@ -1087,7 +1148,10 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                             if input_backend == "pynput" and controller is None:
                                 from universal_fairkit import keyboard
                                 controller = keyboard.Controller()
-                            focus_game(window)
+                            if str(event.get("action", "tap")).lower() != "up" and not focus_game(window):
+                                print(f"{tag}: key {event.get('key')} at {event.get('at_seconds', 0)} s not pressed: "
+                                      "the game is not the front window", file=sys.stderr)
+                                continue
                             held, action = send_input_event(input_backend, controller, event)
                             if action == "down":
                                 held_keys.add(held)
@@ -1146,6 +1210,8 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
+        if entry.get("_stop"):
+            entry["_stop"]()
         if pm is not None:
             try:
                 pm.wait(timeout=15)
@@ -1163,8 +1229,12 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     (run_dir / f"{tag}.gpu.csv").write_text("\n".join(grows) + "\n", encoding="ascii", errors="replace")
     (run_dir / f"{tag}.mem.csv").write_text("\n".join(mrows) + "\n", encoding="ascii", errors="replace")
 
+    no_frames = linux_run.write_frames(mangohud_dir, world_clock, min(duration, last_world), frame_csv) \
+        if mangohud_dir else None
     summary = build_summary(tag, code, started, bool(world_start is not None), crashed, end, rows, vrows, mrows,
                             duration, last_world, ray_tracing, console, frame_csv, presentmon)
+    if no_frames:
+        summary["frame_time_source"] = f"none: {no_frames}"
     summary["package_changes"] = len(set(before) ^ set(snapshot(package_dir)))
     utils = [int(r.split(",")[1]) for r in grows[1:] if int(r.split(",")[1]) >= 0]
     if utils:
@@ -1354,13 +1424,13 @@ def write_site(run_dir: Path, summaries: dict, config: dict | None = None):
     if main and vram.is_file() and mem.is_file():
         budget = main.get("vram_total_mb")
         points = {}
-        for row in csv.DictReader(vram.open(encoding="ascii")):
+        for row in csv.DictReader(io.StringIO(vram.read_text(encoding="ascii"))):
             try:
                 if int(row["used_mb"]) >= 0:
                     points.setdefault(int(row["t"]), {})["vramGb"] = round(int(row["used_mb"]) / 1024, 2)
             except (ValueError, KeyError):
                 continue
-        for row in csv.DictReader(mem.open(encoding="ascii")):
+        for row in csv.DictReader(io.StringIO(mem.read_text(encoding="ascii"))):
             try:
                 points.setdefault(int(row["t"]), {})["ramGb"] = round(int(row["game_ws_mb"]) / 1024, 2)
             except (ValueError, KeyError):
@@ -1373,15 +1443,62 @@ def write_site(run_dir: Path, summaries: dict, config: dict | None = None):
     (run_dir / "site.json").write_text(json.dumps(site, indent=4), encoding="ascii", errors="replace")
 
 
-def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limit_mb: int = 20):
+TEXT_FILES = {".json", ".csv", ".log", ".txt", ".xml", ".ini", ".md"}
+# Names many PCs have by default: they say nothing about the person, and the distribution's name is needed.
+COMMON_NAMES = {"localhost", "linux", "fedora", "ubuntu", "debian", "arch", "archlinux", "steamdeck", "deck", "bazzite"}
+CRASH_FILES = (".dmp", ".mdmp", ".etl", ".etl.tmp", ".evtx")
+
+
+def scrub_rules(folders: dict):
+    """(pattern, token) for the PC's own folders, account and name, longest first (as scripts\\pack_run.ps1)."""
+    known = {}
+    for folder, token in folders.items():
+        plain = str(folder or "").rstrip("\\/")
+        if len(plain) < 4:
+            continue
+        for form in (plain, plain.replace("\\", "/"), plain.replace("/", "\\"),
+                     plain.replace("/", "\\").replace("\\", "\\\\")):
+            known.setdefault(form, token)
+    rules = [(re.compile(re.escape(form), re.I), token) for form, token in
+             sorted(known.items(), key=lambda item: -len(item[0]))]
+    rules.append((re.compile(r"[A-Za-z]:(?:\\{1,4}|/{1,4})Users(?:\\{1,4}|/{1,4})(?!steamuser\b)[^\\/\s\"'<>|:,]+", re.I),
+                  "<USERPROFILE>"))
+    rules.append((re.compile(r"(?<![A-Za-z0-9_.-])((?:Z:)?(?:\\{1,4}|/)(?:var(?:\\{1,4}|/))?home(?:\\{1,4}|/))[^\\/\s\"'<>|:,]+"),
+                  "<USERPROFILE>"))
+    for word in (os.environ.get("USERNAME") or os.environ.get("USER"), platform.node()):
+        if word and len(word) >= 3 and word.lower() not in COMMON_NAMES:
+            rules.append((re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(word) + r"(?![A-Za-z0-9_.-])", re.I), "<REDACTED>"))
+    return rules
+
+
+def scrub(data: bytes, rules) -> bytes:
+    encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    text = data.decode(encoding, errors="replace")
+    for pattern, token in rules:
+        text = pattern.sub(token, text)
+    return text.encode("utf-8")
+
+
+def ends_of(data: bytes, cap: int) -> bytes:
+    return data if len(data) <= 2 * cap else data[:cap] + b"\r\n[... middle of the log left out ...]\r\n" + data[-cap:]
+
+
+def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limit_mb: int = 20, folders: dict | None = None):
+    rules = scrub_rules({Path.home(): "<USERPROFILE>", tempfile.gettempdir(): "<TEMP>", **(folders or {})})
     try:
         from PIL import Image
     except ImportError:
         Image = None
-    files = [p for p in run_dir.rglob("*") if p.is_file() and "\\data_" not in str(p) and not p.name.startswith("data_")]
-    steps = [(1600, 80), (1280, 75), (1024, 70), (800, 60), (640, 50), (480, 40)]
+    # Left out: the save copies (data_*) and crash files, which can be huge and are no result.
+    files = [p for p in run_dir.rglob("*") if p.is_file() and not p.name.lower().endswith(CRASH_FILES)
+             and not any(part.startswith("data_") for part in p.relative_to(run_dir).parts)]
+    # A pass with frames.csv has every frame time there already: MangoHud's own log goes in only without it.
+    files = [p for p in files if not (p.parent.name.startswith("mangohud_")
+                                      and (run_dir / f"{p.parent.name[9:]}.frames.csv").is_file())]
+    steps = [(1600, 80, 4 * MIB), (1280, 75, 4 * MIB), (1024, 70, 4 * MIB), (800, 60, 4 * MIB), (640, 50, 4 * MIB),
+             (480, 40, 4 * MIB), (480, 40, MIB // 4)]
     size = 0
-    for max_width, quality in steps:
+    for max_width, quality, log_cap in steps:
         temp = Path(tempfile.mkdtemp(prefix="ufk-pack-"))
         try:
             for file in files:
@@ -1397,19 +1514,20 @@ def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limi
                 else:
                     target = temp / rel
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(file, target)
+                    if file.suffix.lower() in TEXT_FILES:
+                        target.write_bytes(scrub(file.read_bytes(), rules))
+                    else:
+                        shutil.copy2(file, target)
             for name, source in extras.items():
                 if source and Path(source).is_file():
-                    shutil.copy2(source, temp / name)
+                    (temp / name).write_bytes(scrub(Path(source).read_bytes(), rules))
             if game_logs:
                 logs = temp / "game-logs"
                 logs.mkdir(exist_ok=True)
                 for source in game_logs:
                     try:
-                        body = Path(source).read_bytes()
-                        if len(body) > 8 * MIB:
-                            body = body[:4 * MIB] + b"\r\n[... middle of the log left out ...]\r\n" + body[-4 * MIB:]
-                        (logs / f"{Path(source).parent.name}_{Path(source).name}").write_bytes(body)
+                        body = scrub(Path(source).read_bytes(), rules)
+                        (logs / f"{Path(source).parent.name}_{Path(source).name}").write_bytes(ends_of(body, log_cap))
                     except OSError:
                         continue
             zip_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1423,15 +1541,22 @@ def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limi
                 break
         finally:
             shutil.rmtree(temp, ignore_errors=True)
+    if size > limit_mb * MIB:
+        zip_path.unlink(missing_ok=True)
+        raise RuntimeError(f"{zip_path.name} is still {size / MIB:.1f} MB (limit {limit_mb} MB), so it was removed. "
+                           f"The results are in {run_dir}.")
     return size
 
 
 def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path, name: str,
-                   code: str, entries: list, started, console: str = "", game_log_dirs=None, fair_run=None):
+                   code: str, entries: list, started, console: str = "", game_log_dirs=None, fair_run=None,
+                   launch=None, builds_dir: str = "", build: str = ""):
     run_dir = results_root / name
     run_dir.mkdir(parents=True, exist_ok=True)
     code = (code or "").strip().upper()
     log_path = results_root / f"{name}.log"
+    started_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with_stop = lambda e: {**e, "_stop": launch.stop} if launch else e
     if fair_run is not None:
         log_lines = [f"{started.strftime('%H:%M:%S')} START {name} (fair test: {console} console settings at 60 fps, "
                      f"shortcuts off; settings names {', '.join(fair_run.prefixes)}; ray tracing switch "
@@ -1441,7 +1566,7 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
             log_lines.append(line)
             print(f"[{name}] {line}")
         fair_run.log = fair_log
-        fair_run.run_pass = lambda e: run_pass(e, root, run_dir, config, code)
+        fair_run.run_pass = lambda e: run_pass(with_stop(e), root, run_dir, config, code)
         print(f"[{name}] {log_lines[0]}")
     else:
         log_lines = [f"{started.strftime('%H:%M:%S')} START {name} (console {console or 'from the launcher'})"]
@@ -1461,7 +1586,11 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
             for line in run_preload_script(root, entry["preload_script"], code):
                 log_lines.append(line)
                 print(line)
-        summary = fair_run.run(entry) if fair_run is not None else run_pass(entry, root, run_dir, config, code)
+        elif entry.get("preload_before") and launch is not None:
+            for line in launch.prepare(console or "series-s", root / "gamelogs" / launch.name):
+                log_lines.append(line)
+                print(line)
+        summary = fair_run.run(entry) if fair_run is not None else run_pass(with_stop(entry), root, run_dir, config, code)
         summaries[entry.get("tag") or summary["tag"]] = summary
         log_lines.append(f"{summary['tag']} : pid")
         log_lines.append(json.dumps(summary, indent=4))
@@ -1480,6 +1609,8 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
         write_site(run_dir, summaries, config)
         if fair_run is not None:
             fair_mode.mark_site(run_dir, console, fair_run.rt_kind)
+    if fair_run is not None:
+        fair_mode.write_gate_audit(run_dir, name, console, fair_run.restored, started_utc, platform_name())
     for tag in ("prologue", "openworld"):
         contact_sheet(run_dir / f"shots_{tag}", run_dir / f"sheet_{tag}.png")
     game_logs = []
@@ -1505,16 +1636,24 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
     zip_path = zips_root / f"{name}.zip"
     extras = {"pc-info.json": results_root / "pc-info.json", "run-info.json": results_root / "run-info.json",
               "queue-run.log": log_path}
-    size = build_zip(run_dir, zip_path, extras, game_logs, int(config.get("zip_limit_mb", 20)))
+    if builds_dir and build:
+        extras["build-info.json"] = Path(builds_dir) / "build-info" / f"{build}.json"
+    size = build_zip(run_dir, zip_path, extras, game_logs, int(config.get("zip_limit_mb", 20)),
+                     {root: "<KIT>", builds_dir: "<BUILDS>"})
     print(f"[{name}] complete; results: {run_dir}")
     print(f"[{name}] archive: {zip_path} ({size / MIB:.1f} MB)")
     return {"summaries": summaries, "zip": zip_path, "size": size, "run_dir": run_dir, "log": log_path}
 
 
+def platform_name() -> str:
+    return {"windows": "windows", "linux": linux_run.PLATFORM}.get(platform_key(), platform_key())
+
+
 def _write_suite_info(config: dict, root: Path, results_root: Path, code: str, started, kit=None, kit_date=None):
     presentmon = resolve_presentmon(config, root)
     run_info = {"code": code or "", "kit": str(kit or config.get("kit", "universal-1.0")),
-                "started": started.strftime("%Y-%m-%dT%H:%M:%S"), "utcOffsetMin": utc_offset_min()}
+                "started": started.strftime("%Y-%m-%dT%H:%M:%S"), "utcOffsetMin": utc_offset_min(),
+                "platform": platform_name()}
     results_root.mkdir(parents=True, exist_ok=True)
     (results_root / "run-info.json").write_text(json.dumps(run_info, indent=4), encoding="ascii")
     (results_root / "pc-info.json").write_text(
@@ -1570,6 +1709,35 @@ def run_suite(config: dict, config_path: Path, code: str, only: str | None) -> i
     return 0
 
 
+def linux_queue(config: dict, kit_root: Path, queue_entries: list, check_only: bool):
+    """Queue mode on Linux: the builds Setup made on Windows, each with a Launch. Returns (builds folder, launches)."""
+    options = linux_run.settings(config)
+    builds_dir = linux_run.builds_folder(config, kit_root)
+    game_exe = linux_run.expand(options["game_exe"]) if options.get("game_exe") else None
+    found = []
+    for item in queue_entries:
+        info = fair_mode.build_info(str(builds_dir), item["name"])
+        try:
+            path = linux_run.build_paths(info, item["name"], builds_dir)[1] if info else \
+                f"{builds_dir}/build-info/{item['name']}.json"
+        except SystemExit as exc:
+            path = str(exc)
+        found.append((item["name"], path))
+    rows = linux_run.check(config, found, game_exe, select_input_backend("auto"))
+    ready = linux_run.print_check(rows, kit_root / "results" / "linux-check.json")
+    if check_only or not ready:
+        raise SystemExit(0 if ready else 1)
+    proton = linux_run.pick_proton(config)
+    launches = {item["name"]: linux_run.Launch(config, kit_root, item["name"],
+                                               fair_mode.build_info(str(builds_dir), item["name"]), builds_dir, game_exe, proton)
+                for item in queue_entries}
+    # As the kit's launchers do: no setting of the build may come from the tester's own environment.
+    own = tuple({f"{launch.prefix}_" for launch in launches.values()})
+    for key in [key for key in os.environ if own and key.startswith(own)]:
+        del os.environ[key]
+    return str(builds_dir), launches
+
+
 def queue_game_log_dirs(config: dict, kit_root: Path):
     dirs = [str(kit_root / "gamelogs")]
     local = os.environ.get("LOCALAPPDATA")
@@ -1584,9 +1752,12 @@ def queue_game_log_dirs(config: dict, kit_root: Path):
 
 
 def run_queue(config: dict, config_path: Path, code: str, only: str | None,
-              queue_arg: str | None = None, force: bool = False) -> int:
-    if sys.platform != "win32":
-        raise SystemExit("queue.txt play scripts are PowerShell launchers; queue mode requires Windows")
+              queue_arg: str | None = None, force: bool = False, check: bool = False) -> int:
+    on_linux = platform_key() == "linux"
+    if platform_key() not in ("windows", "linux"):
+        raise SystemExit("queue mode runs on Windows, and on Linux through Proton")
+    if check and not on_linux:
+        raise SystemExit("--check is for Linux; on Windows run Setup")
     config_root = config_path.parent
     if queue_arg and queue_arg != "auto":
         queue_path = Path(queue_arg).resolve()
@@ -1614,6 +1785,13 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
     if only and not any(item["name"] == only for item in queue_entries):
         raise SystemExit(f"no queue entry named {only!r}")
     fair = bool(config.get("fair_test", True))
+    launches, tuning = {}, {}
+    if on_linux:
+        tuning = linux_run.clean_environment(config)
+        if not queue_entries:
+            queue_entries = linux_run.builds_as_queue(config, kit_root)
+        queue_entries = [item for item in queue_entries if not only or item["name"] == only]
+        linux_builds, launches = linux_queue(config, kit_root, queue_entries, check)
     _write_suite_info(config, kit_root, results_root, code, dt.datetime.now(),
                       kit=config.get("kit") or ("2026-12-24-activity-kit-universal" if fair else "2026-12-09c"),
                       kit_date=config.get("kitDate") or "2026-12-24")
@@ -1622,7 +1800,18 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
         run_info = json.loads(info_path.read_text(encoding="ascii"))
         run_info["standard"] = fair_mode.FAIR_STANDARD
         info_path.write_text(json.dumps(run_info, indent=4), encoding="ascii")
-    builds_dir = fair_mode.default_builds_dir(kit_root, parse_kit_config(kit_root).get("builds_dir") or "")
+    builds_dir = linux_builds if on_linux else \
+        fair_mode.default_builds_dir(kit_root, parse_kit_config(kit_root).get("builds_dir") or "")
+    if on_linux:
+        # Which translation ran, and what of the tester's own tuning was turned off, belongs to the result.
+        info_path = results_root / "run-info.json"
+        run_info = json.loads(info_path.read_text(encoding="ascii"))
+        any_launch = next(iter(launches.values()), None)
+        run_info["linux"] = {**(linux_run.proton_versions(any_launch.proton) if any_launch else {}),
+                             "session": "wayland" if linux_run.is_wayland() else "x11",
+                             "environment": linux_run.settings(config).get("environment") or {},
+                             "removedVariables": sorted(tuning)}
+        info_path.write_text(json.dumps(run_info, indent=4), encoding="ascii")
     game_log_dirs = queue_game_log_dirs(config, kit_root)
     done_path = results_root / "done.txt"
     done = set()
@@ -1644,7 +1833,11 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
             if name in done:
                 print(f"[{name}] already done; skipping (use --force to rerun)")
                 continue
-            entries = build_queue_entries(config, kit_root, queue_entry, console, name, results_root, fair=fair)
+            if on_linux and console not in (linux_run.settings(config).get("consoles") or ["series-s", "series-x"]):
+                continue
+            launch = launches.get(queue_entry["name"])
+            entries = build_queue_entries(config, kit_root, queue_entry, console, name, results_root, fair=fair,
+                                          launch=launch)
             fair_run = None
             if fair:
                 build = queue_entry["name"]
@@ -1659,7 +1852,8 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
             started = dt.datetime.now()
             try:
                 _execute_suite(config, kit_root, results_root, zips_root, name, code, entries,
-                               started, console, game_log_dirs=game_log_dirs, fair_run=fair_run)
+                               started, console, game_log_dirs=game_log_dirs, fair_run=fair_run, launch=launch,
+                               builds_dir=builds_dir, build=queue_entry["name"])
             except Exception as exc:
                 print(f"[{name}] failed: {exc}")
                 try:

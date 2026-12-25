@@ -1713,7 +1713,18 @@
     return ids;
   }
 
+  // Linux runs go through Proton and are measured by another tool, so they get their own ranking.
   function renderRanking(runs, selected) {
+    const isLinux = (run) => String(run.platform || "").startsWith("linux");
+    const linux = runs.filter(isLinux);
+    const windows = runs.filter((run) => !isLinux(run));
+    return [
+      windows.length ? renderRankTable(windows, selected, "rankingCard", linux.length ? "Comparison / Ranking: Windows" : "Comparison / Ranking") : "",
+      linux.length ? renderRankTable(linux, selected, windows.length ? "rankingCardLinux" : "rankingCard", "Comparison / Ranking: Linux (Proton)") : "",
+    ].join("");
+  }
+
+  function renderRankTable(runs, selected, cardId, title) {
     const { top, ranks } = rankRuns(runs);
     const sortHead = (key, prefix = "") => {
       const col = RANK_COLUMNS[key];
@@ -1741,8 +1752,8 @@
               </td>
             </tr>`;
     }).join("");
-    return `<div class="glass-card rank-card" id="rankingCard">
-        <h2 class="card-title">Comparison / Ranking</h2>
+    return `<div class="glass-card rank-card" id="${cardId}">
+        <h2 class="card-title">${esc(title)}</h2>
         <p class="card-sub">Ranked by Avg FPS. Delta is the Avg FPS difference from run #1. Click a row to load that run above.</p>
         <div class="table-wrap rank-wrap"><table class="rank-table">
           <thead><tr><th>Rank</th><th>Build / Commit</th><th>Preset</th>${sortHead("avgFps")}${sortHead("low1Fps")}${sortHead("low01Fps")}${sortHead("frameTimeMs")}<th class="num" title="Avg FPS difference from run #1">Delta vs #1</th>${sortHead("date", "Status / ")}<th></th></tr></thead>

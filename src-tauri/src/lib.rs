@@ -2609,6 +2609,14 @@ fn result_run_preset(data: &ResultZip, stem: &str) -> String {
     preset_from_stem(stem)
 }
 
+/// `linux-proton` for a run through Proton, else `windows`. Older kits only ran on Windows and do not say it.
+/// The two are measured differently, so the ranking keeps them apart.
+fn result_run_platform(data: &ResultZip) -> String {
+    [&data.run_info, &data.run_summary, &data.gate].into_iter()
+        .map(|file| json_text(file.get("platform"))).find(|text| !text.is_empty())
+        .unwrap_or_else(|| "windows".to_string())
+}
+
 /// When the run happened, as the ISO text stored in the ZIP (UTC or local time, by the kit that wrote it).
 fn result_run_date(data: &ResultZip) -> String {
     let finished = [
@@ -2772,7 +2780,8 @@ fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
     put_text(&mut spec, "System Model", recorded_hw.system_model.as_deref().unwrap_or(""));
     put_text(&mut spec, "CPU Model", &json_text(data.pc_info.get("cpu")));
     put_text(&mut spec, "System Memory (GB)", &json_text(data.pc_info.get("ramGb")));
-    put_text(&mut spec, "OS Name", &json_text(data.pc_info.get("windows")));
+    let os = [data.pc_info.get("windows"), data.pc_info.get("os")].map(json_text);
+    put_text(&mut spec, "OS Name", os.iter().find(|name| !name.is_empty()).map_or("", String::as_str));
 
     let mut settings = serde_json::Map::new();
     put_text(&mut settings, "Preset Name", preset);
@@ -2905,6 +2914,7 @@ fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value
         "commit": commit,
         "kit": KIT_LABEL,
         "profile": profile,
+        "platform": result_run_platform(data),
         "date": result_run_date(data),
         "timestamp": file_modified_ms(path),
         "zip_path": zip_path,
@@ -4369,6 +4379,9 @@ fn refresh_kit_universal_files(root: &Path, assets_root: Option<&Path>) {
     };
     for name in [
         "universal/universal_fairkit.py",
+        "universal/fairkit_mode.py",
+        "universal/fair_mode.py",
+        "universal/linux_run.py",
         "universal/README.md",
     ] {
         let mut entry = match archive.by_name(&format!("{KIT_DIR}/{name}")) {
@@ -6976,6 +6989,26 @@ mod tests {
             assert_eq!(zipped, fs::read(entry.path()).unwrap(), "{} differs from the folder: {}", KIT_ZIP, rel);
         }
         assert_eq!(archive.len(), on_disk, "{} has extra entries", KIT_ZIP);
+    }
+
+    #[test]
+    fn python_kit_checks_the_front_window_and_waits_for_the_draws() {
+        let universal = repo_assets().join(KIT_DIR).join("universal");
+        let read = |name: &str| fs::read_to_string(universal.join(name)).unwrap().replace("\r\n", "\n");
+        let source = read("fairkit_mode.py");
+        let focus = source.split("def focus_game(").nth(1).unwrap().split("\ndef ").next().unwrap();
+        assert!(focus.contains("return _linux_active_window() == window_id"));
+        assert!(!focus.contains("return True\n"), "focus_game must not end in an unchecked yes");
+        assert!(source.contains("math.inf if entry.get(\"fair_kit_root\") else 5.0"));
+        assert!(source.contains("import linux_run"));
+    }
+
+    #[test]
+    fn a_run_through_proton_is_a_linux_run() {
+        let platform = |file: Value, summary: Value| result_run_platform(&ResultZip { run_info: file, run_summary: summary, ..Default::default() });
+        assert_eq!(platform(json!({"code": ""}), Value::Null), "windows");
+        assert_eq!(platform(json!({"platform": "linux-proton"}), Value::Null), "linux-proton");
+        assert_eq!(platform(Value::Null, json!({"platform": "linux-proton"})), "linux-proton");
     }
 
     #[test]
