@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 mod audit;
 mod build_files;
 mod build_repairs;
+mod cache_clean;
 mod cli;
 mod console;
 mod family;
@@ -7260,6 +7261,7 @@ pub fn run() {
             open_build_folder,
             open_elevated_logs_folder,
             repair_results_permissions,
+            cache_clean::clean_shader_caches,
             allow_without_admin,
             open_kit_zips_folder,
             open_result_zip,

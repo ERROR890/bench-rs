@@ -1,6 +1,7 @@
 //! `meridian-cli`: starts a freecam flight and reads its state and log check, as one line of JSON on stdout.
 //! It uses the builds, settings and results of the app. Everything else it says goes to stderr.
 use super::*;
+use crate::cache_clean::{self, Scope};
 use crate::flight_backend::{EventSink, Program};
 use crate::freecam::{Console, Track};
 use crate::run_record::LockError;
@@ -14,6 +15,7 @@ const USAGE: &str = "Usage:
   meridian-cli kit run --build <slug or name> [--console both|series-s|series-x] [--mcp] [--no-elevate] [--json]
   meridian-cli status [--run-id <id>] [--json]
   meridian-cli parity --run-id <id> [--json]
+  meridian-cli cache clean [--all | --build <slug or name>] [--dry-run] [--json]
 
 Prints one line of JSON. `flight run` and `kit run` print it when the run starts and end with the run.
 `flight run` flies Freecam once. `kit run` does the whole Activity Kit (Series S and Series X by default,
@@ -22,6 +24,9 @@ from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings app
 --track is for this flight only: virage-reference (6 zones) or virage-reference-v2 (7 zones). Without it the flight uses
 the track chosen in Meridian. Only flights along the same track can be compared.
 --backend is for this flight only too: native is Meridian's built-in flight runner (default).
+`cache clean` deletes shader caches of builds that are no longer in Meridian or cannot run, and those not changed for
+30 days. --all takes the caches of every build, --build those of one. --dry-run only shows the sizes. Games, saves,
+builds and results always stay. The next run of a build makes its shaders again, so it takes longer to start.
 --mcp says that meridian-mcp asks. Meridian then only starts when its setting for that is on.
 Exit codes: 0 done, 1 run failed or cancelled, 2 wrong arguments, 3 another run is active,
 4 unknown build or run, 5 cannot start, or no report, 6 internal error.";
@@ -50,6 +55,7 @@ enum Request {
     Kit { build: String, console: CliKitConsole, mcp: bool, no_elevate: bool, reply_file: Option<PathBuf> },
     Status { run_id: Option<String> },
     Parity { run_id: String },
+    CleanCache { scope: Scope, dry_run: bool },
 }
 
 fn parse(args: &[String]) -> Result<Request, String> {
@@ -58,18 +64,21 @@ fn parse(args: &[String]) -> Result<Request, String> {
         [kind @ ("flight" | "kit"), "run", rest @ ..] => (*kind, rest),
         ["status", rest @ ..] => ("status", rest),
         ["parity", rest @ ..] => ("parity", rest),
+        ["cache", "clean", rest @ ..] => ("cache", rest),
         _ => return Err("Unknown command.".into()),
     };
     let (mut build, mut console, mut track, mut backend, mut run_id, mut reply_file) = (None, None, None, None, None, None);
-    let (mut mcp, mut no_elevate) = (false, false);
+    let (mut mcp, mut no_elevate, mut all, mut dry_run) = (false, false, false, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
         // The output is always JSON. The option says so in scripts.
         if *option == "--json" { continue; }
         if matches!((command, *option), ("flight" | "kit", "--mcp")) { mcp = true; continue; }
         if matches!((command, *option), ("kit", "--no-elevate")) { no_elevate = true; continue; }
+        if matches!((command, *option), ("cache", "--all")) { all = true; continue; }
+        if matches!((command, *option), ("cache", "--dry-run")) { dry_run = true; continue; }
         let slot = match (command, *option) {
-            ("flight" | "kit", "--build") => &mut build,
+            ("flight" | "kit" | "cache", "--build") => &mut build,
             ("flight" | "kit", "--console") => &mut console,
             ("flight", "--track") => &mut track,
             ("flight", "--backend") => &mut backend,
@@ -96,6 +105,15 @@ fn parse(args: &[String]) -> Result<Request, String> {
             reply_file: reply_file.map(PathBuf::from),
         }),
         "status" => Ok(Request::Status { run_id }),
+        "cache" => Ok(Request::CleanCache {
+            scope: match (all, build) {
+                (true, Some(_)) => return Err("Use --all or --build, not both.".into()),
+                (true, None) => Scope::All,
+                (false, Some(build)) => Scope::Build(build),
+                (false, None) => Scope::Inactive,
+            },
+            dry_run,
+        }),
         _ => Ok(Request::Parity { run_id: run_id.ok_or("--run-id is missing.")? }),
     }
 }
@@ -130,6 +148,7 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         Request::Flight { build, console, track, backend, .. } => fly(active_project(&state), &build, console, track, backend),
         Request::Status { run_id } => answer(status(run_record::runs(), &roots, run_id.as_deref())),
         Request::Parity { run_id } => answer(parity(run_record::runs(), &roots, &run_id)),
+        Request::CleanCache { scope, dry_run } => answer(clean_cache(run_record::runs(), &state, scope, dry_run)),
     }
 }
 
@@ -485,6 +504,20 @@ fn status(runs: &Runs, roots: &[PathBuf], id: Option<&str>) -> Result<Value, Ref
     Ok(answer)
 }
 
+/// Deletes shader caches, or only says how large they are. Neither while something runs: it would disturb the measurement.
+fn clean_cache(runs: &Runs, state: &Value, scope: Scope, dry_run: bool) -> Result<Value, Refusal> {
+    let _lock = lock_for_run(runs)?;
+    let scope = match scope {
+        // A build that is no longer in Meridian can still have caches.
+        Scope::Build(name) if !cache_clean::has_cache_of(state, &name) => Scope::Build(find_build(&project_builds(active_project(state)), &name)?.0),
+        scope => scope,
+    };
+    let mut report = cache_clean::clean(state, &scope, dry_run);
+    report["schema"] = json!(1);
+    clean_strings(&mut report);
+    Ok(report)
+}
+
 /// The saved gate receipt of a flight or a kit run.
 fn parity(runs: &Runs, roots: &[PathBuf], id: &str) -> Result<Value, Refusal> {
     let record = runs.read(id);
@@ -534,12 +567,39 @@ mod tests {
         assert_eq!(parse(&args("flight run --build larp --backend native")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, backend: Some(Program::Native), mcp: false }));
         assert_eq!(parse(&args("status --json")), Ok(Request::Status { run_id: None }));
         assert_eq!(parse(&args("parity --run-id a --json")), Ok(Request::Parity { run_id: "a".into() }));
-        for wrong in ["", "flight", "flight run", "flight run --build", "flight run --build a --build b", "flight run --build a --console ps5",
+        assert_eq!(parse(&args("cache clean")), Ok(Request::CleanCache { scope: Scope::Inactive, dry_run: false }));
+        assert_eq!(parse(&args("cache clean --all --dry-run --json")), Ok(Request::CleanCache { scope: Scope::All, dry_run: true }));
+        assert_eq!(parse(&args("cache clean --dry-run --build larp-1")), Ok(Request::CleanCache { scope: Scope::Build("larp-1".into()), dry_run: true }));
+        for wrong in ["cache", "cache clean --all --build a", "cache clean --build", "cache clean --mcp", "cache clean all", "status --dry-run", "kit run --build a --all", "", "flight", "flight run", "flight run --build", "flight run --build a --build b", "flight run --build a --console ps5",
             "flight run --build a --console both", "flight run --build a --track", "flight run --build a --backend virage", "flight run --build a --backend runner", "kit run --build a --backend native", "flight run --build a --track v3", "kit run --build a --track virage-reference", "flight run --build a --no-elevate", "flight run --build a --reply-file x",
             "parity", "status --build a", "status --run-id", "status --mcp", "flight run --build a --exe x",
             "kit", "kit run", "kit --build a", "kit run --build a --console ps5", "build run --build a", "kit run --build a --run-id b"] {
             assert!(parse(&args(wrong)).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn caches_are_cleaned_by_slug_or_name_and_never_during_a_run() {
+        let dir = build_repairs::ScratchFolder::new("cli-cache").unwrap();
+        let file = dir.0.join("work/cache/larp-1/shaders/a");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "x").unwrap();
+        let state = json!({"active_project": 0, "projects": [{"build_dir": dir.0.join("work"), "local_builds": [{"slug": "larp-1", "name": "Mine", "exe": ""}, {"slug": "larp-2", "name": "Bare", "exe": ""}]}]});
+        let runs = Runs::new(dir.0.join("runs"));
+        let build = |name: &str| Scope::Build(name.into());
+        assert_eq!(code(clean_cache(&runs, &state, build("nope"), true)), (UNKNOWN, "unknown_build".into()));
+        assert_eq!(clean_cache(&runs, &state, build("Bare"), false).unwrap()["files"], 0);
+
+        let other = Runs::new(dir.0.join("runs"));
+        let lock = other.acquire().unwrap();
+        for dry_run in [true, false] { assert_eq!(code(clean_cache(&runs, &state, Scope::All, dry_run)), (BUSY, "busy".into())); }
+        drop(lock);
+
+        let seen = clean_cache(&runs, &state, build("Mine"), true).unwrap();
+        assert_eq!((&seen["schema"], &seen["files"], &seen["caches"][0]["build"]), (&json!(1), &json!(1), &json!("larp-1")));
+        assert!(file.is_file());
+        assert_eq!(clean_cache(&runs, &state, build("Mine"), false).unwrap()["freed_files"], 1);
+        assert!(!file.exists());
     }
 
     #[test]
