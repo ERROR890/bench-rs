@@ -6,6 +6,7 @@ No game is started. The full queue run uses a small stand-in for Proton and the 
 pretends to be Linux: a run on a real Linux PC is still needed for Proton, MangoHud, xdotool and the keys.
 """
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -289,6 +290,17 @@ class LinuxRun(Folder):
             with self.assertRaises(SystemExit) as bad_exit:
                 fairkit_mode.run_queue(config, cfg_path, "", "nonexistent", check=True)
             self.assertIn("no queue entry named 'nonexistent'", str(bad_exit.exception))
+
+
+class Rerun(Folder):
+    def test_an_old_out_of_memory_stop_is_not_kept(self):
+        run = self.dir / "a-ss"
+        run.mkdir()
+        for name in ("OUT-OF-MEMORY.json", "prologue-warm.OOM-KILL.txt", "fair.json"):
+            (run / name).write_text("{}")
+        with self.assertRaises(SystemExit):  # no passes to run: it ends right after the folder is prepared
+            fairkit_mode._execute_suite({}, self.dir, self.dir, self.dir, "a-ss", "", [], dt.datetime.now())
+        self.assertEqual([p.name for p in run.iterdir()], ["fair.json"])
 
 
 class Zip(Folder):

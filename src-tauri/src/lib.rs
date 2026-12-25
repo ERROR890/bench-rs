@@ -8127,6 +8127,31 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn an_old_out_of_memory_stop_is_not_kept_for_the_next_kit_run() {
+        let tmp = TestDir::new("old-oom");
+        let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/run_bench.ps1")).unwrap().replace("\r\n", "\n");
+        let start = bundled.find("function Reset-BenchAttemptState").unwrap();
+        let part = &bundled[start..start + bundled[start..].find("\nfunction Pre {").unwrap()];
+        // Brackets in the folder name are wildcards to PowerShell.
+        let out = tmp.path().join("larp [1]-ss");
+        fs::create_dir_all(&out).unwrap();
+        for name in ["OUT-OF-MEMORY.json", "prologue-warm.OOM-KILL.txt", "prologue-warm.json", "fair.json"] {
+            fs::write(out.join(name), "{}").unwrap();
+        }
+        let script = tmp.path().join("reset.ps1");
+        fs::write(&script, format!(
+            "param($out)\n$ErrorActionPreference = 'Stop'\n$restored = [System.Collections.Generic.List[string]]::new()\n\
+             $restores = [System.Collections.Generic.List[object]]::new()\n$Restore = @()\n{part}\nReset-BenchAttemptState\n")).unwrap();
+        let done = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script).arg(&out).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let mut left: Vec<String> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["fair.json", "prologue-warm.json"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_build_added_by_hand_is_queued_under_the_name_of_its_program() {
         let tmp = TestDir::new("queue-process");
         let (kit, work) = (tmp.path().join("kit"), tmp.path().join("work"));
