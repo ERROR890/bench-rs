@@ -969,9 +969,32 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     w_down = False
     pm_err = None
 
-    stdout_handle = stdout_path.open("w", encoding="utf-8", errors="replace")
-    stderr_handle = stderr_path.open("w", encoding="utf-8", errors="replace")
-    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout_handle, stderr=stderr_handle)
+    cmd_file = None
+    proton_log_path = None
+    proton_handle = None
+    stdout_handle = None
+    stderr_handle = None
+    if key == "linux" and (entry.get("linux") or {}).get("proton"):
+        command, cmd_file = linux_run.wrap_proton_command(command, stdout_path, stderr_path, work_dir=run_dir)
+    try:
+        if cmd_file is not None:
+            fd, raw_plog = tempfile.mkstemp(prefix=f"ufk-{tag}-", suffix=".proton.log", dir=str(run_dir))
+            proton_log_path = Path(raw_plog)
+            proton_handle = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=proton_handle, stderr=subprocess.STDOUT)
+        else:
+            stdout_handle = stdout_path.open("w", encoding="utf-8", errors="replace")
+            stderr_handle = stderr_path.open("w", encoding="utf-8", errors="replace")
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout_handle, stderr=stderr_handle)
+    except Exception:
+        for handle in (stdout_handle, stderr_handle, proton_handle):
+            if handle is not None:
+                handle.close()
+        if cmd_file is not None:
+            cmd_file.unlink(missing_ok=True)
+        if proton_log_path is not None:
+            proton_log_path.unlink(missing_ok=True)
+        raise
     sampler = GpuSampler(gpu_vendor, gpu_index, memory_interval)
     sampler.start()
     ps = psutil.Process(process.pid)
@@ -1221,8 +1244,22 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
         if pm_err is not None:
             pm_err.close()
         sampler.stop()
-        stdout_handle.close()
-        stderr_handle.close()
+        if stdout_handle is not None:
+            stdout_handle.close()
+        if stderr_handle is not None:
+            stderr_handle.close()
+        if proton_handle is not None:
+            proton_handle.close()
+        if cmd_file is not None:
+            cmd_file.unlink(missing_ok=True)
+        if proton_log_path is not None:
+            try:
+                if (not stderr_path.is_file() or stderr_path.stat().st_size == 0) \
+                        and proton_log_path.is_file() and proton_log_path.stat().st_size > 0:
+                    shutil.copyfile(proton_log_path, stderr_path)
+            except OSError:
+                pass
+            proton_log_path.unlink(missing_ok=True)
 
     (run_dir / f"{tag}.csv").write_text("\n".join(rows) + "\n", encoding="ascii", errors="replace")
     (run_dir / f"{tag}.vram.csv").write_text("\n".join(vrows) + "\n", encoding="ascii", errors="replace")
@@ -1642,6 +1679,8 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
                      {root: "<KIT>", builds_dir: "<BUILDS>"})
     print(f"[{name}] complete; results: {run_dir}")
     print(f"[{name}] archive: {zip_path} ({size / MIB:.1f} MB)")
+    if platform_key() == "linux":
+        print(f"FAIRBENCH_ZIP={zip_path}", flush=True)
     return {"summaries": summaries, "zip": zip_path, "size": size, "run_dir": run_dir, "log": log_path}
 
 
@@ -1781,15 +1820,21 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
     if not code:
         print("NOTE: no run code (--code AV-XXXX-XXXX): these results will not be accepted for the site.")
     os.environ["BENCH_RUN_CODE"] = code
-    queue_entries = parse_queue_file(queue_path)
-    if only and not any(item["name"] == only for item in queue_entries):
-        raise SystemExit(f"no queue entry named {only!r}")
+    if on_linux:
+        config, only = linux_run.apply_env_overrides(config, only)
+    if on_linux and not queue_path.is_file() and not (queue_arg and queue_arg != "auto") and not config.get("queue_file"):
+        queue_entries = []
+    else:
+        queue_entries = parse_queue_file(queue_path)
     fair = bool(config.get("fair_test", True))
     launches, tuning = {}, {}
     if on_linux:
         tuning = linux_run.clean_environment(config)
         if not queue_entries:
             queue_entries = linux_run.builds_as_queue(config, kit_root)
+    if only and not any(item["name"] == only for item in queue_entries):
+        raise SystemExit(f"no queue entry named {only!r}")
+    if on_linux:
         queue_entries = [item for item in queue_entries if not only or item["name"] == only]
         linux_builds, launches = linux_queue(config, kit_root, queue_entries, check)
     _write_suite_info(config, kit_root, results_root, code, dt.datetime.now(),

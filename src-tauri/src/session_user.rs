@@ -23,8 +23,14 @@ pub fn behind_elevation() -> Option<&'static SessionUser> {
 /// Whether Meridian runs with administrator rights.
 pub fn is_admin() -> bool { win::is_elevated() }
 
-/// Whether PresentMon may record frame times: that takes an administrator or a member of Performance Log Users.
+/// Whether frame times may be recorded: on Windows PresentMon needs an administrator or a member of
+/// Performance Log Users; on Linux MangoHud runs without elevated rights.
+#[cfg(windows)]
 pub fn may_record_frames() -> bool { win::is_elevated() || in_log_users() }
+
+/// Whether frame times may be recorded: on Linux MangoHud runs without elevated rights.
+#[cfg(not(windows))]
+pub fn may_record_frames() -> bool { true }
 
 /// Windows' own group "Performance Log Users", which has a different name in each language.
 pub const LOG_USERS_SID: &str = "S-1-5-32-559";
@@ -180,5 +186,11 @@ mod tests {
         if let Some(dir) = win::signed_in_account().and_then(|account| win::local_app_data_of(&account)) {
             assert!(dir.is_absolute() && dir.is_dir(), "{}", dir.display());
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_may_record_frames_without_admin() {
+        assert!(may_record_frames());
     }
 }

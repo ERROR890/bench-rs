@@ -1138,6 +1138,7 @@ fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_
 /// PowerShell that ends the programs in `roots` that started in the last `seconds`. Programs that were already
 /// open stay open, and so does Meridian. A program started through a short folder name reports that name, so
 /// `GetFullPath` expands it.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
     let folders: Vec<String> = roots.iter()
         .map(|root| format!("'{}\\'", display_path(root).trim_end_matches('\\').replace('\'', "''")))
@@ -1157,10 +1158,41 @@ async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf], run_time: Dur
     if !stop_root.as_os_str().is_empty() {
         let _ = fs::write(stop_root.join("STOP"), "Run stopped by Meridian disk guard\n");
     }
-    let script = stop_programs_script(roots, run_time.as_secs() + 5);
-    let _ = no_window_async(&mut tokio::process::Command::new("powershell"))
-        .args(["-NoProfile", "-Command", &script])
-        .output().await;
+    #[cfg(windows)]
+    {
+        let script = stop_programs_script(roots, run_time.as_secs() + 5);
+        let _ = no_window_async(&mut tokio::process::Command::new("powershell"))
+            .args(["-NoProfile", "-Command", &script])
+            .output().await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = run_time;
+        let canonical_roots: Vec<PathBuf> = roots.iter()
+            .filter_map(|root| fs::canonicalize(root).ok().or_else(|| (!root.as_os_str().is_empty()).then(|| root.clone())))
+            .collect();
+        if canonical_roots.is_empty() || !Path::new("/proc").is_dir() {
+            return;
+        }
+        let self_pid = std::process::id();
+        let mut matching: Vec<String> = Vec::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+                if pid == self_pid { continue; }
+                let Ok(exe) = fs::read_link(entry.path().join("exe")) else { continue };
+                if canonical_roots.iter().any(|root| exe.starts_with(root)) {
+                    matching.push(pid.to_string());
+                }
+            }
+        }
+        if !matching.is_empty() {
+            let _ = tokio::process::Command::new("kill")
+                .arg("-KILL")
+                .args(&matching)
+                .output().await;
+        }
+    }
 }
 
 fn copy_missing_tree(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1412,6 +1444,7 @@ fn own_account() -> Option<String> {
 /// Administrators group and a plain icacls /reset only restores inherited ACLs, which is
 /// how the kit folders got locked before; /reset stays as the fallback for the rare case
 /// where no account is known.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let existing: Vec<String> = paths.iter()
         .filter(|path| path.exists() && may_repair_permissions(path))
@@ -1440,6 +1473,7 @@ fn may_repair_permissions(folder: &Path) -> bool {
     !system.iter().any(|system| folder.starts_with(system)) && !shared.iter().any(|shared| shared.starts_with(&folder))
 }
 
+#[cfg(windows)]
 fn reset_kit_permissions(paths: &[PathBuf]) {
     let script = reset_kit_permissions_script(paths, current_user_account().as_deref());
     if script.is_empty() { return; }
@@ -1465,6 +1499,9 @@ fn reset_kit_permissions(paths: &[PathBuf]) {
         Err(err) => log_permission_reset_warning(format!("could not run PowerShell reset: {}", err)),
     }
 }
+
+#[cfg(not(windows))]
+fn reset_kit_permissions(_paths: &[PathBuf]) {}
 
 /// Targets an elevated permission reset covers when the caller gives no explicit paths:
 /// the output folders of every kit folder, plus the builds folder of the project's kit
@@ -1525,6 +1562,7 @@ fn utf16le_base64(text: &str) -> String {
 /// The icacls line the elevated repair runs for one folder: an explicit full-control
 /// grant to the interactive user's account when it is known, else the inherited-ACL
 /// reset fallback.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn elevated_repair_grant_line(account: Option<&str>) -> String {
     match account {
         Some(user) if !user.trim().is_empty() => {
@@ -1537,6 +1575,7 @@ fn elevated_repair_grant_line(account: Option<&str>) -> String {
 /// The inner PowerShell script the elevated repair window runs: takeown without /A (so
 /// ownership goes to the elevated account, not the Administrators group) and the icacls
 /// grant line for the interactive user's account.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let quoted: Vec<String> = paths.iter()
         .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
@@ -1548,6 +1587,7 @@ fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
     )
 }
 
+#[cfg(windows)]
 fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     if let Some(path) = paths.iter().find(|path| !may_repair_permissions(path)) {
         return Err(format!(
@@ -1580,6 +1620,11 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
         }
         Err(err) => Err(format!("Could not start the elevated permission reset: {}", err)),
     }
+}
+
+#[cfg(not(windows))]
+fn run_elevated_permission_reset(_paths: &[PathBuf]) -> Result<(), String> {
+    Err("Elevated permission repair is only needed on Windows.".to_string())
 }
 
 /// The user-owned results root Meridian falls back to when a kit's own results folder is
@@ -1706,6 +1751,7 @@ fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
 }
 
 /// What the elevated window runs to add an account to Performance Log Users. Exit 0: added, 10: it was a member already.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn add_log_user_script(account_sid: &str) -> String {
     format!(
         "try {{ Add-LocalGroupMember -SID '{}' -Member '{}' -ErrorAction Stop; exit 0 }} catch {{ if ($_.FullyQualifiedErrorId -like 'MemberExists*') {{ exit 10 }}; exit 3 }}",
@@ -1717,6 +1763,11 @@ fn add_log_user_script(account_sid: &str) -> String {
 /// new right counts from the next sign-in.
 #[tauri::command]
 async fn allow_without_admin() -> Value {
+    #[cfg(not(windows))]
+    {
+        return json!({"ok": true, "message": "On Linux, Meridian already records frame times without administrator rights."});
+    }
+    #[cfg(windows)]
     tokio::task::spawn_blocking(|| {
         let Some(sid) = current_user_account().and_then(|account| session_user::sid_of(&account)) else {
             return json!({"ok": false, "message": "Windows did not say which account you use, so nothing was changed."});
@@ -2127,15 +2178,22 @@ fn probe_gpu_memory_mb_for(wanted: Option<&str>) -> Option<f64> {
     if wanted.is_some() {
         return None;
     }
-    let ps_script = r#"$k=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name HardwareInformation.qwMemorySize -ErrorAction SilentlyContinue | Sort-Object { $_.'HardwareInformation.qwMemorySize' } -Descending | Select-Object -First 1; if($k){ [math]::Round([double]$k.'HardwareInformation.qwMemorySize'/1MB) }"#;
-    let out = command_output_with_timeout(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", ps_script],
-        4000,
-    )?;
-    match out.trim().parse::<f64>() {
-        Ok(value) if value > 0.0 => Some(value),
-        _ => None,
+    #[cfg(windows)]
+    {
+        let ps_script = r#"$k=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name HardwareInformation.qwMemorySize -ErrorAction SilentlyContinue | Sort-Object { $_.'HardwareInformation.qwMemorySize' } -Descending | Select-Object -First 1; if($k){ [math]::Round([double]$k.'HardwareInformation.qwMemorySize'/1MB) }"#;
+        let out = command_output_with_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", ps_script],
+            4000,
+        )?;
+        match out.trim().parse::<f64>() {
+            Ok(value) if value > 0.0 => Some(value),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -3398,12 +3456,19 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
 
 /// Why the active kit could not record frame times, or None. Every run copies the bundled kit over the
 /// installed one, so the bundled PresentMon counts when there is one.
+#[cfg(windows)]
 fn presentmon_problem(project: &Value) -> Option<String> {
     let roots = [find_bundled_assets_root(project).map(|assets| assets.join(KIT_DIR)), Some(run_kit_root(project))];
     let files: Vec<PathBuf> = roots.into_iter().flatten().map(|root| root.join("tools").join("PresentMon.exe")).collect();
     presentmon_file_problem(files.iter().find(|file| file.is_file()).or(files.first())?)
 }
 
+#[cfg(not(windows))]
+fn presentmon_problem(_project: &Value) -> Option<String> {
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn presentmon_file_problem(file: &Path) -> Option<String> {
     let fix = "Antivirus software may have removed it. Unzip the Meridian download again to a new folder, then restart Meridian.";
     if !file.is_file() {
@@ -3419,12 +3484,19 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
 }
 
 /// Why no frame times could be recorded now. Checked before a run, so it does not fail minutes later without frames.
+#[cfg(windows)]
 fn capture_problem(project: &Value, may_record_frames: bool) -> Option<String> {
     if allow_no_etw(project) { return None; }
     if !may_record_frames {
         return Some("Meridian cannot record frame times without administrator rights. Close Meridian, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.".to_string());
     }
     presentmon_problem(project)
+}
+
+/// On Linux, frame capture uses MangoHud rather than Windows ETW / PresentMon.
+#[cfg(not(windows))]
+fn capture_problem(_project: &Value, _may_record_frames: bool) -> Option<String> {
+    None
 }
 
 /// The user chose to run without frame times.
@@ -3451,12 +3523,77 @@ fn live_elsewhere(run: &Value) -> Value {
     })
 }
 
+/// Parses Linux `/proc/<pid>/stat` and returns true when the process is a zombie (`Z`) or dead (`X`).
+#[cfg_attr(windows, allow(dead_code))]
+fn proc_stat_is_dead(stat: &str) -> bool {
+    stat.rfind(')')
+        .and_then(|end| stat[end + 1..].trim_start().chars().next())
+        .is_some_and(|state| matches!(state, 'Z' | 'X'))
+}
+
+/// Parses the parent PID (field 4) from Linux `/proc/<pid>/stat`.
+#[cfg_attr(windows, allow(dead_code))]
+fn proc_stat_ppid(stat: &str) -> Option<u32> {
+    let end = stat.rfind(')')?;
+    let mut fields = stat[end + 1..].split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+/// Collects `root` and all its descendants from `(pid, ppid)` pairs, descendants first so
+/// children are signalled before their parent.
+#[cfg_attr(windows, allow(dead_code))]
+fn collect_process_tree(root: u32, edges: &[(u32, u32)]) -> Vec<u32> {
+    if root == 0 { return Vec::new(); }
+    let mut order = vec![root];
+    let mut i = 0;
+    while i < order.len() {
+        let parent = order[i];
+        i += 1;
+        for &(child, ppid) in edges {
+            if ppid == parent && child != 0 && !order.contains(&child) {
+                order.push(child);
+            }
+        }
+    }
+    order.reverse();
+    order
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    let output = no_window(&mut Command::new("tasklist"))
+        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+        .output();
+    output.map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    if Path::new("/proc").is_dir() {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        return fs::read_to_string(proc_dir.join("stat"))
+            .map(|stat| !proc_stat_is_dead(&stat))
+            .unwrap_or(false);
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn live_status(state: &State<'_, AppState>, project: &Value) -> Value {
     if let Ok(mut guard) = state.job_pid.lock() {
         if let Some(pid) = *guard {
             // If process is gone, mark idle.
-            let output = no_window(&mut Command::new("tasklist")).args(["/FI", &format!("PID eq {}", pid), "/NH"]).output();
-            let alive = output.map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())).unwrap_or(false);
+            let alive = is_process_alive(pid);
             if !alive {
                 *guard = None;
                 if let Ok(mut st) = state.job_status.lock() { *st = json!({}); }
@@ -5166,8 +5303,35 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     })
 }
 
+/// Reads a non-empty string under `linux.<key>` from `universal/config.linux.json`.
+#[cfg_attr(windows, allow(dead_code))]
+fn linux_config_str(kit_root: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(kit_root.join("universal").join("config.linux.json")).ok()?;
+    let parsed: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    parsed.get("linux")
+        .and_then(|linux| linux.get(key))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Checks the game path on Linux: uses Meridian's Settings value if set, else `linux.game_exe`
+/// from `universal/config.linux.json` (never Windows `config.ps1`).
+#[cfg_attr(windows, allow(dead_code))]
+fn linux_game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
+    let from_linux_cfg = if game_exe.is_empty() { linux_config_str(kit_root, "game_exe") } else { None };
+    let game = if !game_exe.is_empty() { game_exe } else { from_linux_cfg.as_deref().unwrap_or("") };
+    if game.is_empty() {
+        return Some("No game is chosen yet. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again. The build is fine and does not need to be built again.".to_string());
+    }
+    if Path::new(game).is_file() { return None; }
+    Some(format!("The game was not found at {}. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again.", game))
+}
+
 /// Why the kit would stop at once with "Game not found", in words that say where to fix it in Meridian.
-/// Without a path from Meridian the kit uses the one in its own config.ps1. Kits that name no game there are left alone.
+/// Without a path from Meridian the kit uses the one in its own config.ps1 (or universal/config.linux.json on Linux).
+#[cfg(windows)]
 fn game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
     let config = fs::read(kit_root.join("config.ps1")).ok()?;
     let config = String::from_utf8_lossy(&config);
@@ -5179,6 +5343,11 @@ fn game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
     // A path the kit puts together from variables is the kit's business.
     if Path::new(game).is_file() || (game_exe.is_empty() && own.contains(['$', '('])) { return None; }
     Some(format!("The game was not found at {}. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again.", game))
+}
+
+#[cfg(not(windows))]
+fn game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
+    linux_game_path_problem(game_exe, kit_root)
 }
 
 /// Refuses a GUI launcher, installer or updater as the benched exe: the bench must start the
@@ -5478,9 +5647,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                         guard_reason = Some(reason.clone());
                         sink.send("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
                         sink.send("run:status", json!({"event": "DISK_GUARD", "line": reason}));
-                        let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
-                            .args(["/PID", &child_pid, "/T", "/F"])
-                            .output().await;
+                        if let Ok(pid) = child_pid.parse() { kill_tree(pid).await; }
                         stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots, guard_started.elapsed()).await;
                         break;
                     }
@@ -5488,8 +5655,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                         let reason = format!("Run stopped: disk guard exceeded {} hours.", RUN_GUARD_MAX_HOURS);
                         guard_reason = Some(reason.clone());
                         sink.send("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
-                        let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
-                            .args(["/PID", &child_pid, "/T", "/F"]).output().await;
+                        if let Ok(pid) = child_pid.parse() { kill_tree(pid).await; }
                         stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots, guard_started.elapsed()).await;
                         break;
                     }
@@ -5529,6 +5695,8 @@ fn kit_builds_dir(project: &Value, kit_root: &Path) -> PathBuf {
         return native(dir);
     }
     if kit_root.as_os_str().is_empty() { return PathBuf::new(); }
+    #[cfg(not(windows))]
+    if let Some(dir) = linux_config_str(kit_root, "builds_dir") { return native(&dir); }
     let config = fs::read_to_string(kit_root.join("config.ps1")).unwrap_or_default();
     if let Some(dir) = kit_config_value(&config, "BuildsDir") { return native(&dir); }
     kit_root.ancestors().last().unwrap_or(kit_root).join("activity-bench-work")
@@ -5561,6 +5729,7 @@ fn merge_kit_config(bundled: &str, installed: &str) -> String {
 /// no settings-name `prefixes`, so the fair switches may not reach the build until Setup runs
 /// again. None for a current build, and for one Setup did not install (an exe added by hand has
 /// no source to build).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn stale_setup_version(info_text: &str) -> Option<String> {
     let info: Value = serde_json::from_str(info_text.trim_start_matches('\u{feff}')).ok()?;
     let text = |key: &str| info.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -5589,12 +5758,20 @@ struct SetupRefresh {
 }
 
 fn stale_setup(prepared: &PreparedRun, run_slug: Option<String>, queue_mode: bool) -> Option<SetupRefresh> {
-    if prepared.target_slug.is_empty() { return None; }
-    let st = read_state();
-    let info_path = build_info_path(&work_dir(active_project(&st)), &prepared.target_slug);
-    let info_text = fs::read_to_string(&info_path).ok()?;
-    let version = stale_setup_version(&info_text)?;
-    Some(SetupRefresh { run_slug, queue_mode, version, info_path, info_text })
+    #[cfg(not(windows))]
+    {
+        let _ = (prepared, run_slug, queue_mode);
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if prepared.target_slug.is_empty() { return None; }
+        let st = read_state();
+        let info_path = build_info_path(&work_dir(active_project(&st)), &prepared.target_slug);
+        let info_text = fs::read_to_string(&info_path).ok()?;
+        let version = stale_setup_version(&info_text)?;
+        Some(SetupRefresh { run_slug, queue_mode, version, info_path, info_text })
+    }
 }
 
 fn kit_has_memory_watchdog(kit_root: &Path) -> bool {
@@ -6297,10 +6474,57 @@ async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, 
 }
 
 /// Ends a process and everything it started.
+#[cfg(windows)]
 async fn kill_tree(pid: u32) {
     let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .output().await;
+}
+
+/// Ends a process and its descendants on POSIX: walks `/proc` when available, sends SIGTERM,
+/// waits briefly, then escalates remaining live PIDs to SIGKILL.
+#[cfg(not(windows))]
+async fn kill_tree(pid: u32) {
+    if pid == 0 { return; }
+    let self_pid = std::process::id();
+    let targets: Vec<u32> = if Path::new("/proc").is_dir() {
+        let edges: Vec<(u32, u32)> = fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+                Some((p, proc_stat_ppid(&stat)?))
+            })
+            .collect();
+        collect_process_tree(pid, &edges)
+            .into_iter()
+            .filter(|&p| p != self_pid)
+            .collect()
+    } else {
+        let _ = tokio::process::Command::new("pkill")
+            .args(["-TERM", "-P", &pid.to_string()])
+            .output().await;
+        vec![pid]
+    };
+    if targets.is_empty() { return; }
+    let pid_args: Vec<String> = targets.iter().map(u32::to_string).collect();
+    let _ = tokio::process::Command::new("kill")
+        .arg("-TERM")
+        .args(&pid_args)
+        .output().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let survivors: Vec<String> = targets.into_iter()
+        .filter(|&p| is_process_alive(p))
+        .map(|p| p.to_string())
+        .collect();
+    if !survivors.is_empty() {
+        let _ = tokio::process::Command::new("kill")
+            .arg("-KILL")
+            .args(&survivors)
+            .output().await;
+    }
 }
 
 #[tauri::command]
@@ -9369,5 +9593,50 @@ exit 0
         assert_eq!(camel_results["runs"][0]["heap_retry_used"], json!(true));
         assert_eq!(camel_results["runs"][0]["applied_nvidia_heap_mb"], json!(2048));
         assert_eq!(camel_results["runs"][0]["initial_exit_code"], json!(3));
+    }
+
+    #[test]
+    fn proc_stat_helpers_parse_state_and_ppid() {
+        assert!(!proc_stat_is_dead("100 (python3) S 1 100 100 0 -1"));
+        assert!(!proc_stat_is_dead("101 (wine64-preloader) R 100 100 100 0 -1"));
+        assert!(proc_stat_is_dead("102 (game (beta)) Z 101 100 100 0 -1"));
+        assert!(proc_stat_is_dead("103 (x) X 1 103 103 0 -1"));
+        assert!(!proc_stat_is_dead("malformed"));
+
+        assert_eq!(proc_stat_ppid("100 (python3) S 1 100 100 0 -1"), Some(1));
+        assert_eq!(proc_stat_ppid("102 (game (beta) ) Z 42 100 100 0 -1"), Some(42));
+        assert_eq!(proc_stat_ppid("malformed"), None);
+    }
+
+    #[test]
+    fn collect_process_tree_orders_descendants_before_root_and_handles_cycles() {
+        let edges = [(10, 1), (20, 10), (30, 10), (40, 20), (99, 1)];
+        assert_eq!(collect_process_tree(10, &edges), vec![40, 30, 20, 10]);
+        assert_eq!(collect_process_tree(0, &edges), Vec::<u32>::new());
+        let cyclic = [(10, 20), (20, 10)];
+        assert_eq!(collect_process_tree(10, &cyclic), vec![20, 10]);
+    }
+
+    #[test]
+    fn linux_game_path_problem_uses_settings_or_linux_config() {
+        let tmp = TestDir::new("linux-game-path");
+        let kit = tmp.path();
+        assert!(linux_game_path_problem("", kit).unwrap().contains("No game is chosen yet"));
+
+        let game = kit.join("game_scarlett_master.exe");
+        fs::write(&game, b"MZ").unwrap();
+        assert_eq!(linux_game_path_problem(&game.to_string_lossy(), kit), None);
+        assert!(linux_game_path_problem(&kit.join("missing.exe").to_string_lossy(), kit)
+            .unwrap()
+            .contains("was not found"));
+
+        let uni = kit.join("universal");
+        fs::create_dir_all(&uni).unwrap();
+        fs::write(
+            uni.join("config.linux.json"),
+            json!({"linux": {"game_exe": game.to_string_lossy(), "builds_dir": kit.to_string_lossy()}}).to_string(),
+        ).unwrap();
+        assert_eq!(linux_config_str(kit, "game_exe").as_deref(), Some(game.to_string_lossy().as_ref()));
+        assert_eq!(linux_game_path_problem("", kit), None);
     }
 }

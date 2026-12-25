@@ -183,6 +183,113 @@ class LinuxRun(Folder):
             self.assertTrue(fairkit_mode.is_process(proc, "mothercore-28e1ff"))
             self.assertFalse(fairkit_mode.is_process(proc, "mothercore"))
 
+    def test_subrender_workers_not_forced(self):
+        here = self.dir / "tequila-run"
+        here.mkdir()
+        env = linux_run.build_environment(
+            {"family": "larp", "envPrefix": "LARP"}, "tequila", here, self.dir, self.dir, self.dir / "g.exe"
+        )
+        self.assertNotIn("LARP_SUBRENDER_WORKERS", env)
+
+    def test_bench_env_overrides(self):
+        base = {"output_profile": "fairkit", "linux": {"game_exe": "/old/g.exe", "builds_dir": "/old/b",
+                                                       "consoles": ["series-s", "series-x"]}}
+        updated, only = linux_run.apply_env_overrides(base, None, {
+            "BENCH_GAME_EXE": "/new/game.exe",
+            "BENCH_BUILD_DIR": "/new/builds",
+            "BENCH_PROFILE": "series-x",
+            "BENCH_BUILD_SLUG": "tequila-v0.6.0",
+        })
+        self.assertEqual(updated["linux"]["game_exe"], "/new/game.exe")
+        self.assertEqual(updated["linux"]["builds_dir"], "/new/builds")
+        self.assertEqual(updated["linux"]["consoles"], ["series-x"])
+        self.assertEqual(only, "tequila-v0.6.0")
+        # Original config is not mutated, CLI --only wins over BENCH_BUILD_SLUG, unset profile keeps both.
+        self.assertEqual(base["linux"]["game_exe"], "/old/g.exe")
+        updated2, only2 = linux_run.apply_env_overrides(base, "cli-build", {"BENCH_BUILD_SLUG": "env-build"})
+        self.assertEqual(only2, "cli-build")
+        self.assertEqual(updated2["linux"]["consoles"], ["series-s", "series-x"])
+
+    def test_proton_cmd_wrapper_and_output_capture(self):
+        out_log = self.dir / "logs" / "prologue.stdout.log"
+        err_log = self.dir / "logs" / "prologue.stderr.log"
+        raw_cmd = ["/opt/GE-Proton11-17/proton", "run", "/home/u/My Builds/tequila.exe",
+                   "run", "Z:\\games\\100% test\\g.exe", "--execute", "--console", "series-s"]
+        wrapped, cmd_file = linux_run.wrap_proton_command(raw_cmd, out_log, err_log, work_dir=self.dir)
+        self.assertIsNotNone(cmd_file)
+        try:
+            self.assertEqual(wrapped[:4], ["/opt/GE-Proton11-17/proton", "run", "cmd.exe", "/c"])
+            self.assertTrue(cmd_file.is_file())
+            script = cmd_file.read_text(encoding="utf-8")
+            self.assertIn("@echo off", script)
+            self.assertIn('"Z:\\home\\u\\My Builds\\tequila.exe" run "Z:\\games\\100%% test\\g.exe" --execute --console series-s', script)
+            self.assertIn(f'> "{linux_run.wine_path(out_log.resolve())}" 2> "{linux_run.wine_path(err_log.resolve())}"', script)
+            self.assertIn("exit /b %ERRORLEVEL%", script)
+        finally:
+            cmd_file.unlink(missing_ok=True)
+        # Non-proton commands are returned unchanged with no temp script.
+        plain_cmd, no_file = linux_run.wrap_proton_command([sys.executable, "script.py"], out_log, err_log)
+        self.assertEqual(plain_cmd, [sys.executable, "script.py"])
+        self.assertIsNone(no_file)
+
+        # Launch._output wraps proton run, reads captured output file, and cleans up temp files.
+        builds = self.dir / "builds"
+        (builds / "tequila-run").mkdir(parents=True)
+        (builds / "tequila-run" / "tequila.exe").write_text("")
+        proton = self.dir / "GE-Proton" / "proton"
+        proton.parent.mkdir()
+        proton.write_text("")
+        launch = linux_run.Launch({}, self.dir, "tequila",
+                                  {"family": "larp", "runExe": "tequila.exe"}, builds, self.dir / "g.exe", proton)
+
+        def fake_run(cmd, **_kwargs):
+            self.assertEqual(cmd[:4], [str(proton), "run", "cmd.exe", "/c"])
+            probe_logs = list(launch.compat.glob("ufk-probe-*.log"))
+            self.assertEqual(len(probe_logs), 1)
+            probe_logs[0].write_text("Usage: tequila preload <GAME_EXE> --console\n", encoding="utf-8")
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(linux_run.subprocess, "run", side_effect=fake_run):
+            text = launch._output(launch.command("preload", "--help"), {})
+        self.assertIn("Usage: tequila preload <GAME_EXE>", text)
+        self.assertEqual(list(launch.compat.glob("ufk-*.cmd")), [])
+        self.assertEqual(list(launch.compat.glob("ufk-probe-*.log")), [])
+
+    def test_only_matches_builds_as_queue_when_queue_txt_empty(self):
+        kit, builds = self.dir / "kit", self.dir / "builds"
+        (kit / "universal").mkdir(parents=True)
+        (kit / "queue.txt").write_text("# empty on Linux\n", encoding="utf-8")
+        (builds / "build-info").mkdir(parents=True)
+        for name in ("alpha", "beta"):
+            (builds / "build-info" / f"{name}.json").write_text(json.dumps(
+                {"family": "larp", "runExe": f"{name}.exe", "launcher": "auto"}), encoding="utf-8")
+            (builds / f"{name}-run").mkdir()
+            (builds / f"{name}-run" / f"{name}.exe").write_text("")
+        proton = self.dir / "Proton" / "proton"
+        proton.parent.mkdir()
+        proton.write_text("")
+        game_exe = self.dir / "g.exe"
+        game_exe.write_text("")
+        config = {"output_profile": "fairkit",
+                  "linux": {"game_exe": str(game_exe), "builds_dir": str(builds), "proton": str(proton)}}
+        cfg_path = kit / "universal" / "config.linux.json"
+        cfg_path.write_text(json.dumps(config), encoding="utf-8")
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(fairkit_mode, "platform_key", return_value="linux"), \
+                mock.patch.object(linux_run, "layer_files", return_value=[1]), \
+                mock.patch.object(linux_run.shutil, "which", return_value="xdotool"), \
+                mock.patch.dict(os.environ, {"DISPLAY": ":0"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ok_exit:
+                fairkit_mode.run_queue(config, cfg_path, "", "beta", check=True)
+            self.assertEqual(ok_exit.exception.code, 0)
+            check_data = json.loads((kit / "results" / "linux-check.json").read_text(encoding="utf-8"))
+            checked_builds = [c["what"] for c in check_data["checks"] if c["what"].startswith("Build ")]
+            self.assertEqual(checked_builds, ["Build beta"])
+            with self.assertRaises(SystemExit) as bad_exit:
+                fairkit_mode.run_queue(config, cfg_path, "", "nonexistent", check=True)
+            self.assertIn("no queue entry named 'nonexistent'", str(bad_exit.exception))
+
 
 class Zip(Folder):
     def test_no_personal_paths_saves_or_dumps(self):
@@ -303,6 +410,7 @@ class FullQueue(Folder):
         info = json.loads((kit / "results" / "run-info.json").read_text())
         self.assertEqual((info["platform"], info["linux"]["proton"], info["linux"]["removedVariables"]),
                          ("linux-proton", "1 proton-test", ["DXVK_FRAME_RATE"]))
+        self.assertIn(f"FAIRBENCH_ZIP={kit / 'zips' / 'fake-ss.zip'}", output.getvalue())
         with zipfile.ZipFile(kit / "zips" / "fake-ss.zip") as archive:
             names = archive.namelist()
         for name in ("gate_receipt.json", "fair.json", "run_summary.json", "city.frames.csv", "build-info.json"):
