@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "name": "meridian-riot",
+  "origin": "Made by ERROR890 and BZRK for Meridian's Activity Kit (GPL-3.0-only).",
+  "zones": [
+    {
+      "name": "riot-shootout",
+      "route": "riot-shootout.json",
+      "place": {
+        "x": -1301.6,
+        "y": 420.2,
+        "z": 1.45
+      },
+      "settle_s": 6.0,
+      "scene": {
+        "invincible": true,
+        "no_wanted": true,
+        "traffic": 1.0,
+        "riot": true,
+        "gang_war": true,
+        "enemies": [
+          {
+            "t": 6.0,
+            "model": "0xf409f72cee49ede6",
+            "east_m": -7.4,
+            "north_m": -5.2
+          },
+          {
+            "t": 6.5,
+            "model": "0xf409f72cee49ede6",
+            "east_m": -3.8,
+            "north_m": -8.2
+          },
+          {
+            "t": 18.0,
+            "model": "0xf409f72cee49ede6",
+            "east_m": 0.8,
+            "north_m": -9.0
+          },
+          {
+            "t": 18.5,
+            "model": "0xf409f72cee49ede6",
+            "east_m": 5.2,
+            "north_m": -7.4
+          },
+          {
+            "t": 30.0,
+            "model": "0xf409f72cee49ede6",
+            "east_m": -7.4,
+            "north_m": -5.2
+          },
+          {
+            "t": 30.5,
+            "model": "0xf409f72cee49ede6",
+            "east_m": 5.2,
+            "north_m": -7.4
+          },
+          {
+            "t": 42.0,
+            "model": "0xf409f72cee49ede6",
+            "east_m": -3.8,
+            "north_m": -8.2
+          },
+          {
+            "t": 42.5,
+            "model": "0xf409f72cee49ede6",
+            "east_m": 0.8,
+            "north_m": -9.0
+          }
+        ]
+      }
+    }
+  ]
+}

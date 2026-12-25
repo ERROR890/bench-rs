@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "name": "meridian-city",
+  "origin": "Made by ERROR890 and BZRK for Meridian's Activity Kit (GPL-3.0-only).",
+  "zones": [
+    {
+      "name": "island-road",
+      "route": "island-road.json",
+      "place": {
+        "x": -412.1,
+        "y": -2868.8,
+        "z": 9.6
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "downtown",
+      "route": "downtown.json",
+      "place": {
+        "x": -666.1,
+        "y": -282.0,
+        "z": 2.0
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "coast",
+      "route": "coast.json",
+      "place": {
+        "x": 1930.0,
+        "y": 330.0,
+        "z": 3.0
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "port-road",
+      "route": "port-road.json",
+      "place": {
+        "x": 335.2,
+        "y": -442.0,
+        "z": 5.4
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "house",
+      "route": "house.json",
+      "place": {
+        "x": -2351.6,
+        "y": -5524.1,
+        "z": 10.0
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "fast-drive",
+      "route": "fast-drive.json",
+      "place": {
+        "x": 335.2,
+        "y": -442.0,
+        "z": 5.4
+      },
+      "settle_s": 6.0
+    }
+  ]
+}

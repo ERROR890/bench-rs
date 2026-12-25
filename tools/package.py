@@ -37,6 +37,8 @@ TOOLS = ("meridian-cli.exe", "meridian-audit.exe")
 RUNNER = REPO / "runner"
 RUNNER_BUILD = RUNNER / "target" / "release"
 RUNNER_PROGRAMS = ("meridian-runner.exe", "runner_camera.dll")
+# The runner refuses this track: its scene (riots, gang war, attackers) has no safe way in the game yet.
+UNSHIPPED_ROUTES = ("meridian-riot.json", "riot-shootout.json")
 RUNNER_NOTICES = ("LICENSE", "CREDITS.md", "SOURCES.md")
 
 
@@ -85,7 +87,7 @@ def program_files(exe, top, old_name=False):
     entries += [(RUNNER_BUILD / name, f"{top}/runner/{name}") for name in RUNNER_PROGRAMS]
     entries += [(RUNNER / name, f"{top}/runner/{name}") for name in RUNNER_NOTICES]
     entries += [(path, f"{top}/runner/{path.relative_to(RUNNER).as_posix()}")
-                for folder in ("routes", "tracks") for path in sorted((RUNNER / folder).rglob("*.json"))]
+                for path in sorted((RUNNER / "routes").glob("*.json")) if path.name not in UNSHIPPED_ROUTES]
     # The runner takes PresentMon from its own folder. It is the same file as the kit's.
     entries += [(ASSETS / KIT / "tools" / name, f"{top}/runner/tools/{name}") for name in ("PresentMon.exe", "PresentMon-LICENSE.txt")]
     entries += [(path, f"{top}/{KIT}/{rel}") for path, rel in kit_files()]
