@@ -11,12 +11,14 @@ use std::sync::LazyLock;
 
 const USAGE: &str = "Usage:
   meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--mcp] [--json]
-  meridian-cli kit run --build <slug or name> [--console series-s|series-x] [--mcp] [--json]
+  meridian-cli kit run --build <slug or name> [--console both|series-s|series-x] [--mcp] [--no-elevate] [--json]
   meridian-cli status [--run-id <id>] [--json]
   meridian-cli parity --run-id <id> [--json]
 
 Prints one line of JSON. `flight run` and `kit run` print it when the run starts and end with the run.
-`flight run` flies Freecam once. `kit run` does the whole Activity Kit for one console and leaves a results ZIP.
+`flight run` flies Freecam once. `kit run` does the whole Activity Kit (Series S and Series X by default,
+or one console) and leaves a results ZIP. On Windows, `kit run` prompts for admin rights (UAC) when started
+from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings apply; pass --no-elevate to skip.
 --mcp says that meridian-mcp asks. Meridian then only starts when its setting for that is on.
 Exit codes: 0 done, 1 run failed or cancelled, 2 wrong arguments, 3 another run is active,
 4 unknown build or run, 5 cannot start, or no report, 6 internal error.";
@@ -41,8 +43,8 @@ fn mcp_disabled() -> Refusal {
 
 #[derive(Debug, PartialEq)]
 enum Request {
-    /// `kit`: the Activity Kit instead of a Freecam flight.
-    Run { kit: bool, build: String, console: Console, mcp: bool },
+    Flight { build: String, console: Console, mcp: bool },
+    Kit { build: String, console: CliKitConsole, mcp: bool, no_elevate: bool, reply_file: Option<PathBuf> },
     Status { run_id: Option<String> },
     Parity { run_id: String },
 }
@@ -55,15 +57,18 @@ fn parse(args: &[String]) -> Result<Request, String> {
         ["parity", rest @ ..] => ("parity", rest),
         _ => return Err("Unknown command.".into()),
     };
-    let (mut build, mut console, mut run_id, mut mcp) = (None, None, None, false);
+    let (mut build, mut console, mut run_id, mut reply_file) = (None, None, None, None);
+    let (mut mcp, mut no_elevate) = (false, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
         // The output is always JSON. The option says so in scripts.
         if *option == "--json" { continue; }
         if matches!((command, *option), ("flight" | "kit", "--mcp")) { mcp = true; continue; }
+        if matches!((command, *option), ("kit", "--no-elevate")) { no_elevate = true; continue; }
         let slot = match (command, *option) {
             ("flight" | "kit", "--build") => &mut build,
             ("flight" | "kit", "--console") => &mut console,
+            ("kit", "--reply-file") => &mut reply_file,
             ("status" | "parity", "--run-id") => &mut run_id,
             _ => return Err(format!("Unknown option: {option}")),
         };
@@ -71,11 +76,17 @@ fn parse(args: &[String]) -> Result<Request, String> {
         if slot.replace(value.to_string()).is_some() { return Err(format!("{option} is there twice.")); }
     }
     match command {
-        "flight" | "kit" => Ok(Request::Run {
-            kit: command == "kit",
+        "flight" => Ok(Request::Flight {
             build: build.ok_or("--build is missing.")?,
             console: console.map_or(Ok(Console::DEFAULT), |id| Console::parse(&id))?,
             mcp,
+        }),
+        "kit" => Ok(Request::Kit {
+            build: build.ok_or("--build is missing.")?,
+            console: console.map_or(Ok(CliKitConsole::Both), |id| CliKitConsole::parse(&id))?,
+            mcp,
+            no_elevate,
+            reply_file: reply_file.map(PathBuf::from),
         }),
         "status" => Ok(Request::Status { run_id }),
         _ => Ok(Request::Parity { run_id: run_id.ok_or("--run-id is missing.")? }),
@@ -91,15 +102,23 @@ pub fn cli_main(args: Vec<String>) -> i32 {
             return answer(Err(refusal(USAGE_ERROR, "invalid_input", &message)));
         }
     };
+    let reply_file = match &request {
+        Request::Kit { reply_file, .. } => reply_file.as_deref(),
+        _ => None,
+    };
     let state = read_state();
     if let Some(message) = state.get(LOAD_ERROR).and_then(|v| v.as_str()) {
-        return answer(Err(refusal(INTERNAL, "settings_unreadable", message)));
+        return answer_to(reply_file, Err(refusal(INTERNAL, "settings_unreadable", message)));
     }
     let roots = flight_roots(&state);
     match request {
-        Request::Run { mcp: true, .. } if !mcp_flights_allowed(&state) => answer(Err(mcp_disabled())),
-        Request::Run { kit: true, build, console, .. } => run_kit(active_project(&state), &build, console),
-        Request::Run { build, console, .. } => fly(active_project(&state), &build, console),
+        Request::Flight { mcp: true, .. } | Request::Kit { mcp: true, .. } if !mcp_flights_allowed(&state) => {
+            answer_to(reply_file, Err(mcp_disabled()))
+        }
+        Request::Kit { build, console, mcp, no_elevate, reply_file } => {
+            run_kit(active_project(&state), &build, console, mcp, no_elevate, reply_file.as_deref())
+        }
+        Request::Flight { build, console, .. } => fly(active_project(&state), &build, console),
         Request::Status { run_id } => answer(status(run_record::runs(), &roots, run_id.as_deref())),
         Request::Parity { run_id } => answer(parity(run_record::runs(), &roots, &run_id)),
     }
@@ -107,9 +126,21 @@ pub fn cli_main(args: Vec<String>) -> i32 {
 
 /// Prints the one line. A reader that is gone must not end a flight.
 fn answer(result: Result<Value, Refusal>) -> i32 {
+    answer_to(None, result)
+}
+
+/// Prints the one line to stdout, and when running as an elevated child also hands it back via `reply_file`.
+fn answer_to(reply_file: Option<&Path>, result: Result<Value, Refusal>) -> i32 {
     let (exit, value) = match result { Ok(value) => (0, value), Err(Refusal(exit, value)) => (exit, value) };
+    let line = value.to_string();
+    if let Some(path) = reply_file {
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, format!("{exit}\n{line}\n")).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{value}").and_then(|_| out.flush());
+    let _ = writeln!(out, "{line}").and_then(|_| out.flush());
     exit
 }
 
@@ -199,8 +230,8 @@ fn new_runtime() -> Result<tokio::runtime::Runtime, Refusal> {
 }
 
 /// What both kinds of run print when they start.
-fn started(id: &str, slug: &str, name: &str, console: Console) -> Value {
-    json!({"schema": 1, "run_id": id, "state": "running", "build": {"slug": slug, "name": name}, "console": console.id()})
+fn started(id: &str, slug: &str, name: &str, console: &str) -> Value {
+    json!({"schema": 1, "run_id": id, "state": "running", "build": {"slug": slug, "name": name}, "console": console})
 }
 
 /// Ctrl+C ends the game too.
@@ -208,8 +239,118 @@ async fn cancel_on_ctrl_c(runs: &Runs, id: String) {
     while tokio::signal::ctrl_c().await.is_ok() { let _ = runs.request_cancel(&id); }
 }
 
+/// Quotes one argument for Windows `CommandLineToArgvW` (used by `Start-Process -ArgumentList`).
+#[cfg(any(windows, test))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+#[cfg(any(windows, test))]
+fn elevated_kit_args(build: &str, console: CliKitConsole, mcp: bool, reply_file: &Path) -> Vec<String> {
+    let mut args = vec![
+        "kit".into(), "run".into(),
+        "--build".into(), build.into(),
+        "--console".into(), console.id().into(),
+    ];
+    if mcp { args.push("--mcp".into()); }
+    args.push("--no-elevate".into());
+    args.push("--reply-file".into());
+    args.push(reply_file.to_string_lossy().into_owned());
+    args.push("--json".into());
+    args
+}
+
+/// Re-launches `meridian-cli kit run` elevated via Windows UAC and forwards its one-line JSON reply.
+#[cfg(windows)]
+fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => return answer(Err(refusal(INTERNAL, "start_failed", &err.to_string()))),
+    };
+    let runs_dir = app_data_dir().join("runs");
+    let _ = fs::create_dir_all(&runs_dir);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let reply_path = runs_dir.join(format!("elevate-{}-{stamp}.reply", std::process::id()));
+    let _ = fs::remove_file(&reply_path);
+
+    let arg_line = elevated_kit_args(build, console, mcp, &reply_path)
+        .iter()
+        .map(|arg| quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut launcher = std::process::Command::new("powershell.exe");
+    launcher
+        .args([
+            "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+            "Start-Process -FilePath $env:MERIDIAN_ELEVATE_EXE -Verb RunAs -WindowStyle Hidden -ArgumentList $env:MERIDIAN_ELEVATE_ARGS",
+        ])
+        .env("MERIDIAN_ELEVATE_EXE", &exe)
+        .env("MERIDIAN_ELEVATE_ARGS", &arg_line)
+        .env_remove("PSModulePath")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let output = match launcher.output() {
+        Ok(output) => output,
+        Err(err) => return answer(Err(refusal(INTERNAL, "start_failed", &err.to_string()))),
+    };
+    if !output.status.success() {
+        return answer(Err(refusal(
+            REFUSED,
+            "elevation_cancelled",
+            "Administrator permission was not granted. Accept the UAC prompt to run the Activity Kit with frame capture and tuning, or pass --no-elevate.",
+        )));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&reply_path) {
+            let _ = fs::remove_file(&reply_path);
+            let mut lines = text.lines();
+            let exit = lines.next().and_then(|line| line.trim().parse::<i32>().ok()).unwrap_or(INTERNAL);
+            if let Some(json_line) = lines.next() {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{json_line}").and_then(|_| out.flush());
+                return exit;
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = fs::remove_file(&reply_path);
+    answer(Err(refusal(INTERNAL, "start_failed", "The elevated Activity Kit did not reply in time. Check `meridian-cli status`.")))
+}
+
 /// Everything before the kit starts, with the refusals of the window.
-fn prepare_kit(project: &Value, slug: &str, console: Console) -> Result<PreparedRun, String> {
+fn prepare_kit(project: &Value, slug: &str, console: CliKitConsole) -> Result<PreparedRun, String> {
     if let Some(problem) = capture_problem(project, session_user::may_record_frames()) { return Err(problem); }
     let mut prepared = prepare_run_for_opts(Some(slug.to_string()), false, None, Some(console))?;
     // The window runs Build first. That can take long and change files, so here the user decides.
@@ -220,24 +361,37 @@ fn prepare_kit(project: &Value, slug: &str, console: Console) -> Result<Prepared
     Ok(prepared)
 }
 
-/// Starts the Activity Kit for one build and console, prints the id of the run and stays until it ends.
-fn run_kit(project: &Value, build: &str, console: Console) -> i32 {
+/// Starts the Activity Kit for one build (both consoles by default, or one), prints the id of the run and stays until it ends.
+fn run_kit(project: &Value, build: &str, console: CliKitConsole, mcp: bool, no_elevate: bool, reply_file: Option<&Path>) -> i32 {
     let runs = run_record::runs();
+    #[cfg(windows)]
+    if !no_elevate && !session_user::is_admin() {
+        if let Err(refused) = find_build(&project_builds(project), build) {
+            return answer_to(reply_file, Err(refused));
+        }
+        if let Some(active) = runs.active() {
+            return answer_to(reply_file, Err(busy(Some(active))));
+        }
+        return run_kit_elevated(build, console, mcp);
+    }
+    #[cfg(not(windows))]
+    let _ = (mcp, no_elevate);
+
     let prepared = find_build(&project_builds(project), build).and_then(|(slug, name)| {
         // First the lock: the preparation writes to the kit.
         let lock = lock_for_run(runs)?;
         let prepared = prepare_kit(project, &slug, console).map_err(|message| refusal(REFUSED, "preflight_failed", &message))?;
         Ok((prepared, lock, new_runtime()?, slug, name))
     });
-    let (prepared, lock, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer(Err(refused)) };
+    let (prepared, lock, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer_to(reply_file, Err(refused)) };
     runtime.block_on(async move {
         match start_kit(Arc::new(Stderr), prepared, lock, &name) {
             Ok((id, run)) => {
-                answer(Ok(started(&id, &slug, &name, console)));
+                answer_to(reply_file, Ok(started(&id, &slug, &name, console.id())));
                 tokio::spawn(cancel_on_ctrl_c(runs, id));
                 i32::from(!run.await)
             }
-            Err(message) => answer(Err(refusal(INTERNAL, "start_failed", &message))),
+            Err(message) => answer_to(reply_file, Err(refusal(INTERNAL, "start_failed", &message))),
         }
     })
 }
@@ -269,7 +423,7 @@ fn fly(project: &Value, build: &str, console: Console) -> i32 {
     let (flight, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer(Err(refused)) };
     let begun = flight.begin(runs, console);
     let id = begun.run_id().to_string();
-    answer(Ok(started(&id, &slug, &name, console)));
+    answer(Ok(started(&id, &slug, &name, console.id())));
     let finished = runtime.block_on(async {
         tokio::spawn(cancel_on_ctrl_c(runs, id));
         flight.run(runs, vec![console], Some(begun)).await
@@ -355,17 +509,39 @@ mod tests {
 
     #[test]
     fn arguments_are_read_or_refused() {
-        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Run { kit: false, build: "larp".into(), console: Console::S, mcp: false }));
-        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Run { kit: false, build: "larp".into(), console: Console::X, mcp: false }));
-        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Run { kit: false, build: "larp".into(), console: Console::S, mcp: true }));
-        assert_eq!(parse(&args("kit run --build larp --console series-x --mcp")), Ok(Request::Run { kit: true, build: "larp".into(), console: Console::X, mcp: true }));
+        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, mcp: false }));
+        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Flight { build: "larp".into(), console: Console::X, mcp: false }));
+        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, mcp: true }));
+        assert_eq!(parse(&args("kit run --build larp")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::Both, mcp: false, no_elevate: false, reply_file: None }));
+        assert_eq!(parse(&args("kit run --build larp --console both --no-elevate")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::Both, mcp: false, no_elevate: true, reply_file: None }));
+        assert_eq!(parse(&args("kit run --build larp --console series-x --mcp --reply-file r.txt")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::One(Console::X), mcp: true, no_elevate: false, reply_file: Some(PathBuf::from("r.txt")) }));
         assert_eq!(parse(&args("status --json")), Ok(Request::Status { run_id: None }));
         assert_eq!(parse(&args("parity --run-id a --json")), Ok(Request::Parity { run_id: "a".into() }));
         for wrong in ["", "flight", "flight run", "flight run --build", "flight run --build a --build b", "flight run --build a --console ps5",
+            "flight run --build a --console both", "flight run --build a --no-elevate", "flight run --build a --reply-file x",
             "parity", "status --build a", "status --run-id", "status --mcp", "flight run --build a --exe x",
-            "kit", "kit run", "kit --build a", "build run --build a", "kit run --build a --run-id b"] {
+            "kit", "kit run", "kit --build a", "kit run --build a --console ps5", "build run --build a", "kit run --build a --run-id b"] {
             assert!(parse(&args(wrong)).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn elevation_quoting_and_reply_file_roundtrip() {
+        assert_eq!(quote_windows_arg("simple"), "simple");
+        assert_eq!(quote_windows_arg("two words"), "\"two words\"");
+        assert_eq!(quote_windows_arg("a \"b\" \\"), "\"a \\\"b\\\" \\\\\"");
+        let built = elevated_kit_args("my build", CliKitConsole::Both, true, Path::new("r.reply"));
+        assert_eq!(built, ["kit", "run", "--build", "my build", "--console", "both", "--mcp", "--no-elevate", "--reply-file", "r.reply", "--json"]);
+
+        let dir = build_repairs::ScratchFolder::new("cli-reply").unwrap();
+        let reply = dir.0.join("out.reply");
+        let exit = answer_to(Some(&reply), Ok(started("r1", "slug", "Name", "both")));
+        assert_eq!(exit, 0);
+        let text = fs::read_to_string(&reply).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("0"));
+        let parsed: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!((&parsed["run_id"], &parsed["console"]), (&json!("r1"), &json!("both")));
     }
 
     #[test]
