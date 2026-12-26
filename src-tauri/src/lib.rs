@@ -17,9 +17,9 @@ mod cache_clean;
 mod cli;
 mod console;
 mod family;
-#[cfg(windows)]
-mod flight;
 mod flight_backend;
+mod flight_load;
+mod flight_points;
 mod freecam;
 mod flight_zip;
 mod freecam_run;
@@ -602,7 +602,7 @@ fn append_nvidia_heap_args(args: &mut Vec<String>, nvidia_heap_mb: Option<u32>) 
 /// and an unset profile defaults to 2048 MB on machines with an NVIDIA GPU. A
 /// default-sized shader heap can crash the NVIDIA driver (nvlddmkm Event 153) about
 /// 90 seconds into a run, which takes Meridian down with it, so NVIDIA builds no longer
-/// run unset. Heavy tracks need it most: with 512 MB, `virage-reference-v2` ended with
+/// run unset. Heavy tracks need it most: with 512 MB, a flight through seven zones ended with
 /// 0x887A0005 in zone 6, and with 2048 MB the same build finished it.
 const NVIDIA_HEAP_DEFAULT_MB: u32 = 2048;
 
@@ -3505,12 +3505,15 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
     (!is_2x).then(|| format!("{} is not Intel PresentMon 2. {}", display_path(file), fix))
 }
 
+/// Neither administrator rights nor the group that may record. The page finds its button by "Allow without admin".
+pub(crate) const NO_CAPTURE_RIGHT: &str = "Meridian cannot record frame times without administrator rights. Close Meridian, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.";
+
 /// Why no frame times could be recorded now. Checked before a run, so it does not fail minutes later without frames.
 #[cfg(windows)]
 fn capture_problem(project: &Value, may_record_frames: bool) -> Option<String> {
     if allow_no_etw(project) { return None; }
     if !may_record_frames {
-        return Some("Meridian cannot record frame times without administrator rights. Close Meridian, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.".to_string());
+        return Some(NO_CAPTURE_RIGHT.to_string());
     }
     presentmon_problem(project)
 }
@@ -7235,10 +7238,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             freecam_run::freecam_state,
-            freecam_run::set_freecam_track,
             freecam_run::start_recorder,
             freecam_run::tell_recorder,
-            routes::set_freecam_backend,
+            routes::set_freecam_route,
             routes::delete_route,
             freecam_run::start_freecam,
             freecam_run::zip_flight,

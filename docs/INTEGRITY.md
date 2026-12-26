@@ -30,10 +30,10 @@ Every gate asks whether a build preserves the console's logical GPU workload, wa
 
 `meridian-audit` checks the receipt files a flight saved. It does not run the game or inspect binary code.
 
-- G0: required hashes, versions, status and provenance fields are present and agree across the receipt set. For a VIrage flight the track must fit too: a known track name with the SHA-256 of another track, or with another number of zones than it has (6 for `virage-reference`, 7 for `virage-reference-v2`), is a FAIL. So is `comparable` for a track that Meridian does not know.
+- G0: required hashes, versions, status and provenance fields are present and agree across the receipt set. For a flight up to v0.3 (a VIrage flight) the track must fit too: a known track name with the SHA-256 of another track, or with another number of zones than it has (6 for `virage-reference`, 7 for `virage-reference-v2`), is a FAIL. So is `comparable` for a track that Meridian does not know. For a `meridian-runner` flight along a track, every zone needs its name, the SHA-256 of its route and the status `ok`, and the frames of all zones must add up to the frames of the flight.
 - G1, G2, G4: reported as HOLD with `not checked by offline receipt verifier` unless the receipt set supplies a card class below the gate's scope (G2 below DXR 1.1 is N/A-CARD). The verifier never assumes PASS.
 - G3 and G5: `frames.csv` must be present. A PresentMon capture needs the required counter columns and finite values, a single process, raw and generated frame accounting where applicable, and no missing or synthetic counter flags.
-- G3 and G5 of a Freecam flight also take the `frames.csv` of Meridian's flight runner (`elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase`, exactly these columns).
+- G3 and G5 of a flight up to v0.3 also take the `frames.csv` that its own flight program wrote (`elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase`, exactly these columns).
   - G5 is a PASS only when every frame time equals the time between its two presents, no frame time is left out within a pass, and `summary.swap_chain`, `summary.samples` and `summary.fps_mean` in `run.json` come from exactly these frames. Anything else is a FAIL. The file does not mark generated frames; G6 checks that frame generation is off.
   - G3 is a HOLD, because the file records no process, runtime, GPU time or fence waits. Rows that are damaged or out of order are a FAIL.
   - A `meridian-runner` receipt says that PresentMon measured the flight, so there this layout is a FAIL.

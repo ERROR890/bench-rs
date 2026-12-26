@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "name": "meridian-city",
+  "origin": "Made by ERROR890 and BZRK for Meridian's Activity Kit (GPL-3.0-only). Meridian moved the paths to real streets.",
+  "zones": [
+    {
+      "name": "waterfront-towers",
+      "route": "waterfront-towers.json",
+      "place": {
+        "x": -552.0,
+        "y": 735.0,
+        "z": 2.75
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "beach-boulevard",
+      "route": "beach-boulevard.json",
+      "place": {
+        "x": 1809.0,
+        "y": 1878.0,
+        "z": 4.16
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "stadium-blocks",
+      "route": "stadium-blocks.json",
+      "place": {
+        "x": -1350.0,
+        "y": 1155.0,
+        "z": 3.68
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "canal-district",
+      "route": "canal-district.json",
+      "place": {
+        "x": -2025.0,
+        "y": -2367.0,
+        "z": 4.7
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "high-rise-street",
+      "route": "high-rise-street.json",
+      "place": {
+        "x": -1737.0,
+        "y": -768.0,
+        "z": 2.81
+      },
+      "settle_s": 6.0
+    },
+    {
+      "name": "river-motorway",
+      "route": "river-motorway.json",
+      "place": {
+        "x": -2739.0,
+        "y": 882.0,
+        "z": 3.65
+      },
+      "settle_s": 6.0
+    }
+  ]
+}

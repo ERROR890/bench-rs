@@ -1,7 +1,7 @@
 //! Manual in-app updates for the portable Windows release.
 //!
 //! The Tauri updater plugin checks the signed update manifest and verifies the downloaded
-//! archive. Meridian then swaps its own folder (exe, kit and VIrage) after it exits, because
+//! archive. Meridian then swaps its own folder (exe, kit and flight runner) after it exits, because
 //! the release is a portable ZIP rather than an installer.
 //!
 //! Up to v0.2.0-rc3a the app was called Dora Bench, and its updater only takes an archive with `Dora Bench/Dora-Bench.exe`
@@ -284,7 +284,7 @@ mod tests {
     #[test]
     fn accepts_the_download_and_the_update_archive() {
         for root in RELEASE_ROOTS {
-            let names = ["Meridian.exe", "activity-kit/Start-Bench.ps1", "flight/CREDITS.md"].map(|name| format!("{root}/{name}"));
+            let names = ["Meridian.exe", "activity-kit/Start-Bench.ps1", "runner/CREDITS.md"].map(|name| format!("{root}/{name}"));
             assert!(validate_portable_release_zip(&release_zip(&names.each_ref().map(|name| (name.as_str(), "MZ")))).is_ok(), "{root}");
         }
     }

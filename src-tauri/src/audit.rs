@@ -496,7 +496,7 @@ impl Res {
             harmless: [
                 re(r"(?i)\d+ records of textures the host writes left out of the queue")?,
                 re(r"(?i)\d+(?:\.\d+)?\s+MB more left out of refreshes that copied")?,
-                // larp-rtx writes this when VIrage starts it. It is about its Safe Mode, not about the picture.
+                // larp-rtx writes this when the environment of a benchmark starts it. It is about its Safe Mode, not about the picture.
                 re(r"(?i)crash marker left out of this run")?,
                 // What the card can do, not what the shaders use. The console has these operations too.
                 re(r"(?i)host device:[^\n]*?(native 16-bit)[^\n]*?(?:asked=false|native_16=(?:true|false))")?,
@@ -1085,14 +1085,14 @@ fn gate_g3(r: &Res, measured: &str, m_li: &LineIndex, frames: u64, completed: bo
     } else if !completed || frames < 2 {
         (
             GateStatus::Hold,
-            format!("no complete VIrage DXGI measured frames captured (completed={completed}, frames={frames})"),
+            format!("no complete measured frames captured (completed={completed}, frames={frames})"),
         )
     } else if !missing.is_empty() {
         (GateStatus::Hold, format!("missing counters: {}", missing.join(", ")))
     } else {
         (
             GateStatus::Pass,
-            format!("waits_passed_unmet=0, forced_submissions=0, presents_waited_unmet=0, virage_dxgi_frames={frames}"),
+            format!("waits_passed_unmet=0, forced_submissions=0, presents_waited_unmet=0, measured_frames={frames}"),
         )
     };
     let mut g = Gate {
@@ -1106,6 +1106,7 @@ fn gate_g3(r: &Res, measured: &str, m_li: &LineIndex, frames: u64, completed: bo
     g.put("presents_waited_unmet", pwu_max);
     g.put("bypass_warnings", bypass as f64);
     g.put("wait_rate_warnings", rate_warns as f64);
+    // The name of this count is from v0.3 and stays for tools that read receipts.
     g.put("virageDxgiFrames", frames as f64);
     g
 }
@@ -1225,17 +1226,17 @@ fn gate_item5(r: &Res, combined: &str, li: &LineIndex, fg_off: Option<bool>, fra
     } else if let Some(n) = sdk {
         let delta = (n as i64 - 1 - frames as i64).abs();
         if frames == 0 {
-            (GateStatus::Hold, format!("sdk_presented_frames={n} but VIrage DXGI frames=0"))
+            (GateStatus::Hold, format!("sdk_presented_frames={n} but measured frames=0"))
         } else if delta <= 1 {
             (
                 GateStatus::Pass,
-                format!("(sdk_presented_frames-1)={} matches VIrage DXGI frames={frames}", n.saturating_sub(1)),
+                format!("(sdk_presented_frames-1)={} matches measured frames={frames}", n.saturating_sub(1)),
             )
         } else {
             (
                 GateStatus::Fail,
                 format!(
-                    "(sdk_presented_frames-1)={} diverges from VIrage DXGI frames={frames} (allowed +-1)",
+                    "(sdk_presented_frames-1)={} diverges from measured frames={frames} (allowed +-1)",
                     n.saturating_sub(1)
                 ),
             )
@@ -1752,7 +1753,7 @@ impl Audit {
         json!({
             "schema": "activity/gate-receipt",
             "schemaVersion": 1,
-            "protocol": "virage-freecam-2pass",
+            "protocol": "meridian-freecam-2pass",
             "generatedUtc": generated_utc,
             "runDir": run_dir,
             "overall": overall,
@@ -2065,7 +2066,7 @@ run complete\n";
         assert!(a.g2.detail.contains("rt_10s_lines=1"));
         assert!(a.g2.detail.contains("max_rt_mem=1212.75 MiB"));
         assert_eq!(a.g3.status, GateStatus::Pass);
-        assert!(a.g3.detail.contains("virage_dxgi_frames=500"));
+        assert!(a.g3.detail.contains("measured_frames=500"));
         assert_eq!(a.g4.status, GateStatus::Pass);
         assert!(a.g4.detail.contains("DispatchMesh=54000"));
         assert!(a.g4.detail.contains("ExecuteIndirect=12000"));
@@ -2327,7 +2328,7 @@ structures_mb=800.5\n";
         inp.completed = false;
         let a = audit(&inp);
         assert_eq!(a.g3.status, GateStatus::Hold);
-        assert!(a.g3.detail.contains("no complete VIrage DXGI measured frames"));
+        assert!(a.g3.detail.contains("no complete measured frames"));
         let mut inp = base(COLD_OK, MEASURED_OK);
         inp.frames = 1;
         let a = audit(&inp);
@@ -2415,7 +2416,7 @@ structures_mb=800.5\n";
         let m = format!("{MEASURED_OK}sdk_presented_frames=501\n");
         let a = audit(&base(COLD_OK, &m));
         assert_eq!(a.item5.status, GateStatus::Pass, "detail was {}", a.item5.detail);
-        assert!(a.item5.detail.contains("matches VIrage DXGI frames=500"));
+        assert!(a.item5.detail.contains("matches measured frames=500"));
         let m = format!("{MEASURED_OK}sdk_presented_frames=600\n");
         let a = audit(&base(COLD_OK, &m));
         assert_eq!(a.item5.status, GateStatus::Fail);
@@ -2424,7 +2425,7 @@ structures_mb=800.5\n";
         inp.frames = 0;
         let a = audit(&inp);
         assert_eq!(a.item5.status, GateStatus::Hold);
-        assert!(a.item5.detail.contains("VIrage DXGI frames=0"));
+        assert!(a.item5.detail.contains("measured frames=0"));
     }
 
     #[test]
@@ -2827,7 +2828,7 @@ host device: native 16-bit asked=false\n"
         let j = a.to_json("D:/Game DEV/runs/demo1", "2026-12-22T12:00:00Z", "");
         assert_eq!(j["schema"], "activity/gate-receipt");
         assert_eq!(j["schemaVersion"], 1);
-        assert_eq!(j["protocol"], "virage-freecam-2pass");
+        assert_eq!(j["protocol"], "meridian-freecam-2pass");
         assert_eq!(j["generatedUtc"], "2026-12-22T12:00:00Z");
         assert_eq!(j["runDir"], "D:/Game DEV/runs/demo1");
         assert_eq!(j["overall"], "PASS");

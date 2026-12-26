@@ -129,7 +129,21 @@ fn base() -> &'static Base {
 fn probe() -> Base {
     let mut base = probe_wmi().unwrap_or_default();
     base.nvidia_smi = probe_nvidia_smi();
+    base.gpus = real_gpus_first(std::mem::take(&mut base.gpus), base.nvidia_smi.as_deref());
     base
+}
+
+/// Whoever reads the file may take the first adapter for the graphics card, and Windows can list the display driver of a
+/// remote desktop or streaming program before it. Such adapters are left out when there is a real one, and the card that
+/// NVIDIA's own program names, or else the only card beside integrated graphics, goes first.
+fn real_gpus_first(gpus: Vec<GpuInfo>, nvidia_smi: Option<&str>) -> Vec<GpuInfo> {
+    if !gpus.iter().any(|gpu| gpu_is_candidate(&gpu.name)) { return gpus; }
+    let mut real: Vec<GpuInfo> = gpus.into_iter().filter(|gpu| gpu_is_candidate(&gpu.name)).collect();
+    let values: Vec<Value> = real.iter().map(|gpu| serde_json::json!({"name": gpu.name})).collect();
+    if let ReportedGpu::One(card) = pick_reported_gpu(&values, nvidia_smi, None, None) {
+        real.sort_by_key(|gpu| card["name"] != gpu.name.as_str());
+    }
+    real
 }
 
 fn probe_wmi() -> Option<Base> {
@@ -357,6 +371,18 @@ mod tests {
         assert_eq!(base.ram_gb, 16.0);
         assert_eq!(base.ram_speed_mhz, None);
         assert!(base.laptop);
+    }
+
+    #[test]
+    fn the_real_card_is_the_first_one() {
+        let order = |names: &[&str], smi: Option<&str>| real_gpus_first(names.iter().map(|name| GpuInfo { name: name.to_string(), driver: None }).collect(), smi)
+            .into_iter().map(|gpu| gpu.name).collect::<Vec<_>>();
+        let card = "NVIDIA GeForce RTX 5070";
+        assert_eq!(order(&["JZFSDisplayDriver Device", card], Some("NVIDIA GeForce RTX 5070, 12227 MiB, 617.70")), [card]);
+        assert_eq!(order(&["JZFSDisplayDriver Device", card], None), [card]);
+        assert_eq!(order(&["AMD Radeon(TM) Graphics", card], None), [card, "AMD Radeon(TM) Graphics"]);
+        assert_eq!(order(&["AMD Radeon RX 7900 XTX", card], None), ["AMD Radeon RX 7900 XTX", card], "nothing says which one");
+        assert_eq!(order(&["Some new adapter"], None), ["Some new adapter"]);
     }
 
     #[test]

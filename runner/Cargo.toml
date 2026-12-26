@@ -1,0 +1,50 @@
+[package]
+name = "meridian-runner"
+version = "0.2.2"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Flies the camera along a route file in the running game and measures the frames, or records a route"
+
+# The DLL that is loaded into the game: runner_camera.dll.
+[lib]
+name = "runner_camera"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "meridian-runner"
+path = "src/bin/meridian-runner.rs"
+
+# Stands in for the game and for PresentMon in the tests. Never used in a real run.
+[[bin]]
+name = "dummy"
+path = "src/bin/dummy/main.rs"
+
+[dependencies]
+blake3 = { version = "1.8", features = ["pure"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+debug = 1

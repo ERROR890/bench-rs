@@ -7,7 +7,8 @@
   python tools/package.py manifest [--beta] <update zip> <sig> <outdir> [notes]
                                                   write meridian-latest.json (or meridian-beta.json with --beta) for the in-app updater
 
-<exe> is target/release/meridian.exe. meridian-cli.exe and meridian-audit.exe must be beside it.
+<exe> is target/release/meridian.exe. meridian-cli.exe and meridian-audit.exe must be beside it, and
+meridian-runner.exe and runner_camera.dll in runner/target/release.
 
 A release has two zips with the same program:
   Meridian-<version>-win-x64.zip         the download, with the folder Meridian/
@@ -31,8 +32,14 @@ ASSETS = REPO / "assets"
 KIT = "activity-kit"
 # The command line programs beside Meridian.exe. cargo build --release builds them too.
 TOOLS = ("meridian-cli.exe", "meridian-audit.exe")
-# For the flight program that is compiled into them.
-FLIGHT_NOTICES = ("CREDITS.md", "licenses/windows-sys-LICENSE.txt")
+# Freecam's flight program. Its source is in runner/, and it is a workspace of its own: build it with
+# cargo build --release --locked --manifest-path runner/Cargo.toml
+RUNNER = REPO / "runner"
+RUNNER_BUILD = RUNNER / "target" / "release"
+RUNNER_PROGRAMS = ("meridian-runner.exe", "runner_camera.dll")
+# The runner refuses this track: its scene (riots, gang war, attackers) has no safe way in the game yet.
+UNSHIPPED_ROUTES = ("meridian-riot.json", "riot-shootout.json")
+RUNNER_NOTICES = ("LICENSE", "CREDITS.md", "SOURCES.md")
 
 
 def kit_files():
@@ -63,7 +70,7 @@ Meridian {version} with later changes, commit {commit} of https://github.com/ERR
 The app still shows v{version}.
 Bench rules: {rules}. Don't rank its results together with results from other rules.
 
-Meridian: GPL-3.0-only, see LICENSE and flight/CREDITS.md.
+Meridian: GPL-3.0-only, see LICENSE and runner/CREDITS.md.
 """
 
 
@@ -77,15 +84,20 @@ def program_files(exe, top, old_name=False):
         entries.append((exe, f"{top}/Dora-Bench.exe"))
     entries += [(exe.with_name(tool), f"{top}/{tool}") for tool in TOOLS]
     entries.append((REPO / "LICENSE", f"{top}/LICENSE"))
-    entries += [(REPO / "flight" / name, f"{top}/flight/{name}") for name in FLIGHT_NOTICES]
+    entries += [(RUNNER_BUILD / name, f"{top}/runner/{name}") for name in RUNNER_PROGRAMS]
+    entries += [(RUNNER / name, f"{top}/runner/{name}") for name in RUNNER_NOTICES]
+    entries += [(path, f"{top}/runner/{path.relative_to(RUNNER).as_posix()}")
+                for path in sorted((RUNNER / "routes").glob("*.json")) if path.name not in UNSHIPPED_ROUTES]
+    # The runner takes PresentMon from its own folder. It is the same file as the kit's.
+    entries += [(ASSETS / KIT / "tools" / name, f"{top}/runner/tools/{name}") for name in ("PresentMon.exe", "PresentMon-LICENSE.txt")]
     entries += [(path, f"{top}/{KIT}/{rel}") for path, rel in kit_files()]
     return entries
 
 
 def build_release(exe, outdir, commit=None):
-    for program in (exe, *(exe.with_name(tool) for tool in TOOLS)):
+    for program in (exe, *(exe.with_name(tool) for tool in TOOLS), *(RUNNER_BUILD / name for name in RUNNER_PROGRAMS)):
         if not program.is_file():
-            sys.exit(f"{program} is missing. cargo build --release builds all programs.")
+            sys.exit(f"{program} is missing. Build Meridian and runner/ with cargo build --release --locked.")
         if re.search(rb"[A-Za-z]:[\\/]Users[\\/]", program.read_bytes(), re.I):
             sys.exit(f"{program.name} contains a home folder path. Build it with "
                      'RUSTFLAGS="--remap-path-prefix <home>\\.cargo=cargo".')
