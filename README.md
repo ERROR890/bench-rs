@@ -56,7 +56,7 @@ flowchart TB
 
 The runner starts the build (if its program starts the game as a second process, it works with that process), loads `runner_camera.dll`, waits until the world is loaded and the frames are steady, and flies the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. `freecam_run.rs` saves `freecam.json` and `gate_receipt.json`.
 
-Flights up to v0.3 were flown by another program, a port of VIrage. Meridian v0.4.0 no longer has its code or its tracks. Saved flights of it stay readable, but they are never compared with new ones.
+Flights up to v0.3 used a VIrage-derived flight program. Meridian v0.4.0 replaces that runtime and its tracks with `meridian-runner` and new tracks. Compatibility code remains for opening and checking saved flights, but old flights are never compared with new ones.
 
 ## Integrity & Parity Verification
 
@@ -357,6 +357,6 @@ Meridian is free software: you can redistribute it and/or modify it under the te
 
 The flight program `meridian-runner` is our own. Its script hook, its camera and its addresses in the game build on QFV and VIctory (GPL-3.0-or-later), steenax and sandbar (GPL-3.0), and on the names of the game's script functions in the NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0). [runner/CREDITS.md](runner/CREDITS.md) names everyone, and [runner/SOURCES.md](runner/SOURCES.md) says what comes from where. The camera paths of `meridian-city` are by ERROR890 and BZRK.
 
-Meridian v0.2 and v0.3 flew with a port of VIrage (GPL-3.0-or-later). Meridian v0.4.0 and later have none of its code or tracks. The older versions and their credits stay in the history of this repository.
+Meridian v0.2 and v0.3 flew with a port of [VIrage](https://github.com/VIrage-bench/VIrage) (GPL-3.0-or-later). Meridian v0.4.0 replaces the VIrage-derived flight runtime, its DLL and its tracks with its own flight program and tracks. The desktop app retains legacy result compatibility, including code and rules shared with the previous implementation. See the [legacy compatibility credits](runner/CREDITS.md#legacy-result-compatibility) and the [original flight credits](https://github.com/ERROR890/meridian/blob/3544d4cc3728e16ea7af789c77dd5fbaddcc8f05/flight/CREDITS.md).
 
 Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).
