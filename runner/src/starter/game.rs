@@ -26,9 +26,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
-    VirtualQueryEx,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_FREE, MEM_PRIVATE, MEM_RELEASE,
+    MEM_RESERVE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx, VirtualQueryEx,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
@@ -53,7 +53,8 @@ pub const DLL_NAME: &str = "runner_camera.dll";
 /// How the title's image is found in the started process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Image {
-    /// A module whose name holds the start of the title's BLAKE3.
+    /// A module whose name holds the start of the title's BLAKE3, or private
+    /// memory with the title's PE header.
     Module,
     /// The dummy prints its fake image's address (tests only).
     Printed,
@@ -374,15 +375,40 @@ impl Member {
         self.read(at, &mut b).map(|()| u64::from_le_bytes(b))
     }
 
-    /// The protection of the page at `at`.
-    pub fn protection(&self, at: u64) -> u32 {
-        // SAFETY: fills one structure; 0 stays if the call fails.
+    /// The pages around `at` that are alike, or none past the last address.
+    fn region(&self, at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
+        // SAFETY: fills one structure.
         unsafe {
             let mut m: MEMORY_BASIC_INFORMATION = zeroed();
             let size = size_of::<MEMORY_BASIC_INFORMATION>();
-            VirtualQueryEx(self.handle(), at as *const c_void, &mut m, size);
-            m.Protect
+            (VirtualQueryEx(self.handle(), at as *const c_void, &mut m, size) != 0).then_some(m)
         }
+    }
+
+    /// The protection of the page at `at`; 0 if it can't be told.
+    pub fn protection(&self, at: u64) -> u32 {
+        self.region(at).map_or(0, |m| m.Protect)
+    }
+
+    /// Whether there is any memory at `at`.
+    pub fn is_taken(&self, at: u64) -> bool {
+        self.region(at).is_some_and(|m| m.State != MEM_FREE)
+    }
+
+    /// Where the private memory blocks start that can be read there.
+    pub fn private_blocks(&self) -> Vec<u64> {
+        let (mut found, mut at) = (vec![], 0);
+        while let Some(m) = self.region(at) {
+            let start = m.BaseAddress as u64;
+            if m.AllocationBase == m.BaseAddress
+                && (m.State, m.Type) == (MEM_COMMIT, MEM_PRIVATE)
+                && m.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+            {
+                found.push(start);
+            }
+            at = start + m.RegionSize as u64;
+        }
+        found
     }
 
     pub fn modules(&self) -> Result<Vec<Module>, String> {

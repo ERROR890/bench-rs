@@ -68,6 +68,15 @@ pub fn place(address: u64, modules: &[Module]) -> String {
     of.map_or(format!("{address:#x}"), |m| format!("{}+{:#x}", m.name, address - m.base))
 }
 
+/// The module list and the title's image, which is not in it if the build has
+/// mapped it by hand.
+pub fn with_image(mut modules: Vec<Module>, image: &Module) -> Vec<Module> {
+    if modules.iter().all(|m| m.base != image.base) {
+        modules.push(image.clone());
+    }
+    modules
+}
+
 /// The crashes that our DLL noted. `dll` is where it is or was loaded;
 /// `modules` was read before the crash.
 pub fn from_shared(shared: &Shared, dll: Option<&Module>, modules: &[Module]) -> Vec<Crash> {
@@ -154,6 +163,17 @@ mod tests {
 
     fn dll() -> Module {
         Module { name: "runner_camera.dll".into(), base: 0x7000_0000, size: 0x10_0000 }
+    }
+
+    #[test]
+    fn an_address_in_a_private_image_is_named() {
+        let title = Module { name: "title.exe".into(), base: 0x132f_0000, size: 0xb06_d000 };
+        let modules = with_image(vec![dll()], &title);
+        assert_eq!(place(0x132f_1234, &modules), "title.exe+0x1234");
+        assert_eq!(place(0x132f_0000 + 0xb06_d000, &modules), "0x1e35d000");
+        assert_eq!(place(0x7000_0001, &modules), "runner_camera.dll+0x1");
+        // A module stays the only one.
+        assert_eq!(with_image(modules.clone(), &title), modules);
     }
 
     const REPORT: &str = "\

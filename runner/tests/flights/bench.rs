@@ -27,6 +27,7 @@ pub const SHORT: Times = Times {
     world_limit_s: 20.0,
     world_hard_limit_s: 30.0,
     compile_window_s: 0.4,
+    count_still_s: 1.0,
     compile_report_s: 0.8,
     ready_limit_s: 20.0,
     steady_limit_s: 20.0,
@@ -135,6 +136,8 @@ pub struct Test {
     pub capture: &'static str,
     pub route: String,
     pub times: Times,
+    /// How the title is found.
+    pub image: Image,
     pub desktop: Fake,
     pub stop: AtomicBool,
     /// The lines for the caller so far.
@@ -163,6 +166,7 @@ impl Test {
             name,
             options: options.to_vec(),
             capture: "",
+            image: Image::Printed,
             route: ROUTE.into(),
             times: SHORT,
             desktop: Fake { front: Mutex::new(Front::Other), helps: true },
@@ -191,7 +195,7 @@ impl Test {
 
     pub fn run(&self, task: Task) -> Flown {
         let target =
-            Target { exe: dummy().into(), args: self.args(), env: vec![], image: Image::Printed };
+            Target { exe: dummy().into(), args: self.args(), env: vec![], image: self.image };
         let notes = Mutex::new(vec![]);
         let mut report = Report::new();
         match &task {

@@ -25,6 +25,7 @@ In the tables below, `title.rs`, `after_scripts.rs` and so on after "QFV" are QF
 | Ours | Value | Source |
 |---|---|---|
 | `EXE_BLAKE3`, `PE_TIMESTAMP` | `b99f876b...`, 1794606036 | the probe's brief; QFV `after_scripts.rs` lines 19 to 24 has the first 16 digits; the head of NativeDB's file has the timestamp |
+| `EXE_NAME`, `IMAGE_SIZE` | `game_scarlett_master.exe`, `0xb06d000` | measured from outside in a running XEL 0.1.0 (build 7887e88), which maps the title into private memory: the first page is a block of its own, and the first 0x400 bytes are those of the file. XEL's own stderr has the same size |
 | `RUN_SCRIPT`, `ENTRIES` | `0x3de1f10`; `0x654fda8`, `0x654fe68`, `0x65604b8`, `0x6560578` | QFV `after_scripts.rs` lines 23 and 24 |
 | `PLAYER_OBJECT` | `0xab56e38`, not 0 once a player exists | QFV `title.rs` lines 25 and 294 to 297 |
 | `HOUR`, `MINUTE` | `0xab5cdd0`, `0xab5cdd4`, the low byte of each | QFV `title.rs` lines 26, 27 and its `clock` |
@@ -158,6 +159,7 @@ All pages are below `https://learn.microsoft.com/en-us/windows/win32/`. The date
 | May this account capture? | `CheckTokenMembership` 2025-07-01: only an enabled group counts |
 | The processes that a build starts belong to one job object, which ends them with the runner | `CreateJobObjectW`, `AssignProcessToJobObject`, `IsProcessInJob`, `QueryInformationJobObject`, `JOBOBJECT_BASIC_LIMIT_INFORMATION` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and `CREATE_SUSPENDED` in "Process Creation Flags" (from memory of these pages, no date noted) |
 | Windows puts the console host of a console program into the same job | seen in our own test with the dummy |
+| Private memory of another process: where its blocks start, and their kind | `VirtualQueryEx`, `MEMORY_BASIC_INFORMATION` (from memory of these pages, no date noted) |
 | Process CPU time while compiling shaders | `GetProcessTimes` (`processthreadsapi`): 100 ns kernel + user ticks |
 
 ## 8. How the builds are started: `src\starter\options.rs`
@@ -168,6 +170,8 @@ All pages are below `https://learn.microsoft.com/en-us/windows/win32/`. The date
 | `<prefix>CACHE_DIR`, `<prefix>DATA_DIR`; `VICTORY_BENCH`, `LARP_TRAINER` removed | the contract |
 | The game runs in the `--out` folder | our own: the contract does not say it. What the game writes beside itself is then with the results |
 | `BUSY` | our own, from the probe |
+| `Shader preparation: <count> of <total> records` on stderr is a compile stage, and Enter cancels it | the stderr of a run of XEL 0.1.0 (build 7887e88) |
+| `count_still_s` 30 s | our own: in that run of 20 min the count never paused for more than 15 s |
 
 ## 9. `routes\station-pan.json`
 
@@ -257,4 +261,5 @@ The first scouting flight read ground at `control`, so the calls of `probe_groun
 | `LARP_NO_MODS` | stands only in the probe's brief | whether larp-rtx runs without mods |
 | `invincible`, `no_wanted` and `traffic` in the real game | not flown in the game yet; verified against the stand-in game and against QFV / ScriptHookVI sources | tracks that ask for them. Teleports between zones and clock changes did fly in the game: `meridian-city` on larp-rtx, 2026-12-26, twice |
 | Trees, lamps, signs and cables on the paths of `meridian-city` | the map has only the highest surface of each 3 m cell. One flight on larp-rtx, 2026-12-26, held light and rain in all six zones, and its pictures (one every 6 s) show nothing in the way | whether the camera flies through something between those pictures |
+| Flights of a title that is mapped into private memory (XEL) | XEL 7887e88 reached its world on 2026-12-26, but no flight along the zones was finished | whether XEL leaves the code and the tables at our offsets as they are, and whether the DLL can be loaded there |
 | `riot`, `gang_war`, `enemies` | no riot native exists in NativeDB; gang/police relationship group hashes and read-back are undocumented; ped spawning/arming require async GC-pinned tasks inside an active script fiber and `TASK_COMBAT_PED` arguments are unverified | left out; tracks asking for them are refused before the game starts |

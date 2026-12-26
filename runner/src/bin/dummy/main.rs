@@ -18,12 +18,17 @@
 //! before there is a window), and with a number of
 //! camera puts (or of engine frames for `outside`) after which it happens:
 //! stick= taken= pause= inside= outside= sky=
+//! With `prepare=` and a number of ms it first compiles as XEL does: it counts
+//! up on stderr, and a key is a wrong call. With stuck=1 the count stands still.
+//! image=stamp and image=size change the image's PE header, and image=twice
+//! makes a second header.
 //! silent=1 does not tell where the image is, and deaf=1 never closes.
 //!
 //! With `--session_name` it is PresentMon, see `present_mon.rs`. With `launch=`
 //! it is a build that starts the game as a second process, see `launcher.rs`.
 
 mod launcher;
+mod prepare;
 mod present_mon;
 
 use std::ffi::c_void;
@@ -642,7 +647,8 @@ unsafe fn stub(base: usize, rva: usize, to: usize, number: u64) {
 }
 
 unsafe fn lay_out() -> usize {
-    let size = title::MIN_IMAGE_SIZE.next_multiple_of(PAGE);
+    let size = title::IMAGE_SIZE as usize;
+    let kind = option("image").unwrap_or_default();
     // SAFETY: a new block, written only where it was committed.
     unsafe {
         let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
@@ -650,12 +656,18 @@ unsafe fn lay_out() -> usize {
         let head = commit(base, 0, PAGE);
         let word = |at: usize, v: u32| head.add(at).cast::<u32>().write_unaligned(v);
         let half = |at: usize, v: u16| head.add(at).cast::<u16>().write_unaligned(v);
+        half(0, 0x5a4d);
         word(0x3c, 0x80);
         word(0x80, 0x4550);
         half(0x80 + 6, 1); // NumberOfSections
-        word(0x88, title::PE_TIMESTAMP);
+        word(0x88, title::PE_TIMESTAMP + u32::from(kind == "stamp"));
         half(0x80 + 20, 0xF0); // SizeOfOptionalHeader (PE64)
-        word(0x80 + 0x50, size as u32);
+        word(0x80 + 0x50, size as u32 - if kind == "size" { PAGE as u32 } else { 0 });
+        if kind == "twice" {
+            let other = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(other != 0);
+            commit(other, 0, PAGE).copy_from_nonoverlapping(head, PAGE);
+        }
         // One executable `.text` section at 0x2000..0x4000 for scanned natives.
         let sec = 0x80 + 24 + 0xF0;
         word(sec + 8, 0x2000); // VirtualSize
@@ -916,6 +928,7 @@ fn main() {
         std::process::exit(launcher::run(&kind));
     }
     launcher::load();
+    prepare::run();
     // SAFETY: a window of our own that never takes the focus.
     unsafe {
         // A wanted crash must not reach Windows error reporting.

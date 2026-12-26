@@ -103,7 +103,7 @@ Seconds, metres and degrees. Yaw 0 is +Y and a left turn is positive. `t` starts
 ## Details agreed after step 1
 
 - The game gets `-skipToIIS`, and its working folder is `--out`.
-- The runner presses Enter from 25 s after the start, every 12 s, until a player exists. The world must run within 900 s of non-compiling time (a game process using more than half of all logical processors over several seconds counts as compiling shaders) and within 3 hours (10,800 s) total. While the game compiles shaders, progress lines of `loading` report it in `text` with the minutes since the start, about once per minute. `stop` ends the wait immediately.
+- The runner presses Enter from 25 s after the start, every 12 s, until a player exists. The world must run within 900 s of non-compiling time (a game process using more than half of all logical processors over several seconds counts as compiling shaders, and so does a build whose shader preparation counts up, see below) and within 3 hours (10,800 s) total. While the game compiles shaders, progress lines of `loading` report it in `text` with the minutes since the start, about once per minute. `stop` ends the wait immediately.
 - A refusal (exit code 2) also writes `result.json`, except when `--out` cannot be used or is not empty.
 - If the game ends by itself, `status` is `failed`. After a crash with `0xC0000005` it is `not_judged`. Both use exit code 4.
 - `weather` is a name or a `0x` hash. A weather the title does not have fails the flight before anything is changed. After the flight the clock and the weather are set back to their earlier values; the title keeps that weather until it closes.
@@ -117,12 +117,22 @@ Some builds do not load the title in the program of `--build`. That program star
 
 - The runner looks at the started process first. If it has loaded the title, it is the game, and everything is as before.
 - Otherwise the game is the process of the started tree that has loaded the title: a module with the title's hash in its name and the right PE timestamp. The name of the program does not count. Two such processes fail the flight.
+- If no process of the tree has such a module, the runner looks for the title in private memory: a build can map it by hand. It is a committed private block that starts with a PE header with the title's exact timestamp and exact `SizeOfImage`. There must be exactly one in the whole tree; two or more fail the flight. All later checks are the same as for a module, and `report.txt` calls such an image `game_scarlett_master.exe`.
 - Only processes that this start has created count. Windows keeps the list of them in a job object, so a process ID that was given out again is no danger.
 - The keys, the DLL, the capture, the check for shader compilation, the watch for the end, the closing and `game_exit_code` all belong to the game process. `report.txt` names it.
 - If the build has started other processes and none of them has the title yet, no key is sent. If that stays so to the end, `game_exit_code` is `null`, and `reason` or `report.txt` has the build's own exit code.
 - `result.json` keeps its keys. `build` is the program of `--build`.
 - After the game's end the other processes get 10 s to end by themselves. Then the runner ends them by force. It also ends the game by force if it does not close within 60 s of being asked. If the runner ends or is killed, Windows ends the whole tree.
 - A build that is its own game process is never ended by force. One case is new: if the runner is killed before the title is loaded, Windows ends the build too, because nobody can know yet which kind it is.
+
+### Builds that compile before they load the title
+
+A build can print `Shader preparation: <count> of <total> records ...` on stderr while it compiles and the title is not there yet.
+
+- As long as this count has risen within the last 30 s, the time counts as compiling, whatever the processor load is. The limit of 3 hours stays.
+- A count that stands still for longer no longer counts as compiling. The 900 s limit then ends the wait, and `reason` has the last count.
+- From the first such line until the title is found no key is sent, because Enter would cancel the preparation.
+- The title is looked for in private memory only while the count does not rise, so it can be found up to 30 s late.
 
 ## Recorder (step 2)
 

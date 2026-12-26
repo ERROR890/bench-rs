@@ -4,9 +4,12 @@
 //! All of them come from QFV's source (96d0e037), which has them from steenax
 //! (ef70b7147) and sandbar (79ae87cc0). SOURCES.md has one entry for each.
 
-/// BLAKE3 of the original executable, and its PE timestamp.
+/// The name of the original executable, its BLAKE3 and its PE timestamp.
+pub const EXE_NAME: &str = "game_scarlett_master.exe";
 pub const EXE_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub const PE_TIMESTAMP: u32 = 1_794_606_036;
+/// SizeOfImage in its PE header.
+pub const IMAGE_SIZE: u32 = 0xb06_d000;
 
 /// The routine that runs a script, and the four table entries that hold it.
 pub const RUN_SCRIPT: usize = 0x3de1f10;

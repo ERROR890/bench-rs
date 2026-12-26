@@ -189,13 +189,91 @@ fn the_module_of_the_title_decides() {
     t.options.push(format!("load={}", file.display()).leak());
     let mut game = Game::start(&target(&t, Image::Module), &t.out).unwrap();
     let started = game.pid;
+    let mut found = None;
     within_10_s("no image", || {
         game.look_around();
-        look::find_game(&mut game, Image::Module, "").unwrap().is_some()
+        found = look::find_game(&mut game, Image::Module, "").unwrap();
+        found.is_some()
     });
+    // The dummy's private image is no module, and does not count beside one.
+    assert!(found.unwrap().name.starts_with("image-"));
     assert!(game.is_tree() && game.pid != started && game.name() == "dummy.exe");
     drop(game);
     nothing_runs(&t.out);
+}
+
+/// The way of XEL: a compile stage that only its count shows, and then the
+/// title in private memory of a child.
+#[test]
+fn a_private_image_after_a_shader_preparation() {
+    std::thread::scope(|s| {
+        for (name, options) in [
+            ("private-child", &["launch=game", "prepare=3000", "enter=1"][..]),
+            // Here the window of the preparation could get a key.
+            ("private-own", &["prepare=3000", "enter=1"]),
+        ] {
+            s.spawn(move || {
+                let mut t = Test::new(name, options);
+                t.image = Image::Module;
+                t.times.world_limit_s = 2.5;
+                let f = t.fly();
+                f.ends(0, Status::Ok, "");
+                f.all_given_back();
+                f.says(&[
+                    "compiling shaders (0 min since start)",
+                    "the game is ",
+                    "Enter pressed (1)",
+                    "image game_scarlett_master.exe at 0x",
+                    "camera given back, entries restored",
+                ]);
+                nothing_runs(&f.out);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_shader_preparation_that_stands_still_fails() {
+    let mut t = Test::new("stuck", &["launch=game", "prepare=60000", "stuck=1"]);
+    t.image = Image::Module;
+    t.times.world_limit_s = 2.0;
+    t.times.close_limit_s = 1.0;
+    let f = t.fly();
+    f.ends(1, Status::Failed, "of non-compiling time; still missing: the title's image");
+    f.ends(1, Status::Failed, "shader preparation stands at 100 of 500 records");
+    f.ends(1, Status::Failed, "Enter was never pressed");
+    nothing_runs(&f.out);
+}
+
+#[test]
+fn a_private_image_must_fit_and_be_the_only_one() {
+    let find = |name: &'static str, options: &[&'static str]| {
+        let t = Test::new(name, options);
+        let mut game = Game::start(&target(&t, Image::Module), &t.out).unwrap();
+        // Each game prints this once its image is there.
+        let games = if options.contains(&"launch=twins") { 2 } else { 1 };
+        within_10_s("no game", || {
+            game.look_around();
+            let printed = std::fs::read_to_string(t.out.join("game-stdout.txt")).unwrap();
+            printed.matches("image ").count() == games && game.members().len() == games + 1
+        });
+        assert_eq!(look::find_game(&mut game, Image::Module, ""), Ok(None));
+        let found = look::find_private(&mut game);
+        let is_child = game.is_tree() && game.pid != game.members()[0].pid;
+        drop(game);
+        nothing_runs(&t.out);
+        found.map(|image| image.map(|i| (i.size, is_child)))
+    };
+    let size = u64::from(title::IMAGE_SIZE);
+    assert_eq!(find("fits", &["launch=game"]), Ok(Some((size, true))));
+    assert_eq!(find("other-stamp", &["launch=game", "image=stamp"]), Ok(None));
+    assert_eq!(find("other-size", &["launch=game", "image=size"]), Ok(None));
+    for (name, options) in
+        [("two", &["launch=game", "image=twice"][..]), ("twins", &["launch=twins"])]
+    {
+        let why = find(name, options).unwrap_err();
+        assert!(why.starts_with("more than one private image of the title: process "), "{why}");
+    }
 }
 
 const KILLED: &str = "MERIDIAN_RUNNER_TEST_KILLED";

@@ -33,7 +33,7 @@ pub fn load() {
 /// The kinds: `game` starts the game, waits for it and passes its exit code
 /// on. `none` starts nothing. `leave` ends at once after the start. `helper`
 /// and `again` first start another process that does not end by itself: a
-/// program of another name, or the game's.
+/// program of another name, or the game's. `twins` starts the game twice.
 #[expect(clippy::zombie_processes, reason = "leaving processes behind is what the tests ask for")]
 pub fn run(kind: &str) -> i32 {
     if kind == "idle" {
@@ -53,6 +53,9 @@ pub fn run(kind: &str) -> i32 {
             std::fs::copy(&own, &exe).unwrap();
         }
         Command::new(exe).args(args()).arg("launch=idle").spawn().unwrap();
+    }
+    if kind == "twins" {
+        Command::new(&own).args(args()).spawn().unwrap();
     }
     let mut game = Command::new(own).args(args()).spawn().unwrap();
     if kind == "leave" {

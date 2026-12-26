@@ -73,6 +73,38 @@ pub fn find_game(game: &mut Game, how: Image, printed: &str) -> Result<Option<Mo
     Ok(Some(image))
 }
 
+/// Finds the title in a tree in which no process has it as a module: a build
+/// can map it by hand into private memory. More than one such image in the
+/// whole tree is an error, as we would not know which one runs.
+pub fn find_private(game: &mut Game) -> Result<Option<Module>, String> {
+    let mut fit = vec![];
+    for (i, member) in game.members().iter().enumerate() {
+        if member.exit_code().is_some() {
+            continue;
+        }
+        for base in member.private_blocks() {
+            let size = u64::from(title::IMAGE_SIZE);
+            // A copy of the header alone, or of the file, ends earlier.
+            if member.read_u32(base).is_ok_and(|start| start as u16 == 0x5a4d)
+                && header(member, base) == Ok((title::PE_TIMESTAMP, title::IMAGE_SIZE))
+                && member.is_taken(base + size - 1)
+            {
+                fit.push((i, Module { name: title::EXE_NAME.into(), base, size }));
+            }
+        }
+    }
+    if fit.len() > 1 {
+        let all: Vec<String> = fit
+            .iter()
+            .map(|(i, m)| format!("{} at {:#x}", game.members()[*i].text(), m.base))
+            .collect();
+        return Err(format!("more than one private image of the title: {}", all.join(", ")));
+    }
+    let Some((member, image)) = fit.pop() else { return Ok(None) };
+    game.is(member)?;
+    Ok(Some(image))
+}
+
 /// Do the four entries hold the title's script routine?
 pub fn entries(game: &Game, image: &Module) -> Result<(), String> {
     let routine = image.base + title::RUN_SCRIPT as u64;
@@ -200,8 +232,65 @@ impl Steady {
     }
 }
 
+/// A stage in which the build compiles before it loads the title, and prints
+/// how far it is: `Shader preparation: 23655 of 26503 records checked ...`.
+#[derive(Default)]
+pub struct Preparation {
+    /// The start of a line whose end is not printed yet.
+    rest: Vec<u8>,
+    /// The last count, what it goes up to, and what is done to the records.
+    last: Option<(u64, u64, String)>,
+    rose_s: f64,
+}
+
+impl Preparation {
+    /// Takes in what was printed since the last call.
+    pub fn see(&mut self, now_s: f64, printed: &[u8]) {
+        self.rest.extend(printed);
+        let Some(end) = self.rest.iter().rposition(|b| *b == b'\n') else { return };
+        let lines: Vec<u8> = self.rest.drain(..=end).collect();
+        for new in String::from_utf8_lossy(&lines).lines().filter_map(Self::count) {
+            // Another total or another verb is the next stage, with its own count.
+            let rises = self
+                .last
+                .as_ref()
+                .is_none_or(|last| new.0 > last.0 || (new.1, &new.2) != (last.1, &last.2));
+            if rises {
+                self.rose_s = now_s;
+                self.last = Some(new);
+            }
+        }
+    }
+
+    fn count(line: &str) -> Option<(u64, u64, String)> {
+        let mut words = line.split_once("Shader preparation: ")?.1.split_whitespace();
+        let count = words.next()?.parse().ok()?;
+        let total = words.next().filter(|w| *w == "of").and_then(|_| words.next())?;
+        words.next().filter(|w| *w == "records")?;
+        Some((count, total.parse().ok()?, words.next()?.into()))
+    }
+
+    /// There was such a stage. It may go on, also if its count stands still.
+    pub fn begun(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// The count has risen in the last `still_s` seconds.
+    pub fn rises(&self, now_s: f64, still_s: f64) -> bool {
+        self.begun() && now_s - self.rose_s < still_s
+    }
+
+    /// For the reason of a run that never reached the title.
+    pub fn text(&self) -> String {
+        self.last.as_ref().map_or(String::new(), |(count, total, _)| {
+            format!("; the build's shader preparation stands at {count} of {total} records")
+        })
+    }
+}
+
 /// Tracks whether the game process is compiling shaders (using more than half
-/// of all logical processors over `window_s`) and counts only non-compiling
+/// of all logical processors over `window_s`, or counting up in its
+/// [`Preparation`]) and counts only non-compiling
 /// time toward the first world-wait limit.
 pub struct CompileTracker {
     cpus: usize,
@@ -226,9 +315,10 @@ impl CompileTracker {
         }
     }
 
-    /// Updates the tracker with the process's cumulative CPU time in seconds.
+    /// Updates the tracker with the process's cumulative CPU time in seconds,
+    /// and with whether its [`Preparation`] rises.
     /// Returns whether the process currently counts as compiling shaders.
-    pub fn see(&mut self, now_s: f64, cpu_s: Option<f64>) -> bool {
+    pub fn see(&mut self, now_s: f64, cpu_s: Option<f64>, rises: bool) -> bool {
         if self.last_cpu.is_none() {
             self.last_t = now_s;
             self.last_cpu = cpu_s;
@@ -242,7 +332,7 @@ impl CompileTracker {
                     frac > 0.5
                 }
                 _ => false,
-            };
+            } || rises;
             if !self.compiling {
                 self.non_compile_s += dt;
             }
@@ -283,6 +373,7 @@ mod tests {
         assert!(is_image_name("victory-image-b99f876b74d4a77f.dll"));
         assert!(is_image_name("larp-image-b99f876b74d4a77f.dll"));
         assert!(!is_image_name("victory-image-0123456789abcdef.dll"));
+        assert!(!is_image_name("xcl_tls_4242_2_game_scarlett_master_exe.dll"));
     }
 
     /// When the world counts as steady: `player` and `frame` by time.
@@ -324,21 +415,57 @@ mod tests {
     }
 
     #[test]
+    fn a_count_that_rises_is_compiling_and_one_that_stands_still_is_not() {
+        let line = |n: u32, s: u32| {
+            format!(
+                "xel: Shader preparation: {n} of 26503 records checked for pipelines by 16 \
+                 workers after {s} s\n"
+            )
+        };
+        let mut p = Preparation::default();
+        p.see(1.0, b"  26400/26503 (2 s)\nxel: Shader preparation: up to 16 worker processes\n");
+        p.see(2.0, "xel: Shader preparation: compute pipelines done in 1161 s: 1778\n".as_bytes());
+        assert!(!p.begun() && !p.rises(2.0, 30.0) && p.text().is_empty());
+        // A line can come in two pieces.
+        let whole = line(23141, 5);
+        p.see(5.0, &whole.as_bytes()[..40]);
+        assert!(!p.begun());
+        p.see(6.0, &whole.as_bytes()[40..]);
+        assert!(p.begun() && p.rises(35.9, 30.0) && !p.rises(36.0, 30.0));
+        // The same count again is no progress.
+        p.see(30.0, line(23141, 29).as_bytes());
+        assert!(!p.rises(36.0, 30.0));
+        p.see(40.0, line(23142, 39).as_bytes());
+        assert!(p.rises(69.0, 30.0));
+        assert!(p.text().ends_with("stands at 23142 of 26503 records"));
+        // The next stage counts for itself.
+        p.see(80.0, b"xel: Shader preparation: 12 of 26532 records processed after 80 s\n");
+        assert!(p.rises(100.0, 30.0) && p.begun());
+
+        // An idle processor: only the count tells.
+        let mut c = CompileTracker::new(8, 5.0);
+        c.see(0.0, Some(0.0), true);
+        assert!(c.see(5.0, Some(0.0), true));
+        assert!(!c.see(10.0, Some(0.0), false));
+        assert!((c.non_compile_s(10.0) - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn compile_tracker_pauses_limit_only_when_over_half_of_cpus_are_busy() {
         let mut c = CompileTracker::new(8, 5.0);
         // First sample at t=0.
-        assert!(!c.see(0.0, Some(0.0)));
+        assert!(!c.see(0.0, Some(0.0), false));
         // 5 s elapsed, 30 CPU-s used across 8 logical CPUs -> 30 / 40 = 75% > 50%.
-        assert!(c.see(5.0, Some(30.0)));
+        assert!(c.see(5.0, Some(30.0), false));
         assert_eq!(c.non_compile_s(5.0), 0.0);
         assert_eq!(c.should_report(5.0, 60.0), Some(0));
         assert_eq!(c.should_report(30.0, 60.0), None);
         // Still busy at t=65 s -> report again (1 min).
-        assert!(c.see(65.0, Some(420.0)));
+        assert!(c.see(65.0, Some(420.0), false));
         assert_eq!(c.non_compile_s(65.0), 0.0);
         assert_eq!(c.should_report(65.0, 60.0), Some(1));
         // Now idle: 5 s elapsed, only 4 CPU-s used -> 4 / 40 = 10% <= 50%.
-        assert!(!c.see(70.0, Some(424.0)));
+        assert!(!c.see(70.0, Some(424.0), false));
         assert!((c.non_compile_s(70.0) - 5.0).abs() < 1e-6);
         assert!((c.non_compile_s(73.0) - 8.0).abs() < 1e-6);
         assert_eq!(c.should_report(140.0, 60.0), None);
