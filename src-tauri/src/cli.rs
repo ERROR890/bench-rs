@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::LazyLock;
 
 const USAGE: &str = "Usage:
-  meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--track <name>] [--mcp] [--json]
+  meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--track <name>] [--repeat <1 to 10>] [--wait-idle] [--mcp] [--json]
   meridian-cli kit run --build <slug or name> [--console both|series-s|series-x] [--mcp] [--no-elevate] [--json]
   meridian-cli status [--run-id <id>] [--json]
   meridian-cli parity --run-id <id> [--json]
@@ -26,6 +26,8 @@ from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings app
 Without it the flight uses the one chosen in Meridian. Only flights along the same track or route can be compared.
 `verify` checks a results ZIP from anyone: whether files were changed, and whether the results follow from the raw frames.
 It ends with 1 when a check fails.
+--repeat flies that often, with the warm-up only before the first flight, so that the spread between equal runs shows.
+--wait-idle waits up to 10 minutes before each flight until other programs are quiet.
 `cache clean` deletes shader caches of builds that are no longer in Meridian or cannot run, and those not changed for
 30 days. --all takes the caches of every build, --build those of one. --dry-run only shows the sizes. Games, saves,
 builds and results always stay. The next run of a build makes its shaders again, so it takes longer to start.
@@ -53,7 +55,7 @@ fn mcp_disabled() -> Refusal {
 
 #[derive(Debug, PartialEq)]
 enum Request {
-    Flight { build: String, console: Console, track: Option<String>, mcp: bool },
+    Flight { build: String, console: Console, track: Option<String>, repeats: u32, wait_idle: bool, mcp: bool },
     Kit { build: String, console: CliKitConsole, mcp: bool, no_elevate: bool, reply_file: Option<PathBuf> },
     Status { run_id: Option<String> },
     Parity { run_id: String },
@@ -71,13 +73,14 @@ fn parse(args: &[String]) -> Result<Request, String> {
         ["cache", "clean", rest @ ..] => ("cache", rest),
         _ => return Err("Unknown command.".into()),
     };
-    let (mut build, mut console, mut track, mut backend, mut run_id, mut reply_file, mut zip) = (None, None, None, None, None, None, None);
-    let (mut mcp, mut no_elevate, mut all, mut dry_run) = (false, false, false, false);
+    let (mut build, mut console, mut track, mut backend, mut run_id, mut reply_file, mut zip, mut repeat) = (None, None, None, None, None, None, None, None);
+    let (mut mcp, mut no_elevate, mut all, mut dry_run, mut wait_idle) = (false, false, false, false, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
         // The output is always JSON. The option says so in scripts.
         if *option == "--json" { continue; }
         if matches!((command, *option), ("flight" | "kit", "--mcp")) { mcp = true; continue; }
+        if matches!((command, *option), ("flight", "--wait-idle")) { wait_idle = true; continue; }
         if matches!((command, *option), ("kit", "--no-elevate")) { no_elevate = true; continue; }
         if matches!((command, *option), ("cache", "--all")) { all = true; continue; }
         if matches!((command, *option), ("cache", "--dry-run")) { dry_run = true; continue; }
@@ -86,6 +89,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             ("flight" | "kit", "--console") => &mut console,
             ("flight", "--track") => &mut track,
             ("flight", "--backend") => &mut backend,
+            ("flight", "--repeat") => &mut repeat,
             ("kit", "--reply-file") => &mut reply_file,
             ("status" | "parity", "--run-id") => &mut run_id,
             ("verify", "--zip") => &mut zip,
@@ -99,6 +103,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
             build: build.ok_or("--build is missing.")?,
             console: console.map_or(Ok(Console::DEFAULT), |id| Console::parse(&id))?,
             track,
+            repeats: match repeat.as_deref().map(str::parse::<u32>) {
+                None => 1,
+                Some(Ok(count)) if (1..=freecam_run::MOST_REPEATS).contains(&count) => count,
+                Some(_) => return Err(format!("--repeat is a number from 1 to {}.", freecam_run::MOST_REPEATS)),
+            },
+            wait_idle,
             // Scripts for v0.3 may still say it. There is one flight program, so it changes nothing.
             mcp: match backend.as_deref() { None | Some("native") => mcp, Some(_) => return Err("--backend is native.".into()) },
         }),
@@ -149,7 +159,7 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         Request::Kit { build, console, mcp, no_elevate, reply_file } => {
             run_kit(active_project(&state), &build, console, mcp, no_elevate, reply_file.as_deref())
         }
-        Request::Flight { build, console, track, .. } => fly(active_project(&state), &build, console, track),
+        Request::Flight { build, console, track, repeats, wait_idle, .. } => fly(active_project(&state), &build, console, track, repeats, wait_idle),
         Request::Status { run_id } => answer(status(run_record::runs(), &roots, run_id.as_deref())),
         Request::Verify { zip } => {
             let found = crate::verify::zip(&zip).map_err(|message| refusal(REFUSED, "no_report", &message));
@@ -448,12 +458,12 @@ fn start_kit(sink: Arc<dyn EventSink>, mut prepared: PreparedRun, lock: Arc<RunL
 }
 
 /// Starts the flight, prints its id and stays until it ends.
-fn fly(project: &Value, build: &str, console: Console, track: Option<String>) -> i32 {
+fn fly(project: &Value, build: &str, console: Console, track: Option<String>, repeats: u32, wait_idle: bool) -> i32 {
     let runs = run_record::runs();
     let prepared = find_build(&project_builds(project), build).and_then(|(slug, name)| {
         // First the lock: the checks can change the driver.
         let lock = lock_for_run(runs)?;
-        let flight = freecam_run::prepare_for_cli(Arc::new(Stderr), slug.clone(), track.clone(), lock).map_err(|message| refusal(REFUSED, "preflight_failed", &message))?;
+        let flight = freecam_run::prepare_for_cli(Arc::new(Stderr), slug.clone(), track.clone(), repeats, wait_idle, lock).map_err(|message| refusal(REFUSED, "preflight_failed", &message))?;
         Ok((flight, new_runtime()?, slug, name))
     });
     let (flight, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer(Err(refused)) };
@@ -560,14 +570,16 @@ mod tests {
 
     #[test]
     fn arguments_are_read_or_refused() {
-        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, mcp: false }));
-        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Flight { build: "larp".into(), console: Console::X, track: None, mcp: false }));
-        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, mcp: true }));
-        assert_eq!(parse(&args("flight run --build larp --track meridian-city")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: Some("meridian-city".into()), mcp: false }));
+        assert_eq!(parse(&args("flight run --build larp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, repeats: 1, wait_idle: false, mcp: false }));
+        assert_eq!(parse(&args("flight run --console series-x --build larp")), Ok(Request::Flight { build: "larp".into(), console: Console::X, track: None, repeats: 1, wait_idle: false, mcp: false }));
+        assert_eq!(parse(&args("flight run --build larp --mcp --json")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, repeats: 1, wait_idle: false, mcp: true }));
+        assert_eq!(parse(&args("flight run --build larp --track meridian-city")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: Some("meridian-city".into()), repeats: 1, wait_idle: false, mcp: false }));
+        assert_eq!(parse(&args("flight run --build larp --repeat 3 --wait-idle")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, repeats: 3, wait_idle: true, mcp: false }));
+        for wrong in ["flight run --build larp --repeat 0", "flight run --build larp --repeat 11", "flight run --build larp --repeat x", "kit run --build larp --wait-idle"] { assert!(parse(&args(wrong)).is_err(), "{wrong}"); }
         assert_eq!(parse(&args("kit run --build larp")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::Both, mcp: false, no_elevate: false, reply_file: None }));
         assert_eq!(parse(&args("kit run --build larp --console both --no-elevate")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::Both, mcp: false, no_elevate: true, reply_file: None }));
         assert_eq!(parse(&args("kit run --build larp --console series-x --mcp --reply-file r.txt")), Ok(Request::Kit { build: "larp".into(), console: CliKitConsole::One(Console::X), mcp: true, no_elevate: false, reply_file: Some(PathBuf::from("r.txt")) }));
-        assert_eq!(parse(&args("flight run --build larp --backend native")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, mcp: false }));
+        assert_eq!(parse(&args("flight run --build larp --backend native")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, repeats: 1, wait_idle: false, mcp: false }));
         assert_eq!(parse(&args("status --json")), Ok(Request::Status { run_id: None }));
         assert_eq!(parse(&args("parity --run-id a --json")), Ok(Request::Parity { run_id: "a".into() }));
         assert_eq!(parse(&args("verify --zip a.zip")), Ok(Request::Verify { zip: "a.zip".into() }));

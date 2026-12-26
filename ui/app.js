@@ -34,7 +34,7 @@
   let tauriEventsWired = false;
   let freecam = null; // last freecam_state answer
   let freecamNotice = ""; // why the last flight did not start or finish
-  let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false };
+  let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false, repeats: "1", waitIdle: false };
   let recorder = { phase: "", text: "", error: "", seconds: 0 }; // what the route recorder said last; no phase: it is closed
   let routeName = ""; // the name for the next recorded route, as typed
   let updateState = { checked: false, available: false, version: "", notes: "", status: "Not checked yet.", busy: false, error: "" };
@@ -317,6 +317,7 @@
       tell_recorder: async (what, name = "") => await tauriInvoke("tell_recorder", { what, name }),
       start_freecam: async (form) => await tauriInvoke("start_freecam", {
         slug: form.slug, consoles: form.consoles, fpsCap: Number(form.cap), skipWarmup: form.skipWarmup,
+        repeats: Number(form.repeats), waitIdle: form.waitIdle,
       }),
       open_failed_folder: async (name) => {
         const row = (state?.failedRuns || []).find((r) => r.name === name);
@@ -1948,6 +1949,54 @@
     return [...new Set(wrong)].join(", ");
   }
 
+  /** The usable flights that were flown in one go with this one, itself included, in their order. */
+  function seriesFlights(flight) {
+    const id = flight.series?.id;
+    if (!id) return [];
+    return (freecam?.history || []).filter((one) => one.series?.id === id && one.comparable && Number.isFinite(one.measured?.fps))
+      .sort((x, y) => x.series.index - y.series.index);
+  }
+
+  /** How far equal flights lie apart. Nothing with fewer than two. */
+  function seriesSpread(flights) {
+    if (flights.length < 2) return null;
+    const about = (values) => {
+      const sorted = values.filter(Number.isFinite).sort((x, y) => x - y);
+      if (sorted.length < 2) return null;
+      const middle = sorted.length / 2;
+      const mean = sorted.reduce((sum, value) => sum + value, 0) / sorted.length;
+      return { mean, median: sorted.length % 2 ? sorted[Math.floor(middle)] : (sorted[middle - 1] + sorted[middle]) / 2,
+        min: sorted[0], max: sorted[sorted.length - 1], percent: mean > 0 ? ((sorted[sorted.length - 1] - sorted[0]) / mean) * 100 : 0 };
+    };
+    return { count: flights.length, avg: about(flights.map((one) => one.measured.fps)), low1: about(flights.map((one) => toNum(one.measured.low_1pct_fps))) };
+  }
+
+  function seriesHtml(flight) {
+    if (!flight.series) return "";
+    const spread = seriesSpread(seriesFlights(flight));
+    const place = `Flight ${flight.series.index} of ${flight.series.count}`;
+    if (!spread) return `<div class="hint">${place} in one go. The spread shows when two of them have a result.</div>`;
+    const line = (label, one) => one ? `<div class="kv"><span class="k">${label}</span><span class="v">mean ${oneDecimal(one.mean)}, median ${oneDecimal(one.median)}, from ${oneDecimal(one.min)} to ${oneDecimal(one.max)} FPS (spread ${oneDecimal(one.percent)}%)</span></div>` : "";
+    return `<details class="flight-findings" open><summary>${place}, ${spread.count} with a result</summary>${line("Average FPS", spread.avg)}${line("1% low", spread.low1)}</details>`;
+  }
+
+  /** The settings that the two builds said they ran with, where they differ. */
+  function settingsDiffHtml(a, b) {
+    const missing = [a.settings ? "" : "A", b.settings ? "" : "B"].filter(Boolean).join(" and ");
+    if (missing) return `<div class="glass-card"><h2 class="card-title">Settings</h2><div class="hint">There is no record of the settings that ${missing} ran with, so they cannot be compared one by one.</div></div>`;
+    const keys = [...new Set([...Object.keys(a.settings), ...Object.keys(b.settings)])].sort();
+    const both = keys.filter((key) => key in a.settings && key in b.settings);
+    const differ = both.filter((key) => a.settings[key] !== b.settings[key]);
+    const single = keys.filter((key) => !both.includes(key));
+    const row = (key) => `<tr><td class="mono">${esc(key)}</td><td class="mono">${esc(a.settings[key] ?? "not reported")}</td><td class="mono">${esc(b.settings[key] ?? "not reported")}</td></tr>`;
+    const table = (rows) => `<div class="table-wrap"><table class="cmp-table"><thead><tr><th>Setting</th><th>A</th><th>B</th></tr></thead><tbody>${rows.map(row).join("")}</tbody></table></div>`;
+    const same = both.length - differ.length;
+    return `<div class="glass-card"><h2 class="card-title">Settings</h2>
+        <div class="hint">${!both.length ? "The two builds report no setting in common." : differ.length ? `${differ.length} of ${both.length} settings that both report differ.` : `All ${same} settings that both report are the same.`}</div>
+        ${differ.length ? table(differ) : ""}
+        ${single.length ? `<details class="flight-findings"><summary>Reported by only one of them: ${single.length}</summary>${table(single)}</details>` : ""}</div>`;
+  }
+
   function flightEntry(flight) {
     const report = flight.measured || {};
     const group = flightGroup(flight);
@@ -1960,6 +2009,7 @@
       facts: { Track: flightTrack(flight), Console: flight.console_label || flight.console, "Frame rate cap": flight.fps_cap, Rules: flight.rules || "before 23 Dec 2026",
         "Flight program": flight.backend || `VIrage ${flight.virage_version || flight.tool?.version || "unknown"}` },
       soft: { "Shader heap": heap ? `${heap} MB` : "Windows default" },
+      settings: flight.settings || null, spread: seriesSpread(seriesFlights(flight)),
       avg: toNum(report.fps), low1: toNum(report.low_1pct_fps), p99: toNum(report.p99_ms),
       more: { low01: toNum(flight.quality?.low_01pct_fps), stutter: toNum(flight.quality?.stutter_pct), ram: toNum(flight.quality?.ram_peak_mb), vram: toNum(flight.quality?.vram_peak_mb) },
       parts: (report.passes || []).map((pass) => ({ key: `${pass.index}|${pass.name}`, label: zoneLabel(pass), avg: toNum(pass.fps), low1: toNum(pass.low_1pct_fps),
@@ -2034,6 +2084,9 @@
       if (one.settingsFail) notes.push(`${letter} did not run with the console settings${Number.isFinite(one.fidelity) ? ` (fidelity ${one.fidelity} of 100)` : ""}: ${one.settingsFail}`);
       if (one.busy) notes.push(`Other programs loaded the PC during ${letter}. Fly it again to be sure.`);
     }
+    const apart = percentOff(a.avg, b.avg);
+    const spread = Math.max(a.spread?.avg?.percent ?? -1, b.spread?.avg?.percent ?? -1);
+    if (apart !== null && spread >= 0 && Math.abs(apart) <= spread) notes.push(`The difference in average FPS (${Math.abs(apart).toFixed(1)}%) is not larger than the spread between repeated flights (${spread.toFixed(1)}%), so it may be chance.`);
     const unchecked = [a.unchecked ? "A" : "", b.unchecked ? "B" : ""].filter(Boolean).join(" and ");
     return { fair: true, cls: notes.length ? "warn" : "good", title: notes.length ? "Comparable, but look at this first" : "Fair comparison", notes, unchecked };
   }
@@ -2090,7 +2143,7 @@
     return `${picker}${banner}
       <div class="glass-card"><p class="cmp-sentence">${esc(compareSentence(one, two))}</p>
         <div class="cmp-tiles">${tile("Average FPS", one.avg, two.avg, oneDecimal)}${tile("1% low FPS", one.low1, two.low1, oneDecimal)}${tile("P99 frame time (ms, lower is better)", one.p99, two.p99, oneDecimal, true)}${extra}</div></div>
-      ${table}`;
+      ${kit === "freecam" ? settingsDiffHtml(one, two) : ""}${table}`;
   }
 
   function flightRowId(flight) {
@@ -2383,6 +2436,7 @@
   const freecamMemory = (consoles) => consoles === "series-s"
     ? "Recommended for Series S: a graphics card with 12 GB of video memory. With 8 GB the game can stutter or crash. Also have 32 GB of RAM and close other programs."
     : "Recommended for Series X: a graphics card with 16 GB of video memory. With 12 GB or less the game can stutter or crash. Also have 32 GB of RAM and close other programs.";
+  const FREECAM_REPEATS = [{ value: "1", label: "1" }, { value: "3", label: "3 (shows the spread, warm-up only once)" }, { value: "5", label: "5 (shows the spread, warm-up only once)" }];
   const FREECAM_CAPS = [{ value: "240", label: "240 (default)" }, { value: "60", label: "60" }];
 
   const fpsText = (value) => (Number.isFinite(value) ? value.toFixed(1) : "-");
@@ -2543,6 +2597,7 @@
         <div class="fps-bars">${passes.map((p) => fpsBar(zoneLabel(p), p.fps, scale, p.status)).join("") || `<div class="empty-state">No zone was recorded.</div>`}</div>
       </div>
       ${fidelity || gatePills || parity || closest || heap || load ? `<div class="badge-row">${fidelity}${gatePills}${parity}${closest}${heap}${load}</div>` : ""}
+      ${seriesHtml(flight)}
       ${measured ? qualityHtml(flight.quality, passes) : ""}
       ${disturbed.length ? `<details class="flight-findings"><summary>Disturbed zones: ${disturbed.length}</summary>
         ${disturbed.map((line) => `<div class="hint">${esc(line)}</div>`).join("")}</details>` : ""}
@@ -2645,6 +2700,9 @@
           <label class="field-label" for="freecamCap">Frame rate cap</label>
           ${selectHtml("freecamCap", FREECAM_CAPS, freecamForm.cap)}
           <span></span><label class="freecam-check"><input type="checkbox" id="freecamSkip" ${freecamForm.skipWarmup ? "checked" : ""} /> Skip the warm-up flight (only if this build already flew: shader stutter lowers the result)</label>
+          <label class="field-label" for="freecamRepeats">Flights in a row</label>
+          ${selectHtml("freecamRepeats", FREECAM_REPEATS, freecamForm.repeats)}
+          <span></span><label class="freecam-check"><input type="checkbox" id="freecamIdle" ${freecamForm.waitIdle ? "checked" : ""} /> Wait until other programs are quiet before each flight (10 minutes at most)</label>
         </div>
         <div class="freecam-actions">
           <button class="btn btn-primary" id="freecamStart" ${ready ? "" : "disabled"}>Start Flight</button>
@@ -2709,6 +2767,8 @@
     on("#freecamConsole", "onchange", (el) => { freecamForm.consoles = el.value; $("#freecamMemory").textContent = freecamMemory(el.value); });
     on("#freecamCap", "onchange", (el) => { freecamForm.cap = el.value; });
     on("#freecamSkip", "onchange", (el) => { freecamForm.skipWarmup = el.checked; });
+    on("#freecamRepeats", "onchange", (el) => { freecamForm.repeats = el.value; });
+    on("#freecamIdle", "onchange", (el) => { freecamForm.waitIdle = el.checked; });
     on("#freecamStart", "onclick", async () => {
       setFreecamRunning(true);
       showFreecamNotice("");

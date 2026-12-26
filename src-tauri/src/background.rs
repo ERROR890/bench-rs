@@ -4,7 +4,7 @@
 //! Meridian, everything it started, and the parts of Windows that work for the game itself are not "other programs".
 //! The names of the programs go into a file of their own, which stays out of the results ZIP.
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Names of the programs that were busy, beside `load.csv`. It never goes into a ZIP.
 pub(crate) const NAMES_FILE: &str = "other-programs.csv";
@@ -135,8 +135,42 @@ pub(crate) fn names(programs: &[Program]) -> Vec<String> {
 pub(crate) fn warning_before_a_flight() -> Option<String> {
     let mut watch = Watch::new();
     watch.read();
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(3));
     warning(&watch.read())
+}
+
+/// How long a flight waits for a quiet PC at most.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(600);
+/// Time between two readings, and how many have to be quiet one after the other.
+const EVERY: Duration = Duration::from_secs(3);
+const QUIET: u32 = 4;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Waited { Quiet, StillBusy, Cancelled }
+
+/// What gives the load of other programs.
+pub(crate) trait Load { fn load(&mut self) -> Reading; }
+
+impl Load for Watch { fn load(&mut self) -> Reading { self.read() } }
+
+/// Reads the load until it is quiet. `say` hears once a minute what still runs. A PC whose load cannot be read is not waited for.
+pub(crate) fn wait_until_idle(watch: &mut impl Load, cancelled: impl Fn() -> bool, say: impl Fn(&str), sleep: impl Fn(Duration)) -> Waited {
+    let (mut quiet, mut told) = (0, None);
+    watch.load();
+    for turn in 1..=(PATIENCE.as_secs() / EVERY.as_secs()) {
+        if cancelled() { return Waited::Cancelled; }
+        sleep(EVERY);
+        let reading = watch.load();
+        match warning(&reading) {
+            None => quiet += 1,
+            Some(busy) => {
+                quiet = 0;
+                if told.is_none_or(|told| turn - told >= 60 / EVERY.as_secs()) { say(&busy); told = Some(turn); }
+            }
+        }
+        if quiet >= QUIET || reading.cpu.is_none() { return Waited::Quiet; }
+    }
+    Waited::StillBusy
 }
 
 fn warning(reading: &Reading) -> Option<String> {
@@ -324,6 +358,25 @@ mod tests {
         assert!(!Reading::default().over());
     }
 
+    struct Told(std::vec::IntoIter<Reading>);
+    impl Load for Told { fn load(&mut self) -> Reading { self.0.next().unwrap_or_else(|| Reading { cpu: Some(50.0), gpu: None, programs: Vec::new() }) } }
+
+    #[test]
+    fn a_flight_waits_for_some_quiet_seconds() {
+        let load = |cpu: f64| Reading { cpu: Some(cpu), gpu: Some(0.0), programs: Vec::new() };
+        let wait = |loads: Vec<Reading>, cancelled: bool| {
+            let (slept, said) = (std::cell::Cell::new(Duration::ZERO), std::cell::Cell::new(0));
+            let waited = wait_until_idle(&mut Told(loads.into_iter()), || cancelled, |_| said.set(said.get() + 1), |time| slept.set(slept.get() + time));
+            (waited, slept.get().as_secs(), said.get())
+        };
+        // The first reading only starts the clock.
+        assert_eq!(wait([0.0, 0.0, 0.0, 0.0, 0.0].map(load).to_vec(), false), (Waited::Quiet, 12, 0));
+        assert_eq!(wait([0.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.0, 0.0, 0.0].map(load).to_vec(), false), (Waited::Quiet, 24, 1), "a busy moment starts the count again");
+        assert_eq!(wait(Vec::new(), false), (Waited::StillBusy, PATIENCE.as_secs(), 10), "one line a minute");
+        assert_eq!(wait(Vec::new(), true), (Waited::Cancelled, 0, 0));
+        assert_eq!(wait(vec![Reading::default(), Reading::default()], false).0, Waited::Quiet, "a load that cannot be read is not waited for");
+    }
+
     #[test]
     fn a_process_with_a_reused_parent_number_is_not_ours() {
         let mut stranger = process(5, 10, "old.exe", 0);
@@ -370,7 +423,7 @@ mod tests {
             let begin = Instant::now();
             let reading = watch.read();
             println!("{:.1} ms, cpu {:?}, gpu {:?}, {:?}", begin.elapsed().as_secs_f64() * 1000.0, reading.cpu, reading.gpu, reading.programs.iter().take(4).collect::<Vec<_>>());
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 }
