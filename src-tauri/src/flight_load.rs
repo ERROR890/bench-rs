@@ -8,8 +8,10 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::background;
+
 pub(crate) const FILE: &str = "load.csv";
-pub(crate) const HEADER: &str = "qpc,unix_ms,pid,game_ws_mb,game_private_mb,system_commit_mb,free_ram_mb,gpu_util_pct,vram_used_mb,vram_total_mb,gpu_core_clock_mhz,gpu_mem_clock_mhz,board_power_w,gpu_temp_c";
+pub(crate) const HEADER: &str = "qpc,unix_ms,pid,game_ws_mb,game_private_mb,system_commit_mb,free_ram_mb,gpu_util_pct,vram_used_mb,vram_total_mb,gpu_core_clock_mhz,gpu_mem_clock_mhz,board_power_w,gpu_temp_c,other_cpu_pct,other_gpu_pct";
 
 /// What the graphics card says. NVIDIA only: its driver brings the library that nvidia-smi uses too.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -32,16 +34,24 @@ impl Sampler {
     pub(crate) fn start(root: u32, folder: &Path) -> Option<Self> {
         let mut file = fs::File::create(folder.join(FILE)).ok()?;
         writeln!(file, "{HEADER}").ok()?;
+        let mut names = fs::File::create(folder.join(background::NAMES_FILE)).ok();
         let (stop, stopped) = mpsc::channel::<()>();
         let thread = thread::Builder::new().name("flight-load".into()).spawn(move || {
             let card = sys::Card::open();
+            let mut others = background::Watch::new();
             loop {
                 let processes = crate::memguard::process_snapshot();
                 if !processes.iter().any(|process| process.pid == root) { break; }
                 let game = below(&processes, root).into_iter()
                     .filter_map(|pid| sys::process_mb(pid).map(|(ws, private)| (pid, ws, private))).max_by_key(|(_, ws, _)| *ws);
                 let gpu = card.as_ref().map(sys::Card::read).unwrap_or_default();
-                if writeln!(file, "{}", row(game, sys::system_mb(), &gpu)).is_err() { break; }
+                let other = others.read();
+                if writeln!(file, "{}", row(game, sys::system_mb(), &gpu, &other)).is_err() { break; }
+                if let (Some(names), Some(ticks), true) = (names.as_mut(), sys::ticks(), other.over()) {
+                    for program in other.programs.iter().take(3) {
+                        let _ = writeln!(names, "{ticks},{:.1},{:.1},{}", program.cpu, program.gpu, program.name);
+                    }
+                }
                 match stopped.recv_timeout(Duration::from_secs(1)) {
                     Err(RecvTimeoutError::Timeout) => {}
                     _ => break,
@@ -71,12 +81,13 @@ fn below(processes: &[crate::memguard::ProcInfo], root: u32) -> Vec<u32> {
     found.split_off(1)
 }
 
-fn row(game: Option<(u32, u64, u64)>, system: Option<(u64, u64)>, gpu: &Gpu) -> String {
+fn row(game: Option<(u32, u64, u64)>, system: Option<(u64, u64)>, gpu: &Gpu, other: &background::Reading) -> String {
     fn cell<T: ToString>(value: Option<T>) -> String { value.map(|value| value.to_string()).unwrap_or_default() }
     let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis()).ok();
     [cell(sys::ticks()), cell(unix_ms), cell(game.map(|game| game.0)), cell(game.map(|game| game.1)), cell(game.map(|game| game.2)),
         cell(system.map(|system| system.0)), cell(system.map(|system| system.1)), cell(gpu.util_pct), cell(gpu.vram_mb.map(|vram| vram.0)),
-        cell(gpu.vram_mb.map(|vram| vram.1)), cell(gpu.core_mhz), cell(gpu.memory_mhz), cell(gpu.power_w), cell(gpu.temp_c)].join(",")
+        cell(gpu.vram_mb.map(|vram| vram.1)), cell(gpu.core_mhz), cell(gpu.memory_mhz), cell(gpu.power_w), cell(gpu.temp_c),
+        cell(other.cpu.map(|cpu| format!("{cpu:.1}"))), cell(other.gpu.map(|gpu| format!("{gpu:.1}")))].join(",")
 }
 
 #[cfg(windows)]
@@ -256,12 +267,12 @@ mod tests {
     fn a_row_has_all_columns_and_empty_ones_for_missing_values() {
         let columns = HEADER.split(',').count();
         let full = Gpu { util_pct: Some(65), vram_mb: Some((6741, 16303)), core_mhz: Some(3142), memory_mhz: Some(15501), power_w: Some(106), temp_c: Some(41) };
-        let line = row(Some((42, 11275, 19192)), Some((40181, 32516)), &full);
+        let line = row(Some((42, 11275, 19192)), Some((40181, 32516)), &full, &background::Reading { cpu: Some(3.04), gpu: None, programs: Vec::new() });
         assert_eq!(line.split(',').count(), columns, "{line}");
-        assert!(line.ends_with(",42,11275,19192,40181,32516,65,6741,16303,3142,15501,106,41"), "{line}");
-        let empty = row(None, None, &Gpu::default());
+        assert!(line.ends_with(",42,11275,19192,40181,32516,65,6741,16303,3142,15501,106,41,3.0,"), "{line}");
+        let empty = row(None, None, &Gpu::default(), &background::Reading::default());
         assert_eq!(empty.split(',').count(), columns, "{empty}");
-        assert!(empty.ends_with(&",".repeat(11)), "{empty}");
+        assert!(empty.ends_with(&",".repeat(13)), "{empty}");
     }
 
     #[test]
@@ -279,7 +290,7 @@ mod tests {
         let mut child = std::process::Command::new("ping.exe").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         // This test is the parent of the ping, so the ping is what it started.
         let sampler = Sampler::start(std::process::id(), &dir.0).unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(4000));
         sampler.stop();
         let _ = child.kill();
         let _ = child.wait();

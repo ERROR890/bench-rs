@@ -17,9 +17,12 @@ mod cache_clean;
 mod cli;
 mod console;
 mod family;
+mod fidelity;
 mod flight_backend;
+mod background;
 mod flight_load;
 mod flight_points;
+mod flight_report;
 mod freecam;
 mod flight_zip;
 mod freecam_run;
@@ -32,6 +35,7 @@ mod nv_heap;
 mod outcome;
 mod pc_info;
 mod preflight;
+mod quality;
 mod receipt;
 mod routes;
 mod run_record;
@@ -40,6 +44,7 @@ mod saved_paths;
 mod session_user;
 mod setup_script;
 mod updater;
+mod verify;
 
 pub use cli::cli_main;
 pub use integrity::audit_cli_main;
@@ -7237,6 +7242,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            pc_info::pc_spec,
             freecam_run::freecam_state,
             freecam_run::start_recorder,
             freecam_run::tell_recorder,

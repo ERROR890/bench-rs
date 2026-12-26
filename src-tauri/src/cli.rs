@@ -15,6 +15,7 @@ const USAGE: &str = "Usage:
   meridian-cli kit run --build <slug or name> [--console both|series-s|series-x] [--mcp] [--no-elevate] [--json]
   meridian-cli status [--run-id <id>] [--json]
   meridian-cli parity --run-id <id> [--json]
+  meridian-cli verify --zip <results ZIP of a flight> [--json]
   meridian-cli cache clean [--all | --build <slug or name>] [--dry-run] [--json]
 
 Prints one line of JSON. `flight run` and `kit run` print it when the run starts and end with the run.
@@ -23,6 +24,8 @@ or one console) and leaves a results ZIP. On Windows, `kit run` prompts for admi
 from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings apply; pass --no-elevate to skip.
 --track is for this flight only: the name of a track or route as the Freecam page shows it, such as meridian-city.
 Without it the flight uses the one chosen in Meridian. Only flights along the same track or route can be compared.
+`verify` checks a results ZIP from anyone: whether files were changed, and whether the results follow from the raw frames.
+It ends with 1 when a check fails.
 `cache clean` deletes shader caches of builds that are no longer in Meridian or cannot run, and those not changed for
 30 days. --all takes the caches of every build, --build those of one. --dry-run only shows the sizes. Games, saves,
 builds and results always stay. The next run of a build makes its shaders again, so it takes longer to start.
@@ -54,6 +57,7 @@ enum Request {
     Kit { build: String, console: CliKitConsole, mcp: bool, no_elevate: bool, reply_file: Option<PathBuf> },
     Status { run_id: Option<String> },
     Parity { run_id: String },
+    Verify { zip: PathBuf },
     CleanCache { scope: Scope, dry_run: bool },
 }
 
@@ -63,10 +67,11 @@ fn parse(args: &[String]) -> Result<Request, String> {
         [kind @ ("flight" | "kit"), "run", rest @ ..] => (*kind, rest),
         ["status", rest @ ..] => ("status", rest),
         ["parity", rest @ ..] => ("parity", rest),
+        ["verify", rest @ ..] => ("verify", rest),
         ["cache", "clean", rest @ ..] => ("cache", rest),
         _ => return Err("Unknown command.".into()),
     };
-    let (mut build, mut console, mut track, mut backend, mut run_id, mut reply_file) = (None, None, None, None, None, None);
+    let (mut build, mut console, mut track, mut backend, mut run_id, mut reply_file, mut zip) = (None, None, None, None, None, None, None);
     let (mut mcp, mut no_elevate, mut all, mut dry_run) = (false, false, false, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
@@ -83,6 +88,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             ("flight", "--backend") => &mut backend,
             ("kit", "--reply-file") => &mut reply_file,
             ("status" | "parity", "--run-id") => &mut run_id,
+            ("verify", "--zip") => &mut zip,
             _ => return Err(format!("Unknown option: {option}")),
         };
         let value = options.next().map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or(format!("{option} needs a value."))?;
@@ -104,6 +110,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             reply_file: reply_file.map(PathBuf::from),
         }),
         "status" => Ok(Request::Status { run_id }),
+        "verify" => Ok(Request::Verify { zip: zip.ok_or("--zip is missing.")?.into() }),
         "cache" => Ok(Request::CleanCache {
             scope: match (all, build) {
                 (true, Some(_)) => return Err("Use --all or --build, not both.".into()),
@@ -144,6 +151,12 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         }
         Request::Flight { build, console, track, .. } => fly(active_project(&state), &build, console, track),
         Request::Status { run_id } => answer(status(run_record::runs(), &roots, run_id.as_deref())),
+        Request::Verify { zip } => {
+            let found = crate::verify::zip(&zip).map_err(|message| refusal(REFUSED, "no_report", &message));
+            let failed = found.as_ref().is_ok_and(|found| found["overall"] == "FAIL");
+            let exit = answer(found);
+            if failed { 1 } else { exit }
+        }
         Request::Parity { run_id } => answer(parity(run_record::runs(), &roots, &run_id)),
         Request::CleanCache { scope, dry_run } => answer(clean_cache(run_record::runs(), &state, scope, dry_run)),
     }
@@ -557,6 +570,8 @@ mod tests {
         assert_eq!(parse(&args("flight run --build larp --backend native")), Ok(Request::Flight { build: "larp".into(), console: Console::S, track: None, mcp: false }));
         assert_eq!(parse(&args("status --json")), Ok(Request::Status { run_id: None }));
         assert_eq!(parse(&args("parity --run-id a --json")), Ok(Request::Parity { run_id: "a".into() }));
+        assert_eq!(parse(&args("verify --zip a.zip")), Ok(Request::Verify { zip: "a.zip".into() }));
+        assert!(parse(&args("verify")).is_err() && parse(&args("status --zip a.zip")).is_err());
         assert_eq!(parse(&args("cache clean")), Ok(Request::CleanCache { scope: Scope::Inactive, dry_run: false }));
         assert_eq!(parse(&args("cache clean --all --dry-run --json")), Ok(Request::CleanCache { scope: Scope::All, dry_run: true }));
         assert_eq!(parse(&args("cache clean --dry-run --build larp-1")), Ok(Request::CleanCache { scope: Scope::Build("larp-1".into()), dry_run: true }));

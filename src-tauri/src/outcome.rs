@@ -42,6 +42,7 @@ fn outcome(code: &str, reason: &str) -> Value {
     let label = match code {
         "ok" => "Completed",
         "warnings" => "Completed, check failed",
+        "busy" => "Completed, PC was busy",
         "marked" => "Completed, not comparable",
         "watchdog" => "Watchdog Stop",
         "no_frames" => "No Frame Data / ETW Lost",
@@ -284,6 +285,18 @@ fn failed_pass(row: &Value) -> String {
     format!("Pass {}{zone} failed. ", pass["index"])
 }
 
+/// What other programs did, when they loaded the PC for long enough to change the result.
+fn busy_pc(row: &Value) -> Option<String> {
+    let background = row.get("background").filter(|background| background["busy"] == true)?;
+    let zones: Vec<&Value> = background["zones"].as_array().into_iter().flatten().filter(|zone| zone["busy_seconds"] != 0).collect();
+    let seconds: u64 = zones.iter().filter_map(|zone| zone["busy_seconds"].as_u64()).sum();
+    let numbers: Vec<String> = zones.iter().map(|zone| zone["index"].to_string()).collect();
+    let names: Vec<&str> = row.get("busy_programs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let names = if names.is_empty() { String::new() } else { format!(": {}", names.join(", ")) };
+    Some(format!("Other programs loaded the PC for {seconds} s in {} {}{names}. Close them and fly again for a clean result.",
+        if numbers.len() == 1 { "zone" } else { "zones" }, numbers.join(", ")))
+}
+
 /// Outcome for a row of `freecam::history` (a flight's freecam.json).
 pub(crate) fn of_flight(row: &Value) -> Value {
     let texts = row_texts(row, &["status", "note", "reason", "crash", "measured", "watchdog"]);
@@ -365,11 +378,18 @@ pub(crate) fn of_flight(row: &Value) -> Value {
     if let Some(reason) = crate::freecam::substitute_reason(row).filter(|_| complete).or(other_track) {
         return outcome("marked", format!("{reason} {}", warning.unwrap_or_default()).trim());
     }
+    if let Some(reason) = busy_pc(row).filter(|_| complete) {
+        return outcome("busy", &reason);
+    }
     if let Some(reason) = warning {
         return outcome("warnings", &reason);
     }
     if complete && (nested_positive(row, "measured", "frames") || nested_positive(row, "measured", "fps")) {
         return outcome("ok", "");
+    }
+    // The round itself says that it failed, and why. The flight as a whole has no status when it ended in the warm-up.
+    if let Some(reason) = nested_text(row, part, "reason").filter(|_| !complete && nested_text(row, part, "status").as_deref() == Some("failed")) {
+        return outcome("failed", &reason);
     }
     outcome("unknown", "")
 }
@@ -599,6 +619,14 @@ mod tests {
         assert_eq!(out["code"], "failed");
         assert_eq!(out["label"], "Failed");
         assert_eq!(out["reason"], "Game exited. Close overlays.");
+    }
+
+    #[test]
+    fn a_flight_that_ends_in_the_warm_up_says_why() {
+        let row = json!({"kind": "freecam", "status": null, "complete": false, "measured": null, "note": null,
+            "warmup": {"status": "failed", "complete": false, "failure_code": null, "frames": 0, "reason": "the game world was not reached"}});
+        let out = of_flight(&row);
+        assert_eq!((&out["code"], &out["reason"]), (&json!("failed"), &json!("the game world was not reached")));
     }
 
     #[test]

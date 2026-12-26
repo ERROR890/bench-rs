@@ -121,9 +121,35 @@ fn kit_date_from_script(script: &str) -> Option<String> {
     None
 }
 
-fn base() -> &'static Base {
+/// Only a reading that worked is kept: Windows can answer too late just after a start.
+fn base() -> Base {
     static CACHE: OnceLock<Base> = OnceLock::new();
-    CACHE.get_or_init(probe)
+    if let Some(base) = CACHE.get() { return base.clone(); }
+    let base = probe();
+    if base.cpu.is_empty() { return base; }
+    CACHE.get_or_init(|| base).clone()
+}
+
+/// This PC for the cards of the Benchmarks page, under the names of a result's system specification.
+/// Empty when Windows gave no answer.
+#[tauri::command]
+pub(crate) async fn pc_spec() -> Value {
+    tokio::task::spawn_blocking(|| spec_of(&base())).await.unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn spec_of(base: &Base) -> Value {
+    let mut spec = serde_json::Map::new();
+    let mut put = |key: &str, value: &str| if !value.is_empty() { spec.insert(key.to_string(), value.into()); };
+    put("CPU Model", &base.cpu);
+    put("OS Name", &base.windows);
+    if let Some(gpu) = base.gpus.first() {
+        put("GPU Model", &gpu.name);
+        let memory = nvidia_smi_lines(base.nvidia_smi.as_deref()).into_iter()
+            .find(|(name, _)| gpu_names_match(&gpu.name, name)).and_then(|(_, memory)| memory);
+        if let Some(mb) = memory { spec.insert("GPU Memory (MB)".to_string(), mb.into()); }
+    }
+    if base.ram_gb > 0.0 { spec.insert("System Memory (GB)".to_string(), base.ram_gb.into()); }
+    Value::Object(spec)
 }
 
 fn probe() -> Base {
@@ -371,6 +397,17 @@ mod tests {
         assert_eq!(base.ram_gb, 16.0);
         assert_eq!(base.ram_speed_mhz, None);
         assert!(base.laptop);
+    }
+
+    #[test]
+    fn the_page_gets_this_pc_without_any_result() {
+        let mut base = Base { cpu: "CPU".into(), gpus: vec![GpuInfo { name: "NVIDIA GeForce RTX 5070".into(), driver: None }],
+            nvidia_smi: Some("NVIDIA GeForce RTX 5070, 12227 MiB, 617.70".into()), ram_gb: 31.6, windows: "Windows 11".into(), ..Base::default() };
+        assert_eq!(spec_of(&base), json!({"CPU Model": "CPU", "GPU Model": "NVIDIA GeForce RTX 5070", "GPU Memory (MB)": 12227.0,
+            "System Memory (GB)": 31.6, "OS Name": "Windows 11"}));
+        base.gpus[0].name = "AMD Radeon RX 7900 XTX".into();
+        assert_eq!(spec_of(&base).get("GPU Memory (MB)"), None, "another card's memory");
+        assert_eq!(spec_of(&Base::default()), json!({}));
     }
 
     #[test]

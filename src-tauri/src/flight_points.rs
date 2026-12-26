@@ -15,7 +15,7 @@ const FRAME_COLUMN: &str = "MsBetweenPresents";
 const TAKEN: [&str; 9] = ["build-info", "pc-info", "run-info", "run_summary", "fair", "site", "gate_receipt", "freecam", "out-of-memory"];
 
 /// One row of `flight_load`'s file. The numbers are in the order of its header, after the two clocks.
-struct Load {
+pub(crate) struct Load {
     qpc: i64,
     unix_ms: i64,
     values: Vec<Option<f64>>,
@@ -33,19 +33,22 @@ const GPU_CLOCK: usize = 8;
 const GPU_MEMORY_CLOCK: usize = 9;
 const POWER: usize = 10;
 const TEMPERATURE: usize = 11;
+const OTHER_CPU: usize = 12;
+const OTHER_GPU: usize = 13;
+const VALUES: usize = 14;
 
-struct Frames<'a> {
+pub(crate) struct Frames<'a> {
     header: &'a str,
     rows: Vec<Frame<'a>>,
 }
 
-struct Frame<'a> {
+pub(crate) struct Frame<'a> {
     line: &'a str,
     chain: &'a str,
     program: &'a str,
     pid: &'a str,
-    start: i64,
-    ms: f64,
+    pub(crate) start: i64,
+    pub(crate) ms: f64,
 }
 
 /// One zone of one round.
@@ -71,7 +74,7 @@ pub(crate) fn of(flight: &Path, summary: &Value) -> Vec<(String, String)> {
     let receipt = read_json(&flight.join("gate_receipt.json"));
     let mut files = vec![
         ("run-info.json".to_string(), pretty(&run_info(summary))),
-        ("run_summary.json".to_string(), pretty(&run_summary(summary, &receipt, &passes, &notes))),
+        ("run_summary.json".to_string(), pretty(&run_summary(summary, &receipt, &crate::quality::of(&flight.join("measured")), &passes, &notes))),
         ("fair.json".to_string(), pretty(&fair(summary))),
         ("site.json".to_string(), pretty(&site(summary, &passes))),
     ];
@@ -139,7 +142,7 @@ fn tag_name(name: &str, number: usize) -> String {
 
 /// Ticks per second, and the first and last tick of each zone's route by the zone's number, from the runner's camera.log:
 /// `H <version> <ticks per second> ...`, `U <zone> ...` before each zone of a track, `P <phase> <tick>`. Phase 4 is the route.
-fn windows(log: &str) -> (i64, BTreeMap<usize, (i64, i64)>) {
+pub(crate) fn windows(log: &str) -> (i64, BTreeMap<usize, (i64, i64)>) {
     let (mut ticks, mut zone, mut found) = (0, 1, BTreeMap::new());
     let mut open: Option<i64> = None;
     for line in log.lines() {
@@ -159,7 +162,7 @@ fn windows(log: &str) -> (i64, BTreeMap<usize, (i64, i64)>) {
     (ticks, found)
 }
 
-fn parse_frames(text: &str) -> Option<Frames<'_>> {
+pub(crate) fn parse_frames(text: &str) -> Option<Frames<'_>> {
     let mut lines = text.trim_start_matches('\u{feff}').lines();
     let header = lines.next()?;
     let names: Vec<&str> = header.split(',').map(str::trim).collect();
@@ -176,7 +179,7 @@ fn parse_frames(text: &str) -> Option<Frames<'_>> {
 }
 
 /// The frames that began within the route, of the swap chain with the most of them: the runner's own rule.
-fn frames_in<'a, 'b>(frames: &'b Frames<'a>, (from, to): (i64, i64)) -> Vec<&'b Frame<'a>> {
+pub(crate) fn frames_in<'a, 'b>(frames: &'b Frames<'a>, (from, to): (i64, i64)) -> Vec<&'b Frame<'a>> {
     let inside: Vec<&Frame> = frames.rows.iter().filter(|frame| (from..=to).contains(&frame.start)).collect();
     let mut chains: BTreeMap<&str, usize> = BTreeMap::new();
     for frame in &inside { *chains.entry(frame.chain).or_default() += 1; }
@@ -184,16 +187,76 @@ fn frames_in<'a, 'b>(frames: &'b Frames<'a>, (from, to): (i64, i64)) -> Vec<&'b 
     inside.into_iter().filter(|frame| frame.chain == most).collect()
 }
 
-fn parse_load(text: &str) -> Vec<Load> {
+pub(crate) fn parse_load(text: &str) -> Vec<Load> {
     let mut lines = text.lines();
-    if lines.next() != Some(crate::flight_load::HEADER) { return Vec::new(); }
-    let columns = crate::flight_load::HEADER.split(',').count();
+    // Flights of v0.4.0-beta do not have the last two columns yet.
+    let Some(header) = lines.next().filter(|header| header.starts_with("qpc,unix_ms,") && crate::flight_load::HEADER.starts_with(header)) else { return Vec::new() };
+    let columns = header.split(',').count();
     lines.filter_map(|line| {
         let cells: Vec<&str> = line.split(',').collect();
         // The last row can be cut off when Meridian was closed.
         if cells.len() != columns { return None; }
-        Some(Load { qpc: cells[0].parse().ok()?, unix_ms: cells[1].parse().ok()?, values: cells[2..].iter().map(|cell| cell.parse().ok()).collect() })
+        let mut values: Vec<Option<f64>> = cells[2..].iter().map(|cell| cell.parse().ok()).collect();
+        values.resize(VALUES, None);
+        Some(Load { qpc: cells[0].parse().ok()?, unix_ms: cells[1].parse().ok()?, values })
     }).collect()
+}
+
+/// A reading of which `quality` wants the highest value.
+#[derive(Clone, Copy)]
+pub(crate) enum Peak { Ram = GAME_WS as isize, Vram = VRAM as isize, VramTotal = VRAM_TOTAL as isize }
+
+/// The highest reading during the zones, in MB. None when there was none.
+pub(crate) fn peak_of(load: &[Load], windows: &BTreeMap<usize, (i64, i64)>, what: Peak) -> Option<u64> {
+    load.iter().filter(|row| windows.values().any(|(from, to)| (*from..=*to).contains(&row.qpc)))
+        .filter_map(|row| row.values[what as usize]).reduce(f64::max).map(|mb| mb as u64)
+}
+
+/// What other programs did during the zones of the round in `folder`, for the flight's freecam.json. Null when nothing
+/// was read. A zone is busy when the load stayed over a limit for `SUSTAINED` readings.
+pub(crate) fn background(folder: &Path) -> Value {
+    use crate::background::{over, LIMIT_CPU, LIMIT_GPU, SUSTAINED};
+    let text = |path: &Path| fs::read(path).map(|raw| String::from_utf8_lossy(&raw).into_owned()).unwrap_or_default();
+    let (_, windows) = windows(&text(&folder.join("run").join("camera.log")));
+    let load = parse_load(&text(&folder.join(crate::flight_load::FILE)));
+    let known = |row: &&Load| row.values[OTHER_CPU].is_some() || row.values[OTHER_GPU].is_some();
+    let numbers = |rows: &[&Load], at: usize| rows.iter().filter_map(|row| row.values[at]).collect::<Vec<f64>>();
+    let peak = |values: Vec<f64>| values.into_iter().reduce(f64::max).map(round1);
+    let mut all: Vec<&Load> = Vec::new();
+    let zones: Vec<Value> = windows.iter().filter_map(|(zone, (from, to))| {
+        let rows: Vec<&Load> = load.iter().filter(|row| (*from..=*to).contains(&row.qpc)).filter(known).collect();
+        if rows.is_empty() { return None; }
+        // Readings in every load that lasted, one per second.
+        let busy: usize = rows.split(|row| !over(row.values[OTHER_CPU], row.values[OTHER_GPU])).map(<[_]>::len).filter(|length| *length >= SUSTAINED).sum();
+        all.extend(&rows);
+        Some(json!({"index": zone, "busy_seconds": busy, "cpu_avg_pct": mean(&numbers(&rows, OTHER_CPU)).map(round1), "gpu_avg_pct": mean(&numbers(&rows, OTHER_GPU)).map(round1)}))
+    }).collect();
+    if zones.is_empty() { return Value::Null; }
+    let (cpu, gpu) = (numbers(&all, OTHER_CPU), numbers(&all, OTHER_GPU));
+    json!({"busy": zones.iter().any(|zone| zone["busy_seconds"] != 0), "readings": all.len(),
+        "cpu_avg_pct": mean(&cpu).map(round1), "cpu_peak_pct": peak(cpu), "gpu_avg_pct": mean(&gpu).map(round1), "gpu_peak_pct": peak(gpu),
+        "limits": {"cpu_pct": LIMIT_CPU, "gpu_pct": LIMIT_GPU, "seconds": SUSTAINED}, "zones": zones})
+}
+
+/// The programs that were over a limit during the zones of the round in `folder`, the busiest first. For this PC only.
+pub(crate) fn busy_programs(folder: &Path) -> Vec<String> {
+    let text = |path: &Path| fs::read(path).map(|raw| String::from_utf8_lossy(&raw).into_owned()).unwrap_or_default();
+    let (_, windows) = windows(&text(&folder.join("run").join("camera.log")));
+    let mut found: Vec<crate::background::Program> = Vec::new();
+    for line in text(&folder.join(crate::background::NAMES_FILE)).lines() {
+        let mut cells = line.splitn(4, ',');
+        let (Some(at), Some(cpu), Some(gpu), Some(name)) = (cells.next().and_then(|cell| cell.parse::<i64>().ok()), cells.next().and_then(|cell| cell.parse::<f64>().ok()),
+            cells.next().and_then(|cell| cell.parse::<f64>().ok()), cells.next()) else { continue };
+        if !windows.values().any(|(from, to)| (*from..=*to).contains(&at)) { continue; }
+        match found.iter_mut().find(|program| program.name == name) {
+            Some(program) => { program.cpu += cpu; program.gpu += gpu; }
+            None => found.push(crate::background::Program { name: name.to_string(), cpu, gpu }),
+        }
+    }
+    found.sort_by(|a, b| b.cpu.max(b.gpu).total_cmp(&a.cpu.max(a.gpu)));
+    let mut names = crate::background::names(&found);
+    names.truncate(3);
+    names
 }
 
 /// What belongs to one zone.
@@ -319,7 +382,7 @@ fn load_stats(load: &[(i64, Vec<Option<f64>>)]) -> Value {
         ("gpu_util_avg_pct", average(GPU_UTIL)), ("gpu_util_peak_pct", peak(GPU_UTIL)), ("gpu_core_clock_avg_mhz", average(GPU_CLOCK)),
         ("gpu_mem_clock_avg_mhz", average(GPU_MEMORY_CLOCK)), ("board_power_avg_w", average1(POWER)),
         ("gpu_temp_avg_c", average1(TEMPERATURE)), ("gpu_temp_peak_c", peak(TEMPERATURE)), ("gpu_metric_source", source),
-        ("load_pid", peak(PID)),
+        ("load_pid", peak(PID)), ("other_cpu_avg_pct", average1(OTHER_CPU)), ("other_gpu_avg_pct", average1(OTHER_GPU)),
     ] {
         if let Some(value) = value { found.insert(key.to_string(), value); }
     }
@@ -358,7 +421,7 @@ fn run_info(summary: &Value) -> Value {
     })
 }
 
-fn run_summary(summary: &Value, receipt: &Value, passes: &[Pass], notes: &[String]) -> Value {
+fn run_summary(summary: &Value, receipt: &Value, quality: &Value, passes: &[Pass], notes: &[String]) -> Value {
     let check = &summary["check"];
     let mut warnings: Vec<String> = check["gates"].as_object().into_iter().flatten().map(|(name, gate)| (format!("GATE_{{}} {name}"), gate))
         .chain(check["parity"].is_object().then(|| ("PARITY_{}".to_string(), &check["parity"])))
@@ -372,7 +435,7 @@ fn run_summary(summary: &Value, receipt: &Value, passes: &[Pass], notes: &[Strin
         "startedUtc": summary["started_utc"], "finishedUtc": summary["finished_utc"].as_str().or(receipt["generatedUtc"].as_str()),
         "gateOverall": check["overall"], "consoleValuesHeld": values_held(summary), "heap_retry_used": false,
         "applied_nvidia_heap_mb": summary["nvidia_heap"]["wanted_mb"], "active_nvidia_heap_mb": summary["nvidia_heap"]["active_mb"],
-        "initial_exit_code": null, "warnings": warnings,
+        "initial_exit_code": null, "warnings": warnings, "quality": quality,
         "passes": passes.iter().map(|pass| json!({
             "pass": pass.tag, "warmUp": pass.warm, "reachedWorld": pass.summary["reached_world"], "crashed": pass.summary["crashed"], "avgFps": pass.summary["avg_fps"],
             "totalFrames": pass.summary["total_frames"], "frameTimeSource": pass.summary["frame_time_source"], "rayTracing": pass.summary["ray_tracing"],
@@ -386,6 +449,7 @@ fn fair(summary: &Value) -> Value {
         "standard": standard(summary), "rules": summary["rules"], "console": summary["console"], "fps": summary["fps_cap"],
         "consoleValuesHeld": values_held(summary), "ranOnOwnSettings": null, "restored": [],
         "findings": summary["check"]["findings"].as_array().cloned().unwrap_or_default(), "closestValues": summary["closest_values"],
+        "fidelity": crate::fidelity::of(summary),
     })
 }
 
@@ -446,7 +510,7 @@ mod tests {
         let zone = |name: &str, frames: u64, seconds: f64| json!({"name": name, "status": "ok", "reason": null, "seconds": seconds, "capture": {"frames": frames, "low_1pct_fps": 3.96}});
         fs::write(run.join("result.json"), json!({"schema": 1, "status": "ok", "zones": [zone("coast", 20, 2.0), zone("fair", 12, 3.0)]}).to_string()).unwrap();
         if with_load {
-            let row = |tick: i64, ws: u64, vram: &str| format!("{tick},{},42,{ws},900,4000,8000,65,{vram},12227,2600,14001,106,41\n", 1_700_000_000_000 + tick);
+            let row = |tick: i64, ws: u64, vram: &str| format!("{tick},{},42,{ws},900,4000,8000,65,{vram},12227,2600,14001,106,41,2.5,\n", 1_700_000_000_000 + tick);
             fs::write(flight.join("measured").join(crate::flight_load::FILE), format!("{}\n{}{}{}{}20500,17000", crate::flight_load::HEADER,
                 row(9_000, 9999, "9999"), row(10_100, 1000, "2048"), row(11_100, 3000, ""), row(20_100, 5000, "4096"))).unwrap();
         }
@@ -475,7 +539,7 @@ mod tests {
             ("over50_ms", json!(20)), ("over100_ms", json!(0)), ("frametime_avg_fps", json!(10.0)), ("frame_low1_fps", json!(4.0)), ("reached_world", json!(true)),
             ("crashed", json!(false)), ("end", json!("time")), ("world_seconds", json!(2)), ("watched_pid", json!(42)), ("watched_proc", json!("demo")), ("console", json!("series-x")),
             ("started", json!("2023-11-14T22:13:30")), ("ram_ws_peak_mb", json!(3000)), ("ram_ws_avg_mb", json!(2000)), ("vram_peak_mb", json!(2048)), ("vram_avg_mb", json!(2048)),
-            ("vram_total_mb", json!(12227)), ("board_power_avg_w", json!(106.0)), ("gpu_metric_source", json!("nvml")), ("avg_draws", Value::Null)] {
+            ("vram_total_mb", json!(12227)), ("board_power_avg_w", json!(106.0)), ("gpu_metric_source", json!("nvml")), ("avg_draws", Value::Null), ("other_cpu_avg_pct", json!(2.5))] {
             assert_eq!(coast[key], value, "{key}");
         }
         assert_eq!(made(&files, "coast.csv"), "t,fps,draws\n1,10,\n2,10,\n");
@@ -490,6 +554,31 @@ mod tests {
         // A zone cannot take the name of another file.
         assert_eq!(made_json(&files, "zone-2.json")["total_frames"], json!(12));
         assert_eq!(made_json(&files, "fair.json")["fps"], json!(240));
+    }
+
+    #[test]
+    fn a_load_that_lasts_marks_its_zone() {
+        let (_dir, flight) = flight(true);
+        let round = flight.join("measured");
+        let quiet = background(&round);
+        assert_eq!((&quiet["busy"], &quiet["readings"], &quiet["cpu_avg_pct"], &quiet["gpu_avg_pct"]), (&json!(false), &json!(3), &json!(2.5), &Value::Null));
+        let write = |loads: &[(i64, f64, f64)]| {
+            let rows: String = loads.iter().map(|(tick, cpu, gpu)| format!("{tick},{tick},42,1,1,1,1,65,1,1,1,1,1,41,{cpu},{gpu}\n")).collect();
+            fs::write(round.join(crate::flight_load::FILE), format!("{}\n{rows}", crate::flight_load::HEADER)).unwrap();
+        };
+        // Zone 1 is from 10,000 to 12,000, zone 2 from 20,000 to 23,000.
+        write(&[(9_000, 90.0, 0.0), (10_100, 40.0, 0.0), (10_200, 40.0, 0.0), (10_300, 40.0, 0.0), (10_400, 40.0, 0.0), (10_500, 1.0, 0.0), (10_600, 40.0, 0.0),
+            (20_100, 3.0, 12.0), (20_200, 3.0, 12.0), (20_300, 12.0, 0.0), (20_400, 3.0, 10.0), (20_500, 3.0, 55.0), (20_600, 3.0, 1.0)]);
+        let busy = background(&round);
+        assert_eq!((&busy["busy"], &busy["cpu_peak_pct"], &busy["gpu_peak_pct"]), (&json!(true), &json!(40.0), &json!(55.0)), "what happened before the zone does not count");
+        assert_eq!(busy["zones"].as_array().unwrap().iter().map(|zone| zone["busy_seconds"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 5], "four readings are a spike");
+        fs::write(round.join(crate::background::NAMES_FILE), "9000,90.0,0.0,early.exe\n10100,30.0,0.0,a, b.exe\n20100,2.0,12.0,video.exe\n20200,2.0,30.0,video.exe\n").unwrap();
+        assert_eq!(busy_programs(&round), ["video.exe", "a, b.exe"]);
+        // A flight of v0.4.0-beta has no such readings, but its other ones still count.
+        let old = crate::flight_load::HEADER.strip_suffix(",other_cpu_pct,other_gpu_pct").unwrap();
+        fs::write(round.join(crate::flight_load::FILE), format!("{old}\n10100,10100,42,3000,1,1,1,65,1,1,1,1,1,41\n")).unwrap();
+        assert_eq!(background(&round), Value::Null);
+        assert_eq!(made_json(&of(&flight, &summary()), "coast.json")["ram_ws_peak_mb"], json!(3000));
     }
 
     #[test]

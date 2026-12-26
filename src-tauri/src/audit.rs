@@ -590,7 +590,7 @@ fn built_in_cuts() -> &'static [Cut] {
                 what: "resolution downscale below console target".into(),
             },
             Cut {
-                pattern: r"(?i)replaced [0-9]+ programs|shader[-_ ]replace(?:ment)?[\s=]*(?:active|loaded|enabled|1\b)"
+                pattern: r"(?i)replaced [0-9]+ programs|\bshader replaced\b|shader[-_ ]replace(?:ment)?[\s=]*(?:active|loaded|enabled|1\b)"
                     .into(),
                 what: "shader replacement".into(),
             },
@@ -668,6 +668,19 @@ fn snip(line: &str) -> String {
         end -= 1;
     }
     t.get(..end).unwrap_or("").to_string()
+}
+
+/// Like `snip`, but of a long line the part around the match (`from..to` in the line), which is the evidence.
+fn snip_match(line: &str, from: usize, to: usize) -> String {
+    let skipped = line.len() - line.trim_start().len();
+    if line.trim().len() <= 180 || to <= skipped + 180 {
+        return snip(line);
+    }
+    let mut start = from.saturating_sub(80).min(line.len());
+    while !line.is_char_boundary(start) {
+        start -= 1;
+    }
+    format!("... {}", snip(&line[start..]))
 }
 
 fn cap_str<'c>(caps: &'c Captures<'_>, i: usize) -> Option<&'c str> {
@@ -1309,11 +1322,12 @@ fn fire_cut(re: &Regex, text: &str, li: &LineIndex) -> (bool, usize, Option<Stri
     let mut fired = false;
     let mut count = 0usize;
     let mut evidence = None;
-    scan_marks(re, text, li, |line, _| {
+    scan_marks(re, text, li, |line, found| {
         count += 1;
         if !fired {
             fired = true;
-            evidence = Some(snip(li.line(line)));
+            let at = found.start() - li.starts[line];
+            evidence = Some(snip_match(li.line(line), at, at + found.len()));
         }
     });
     (fired, count, evidence)
@@ -2595,6 +2609,14 @@ host device: native 16-bit asked=false\n"
     }
 
     #[test]
+    fn the_evidence_of_a_long_line_has_the_words_that_matched() {
+        let line = format!("{} SHADER_OPT=2 end", "é".repeat(150));
+        let found = &audit(&cuts_input(COLD_OK, &format!("{MEASURED_OK}{line}\n"), &kit_cuts())).findings[0];
+        assert!(found.evidence.starts_with("... é") && found.evidence.ends_with("SHADER_OPT=2 end"), "{}", found.evidence);
+        assert_eq!(snip_match("  short SHADER_OPT=2", 8, 20), "short SHADER_OPT=2");
+    }
+
+    #[test]
     fn a_left_out_crash_marker_is_no_shortcut_but_left_out_draws_and_shaders_are() {
         let cuts = kit_cuts();
         let marker = "virage: benchmark run; launcher defaults put in: LARP_NO_MODS=1; crash marker left out of this run";
@@ -2800,6 +2822,14 @@ host device: native 16-bit asked=false\n"
         assert_eq!(a.findings.len(), 1);
         assert_eq!(a.findings[0].what, "shortcut_or_override: shader replacement");
         assert!(a.parity.detail.contains("shader replacement detected"));
+
+        // As LarpRTX and ReVIve write it, once for each shader. A folder that is only read, or switched off, is none.
+        let one = "INFO larp_gpu::shader_replace: shader replaced hash=\"381ef16494cc782d\" stage=\"compute\"\n";
+        let a = audit(&base(COLD_OK, &format!("{MEASURED_OK}{one}{one}")));
+        assert_eq!((a.findings.len(), a.findings[0].what.as_str()), (1, "shortcut_or_override: shader replacement"));
+        for none in ["shader replacements: off (native DXIL mode; set MOTHERCORE_SHADER_REPLACE=<dir> to override)", "shader_replace: shader replacements: folder read usable=0"] {
+            assert!(audit(&base(COLD_OK, &format!("{MEASURED_OK}{none}\n"))).findings.is_empty(), "{none}");
+        }
 
         let m = format!("{MEASURED_OK}fg_enabled=true\n");
         let a = audit(&base(COLD_OK, &m));

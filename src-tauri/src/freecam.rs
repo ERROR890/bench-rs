@@ -318,13 +318,20 @@ pub fn closest_values(log: &str) -> Vec<Closest> {
     found
 }
 
-/// Why a flight with substitute values is not comparable: the build did other work than the console and than
-/// builds that offer the console's value. `None` for a flight that used the console's own values.
-pub fn substitute_reason(flight: &Value) -> Option<String> {
+/// Which substitute values a flight used, in words: the build did other work than the console and than builds that
+/// offer the console's value. `None` for a flight that used the console's own values.
+pub fn substitutes(flight: &Value) -> Option<String> {
     let part = |value: &Value, key: &str| value[key].as_str().unwrap_or("?").to_string();
     let values: Vec<String> = flight["closest_values"].as_array()?.iter()
         .map(|value| format!("{} {} instead of {}", part(value, "key"), part(value, "used"), part(value, "want"))).collect();
-    (!values.is_empty()).then(|| format!("Not comparable: this build does not offer the console's value, so the flight used {}.", values.join(", ")))
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// Up to v0.4.0-beta such a flight was left out of the comparison. Since then it counts and costs fidelity points
+/// (`fidelity.rs`), so only a flight that was saved as not comparable still has this reason.
+pub fn substitute_reason(flight: &Value) -> Option<String> {
+    if flight["comparable"] == true { return None; }
+    substitutes(flight).map(|values| format!("Not comparable: this build does not offer the console's value, so the flight used {values}."))
 }
 
 /// Why the numbers of a flight belong to another track than the one it was asked to fly. `None` for a comparable
@@ -1143,9 +1150,6 @@ fn unread_guard_stop(dir: &Path, flight: &Value) -> Option<String> {
 /// Brings a flight that an older Meridian saved up to date: zone names instead of the pass name all zones
 /// share, and the current text for a GPU error and for a flight without one counted frame.
 fn refresh_flight(dir: &Path, flight: &mut Value) {
-    if substitute_reason(flight).is_some() {
-        flight["comparable"] = json!(false);
-    }
     let crash = flight["crash"]["code"].as_str().unwrap_or("").to_string();
     if crash == "gpu_device_hung" {
         flight["crash"]["title"] = json!(crate::audit::device_hung().title);
@@ -1223,12 +1227,22 @@ fn refresh_flight(dir: &Path, flight: &mut Value) {
     }
 }
 
+/// Puts the load of other programs into the summary of a flight, and into its zones that ran beside a long one.
+pub fn note_background(summary: &mut Value, background: Value) {
+    for zone in background["zones"].as_array().into_iter().flatten().filter(|zone| zone["busy_seconds"] != 0) {
+        let Some(pass) = summary["measured"]["passes"].as_array_mut().and_then(|passes| passes.iter_mut().find(|pass| pass["index"] == zone["index"])) else { continue };
+        if let Some(list) = pass["disturbances"].as_array_mut() { list.push(json!(format!("other programs loaded the PC for {} s", zone["busy_seconds"]))); }
+    }
+    summary["background"] = background;
+}
+
 /// The saved flight in `dir`, up to date, with its folder under "dir" and its ZIP under "zip".
 /// `None` without a readable freecam.json.
 pub fn past_flight(dir: &Path) -> Option<Value> {
     let mut value: Value = serde_json::from_str(&fs::read_to_string(dir.join("freecam.json")).ok()?).ok()?;
     if !value.is_object() { return None; }
     refresh_flight(dir, &mut value);
+    if value["background"]["busy"] == true { value["busy_programs"] = json!(crate::flight_points::busy_programs(&dir.join("measured"))); }
     let object = value.as_object_mut()?;
     object.insert("dir".to_string(), Value::String(dir.display().to_string()));
     let zip = crate::flight_zip::path_for(dir).filter(|zip| zip.is_file());
@@ -2533,6 +2547,21 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         let compare = &page[start..start + page[start..].find("function zoneLabel(").unwrap()];
         assert!(compare.contains("const key = `${flight.track_group.key}, ${title}`;"));
         assert!(!page.contains("through 6 zones"));
+    }
+
+    #[test]
+    fn a_flight_beside_a_busy_program_is_complete_but_says_so() {
+        let mut flight = json!({"complete": true, "status": "complete", "measured": {"frames": 9, "fps": 50.0, "passes": [{"index": 1, "disturbances": []}, {"index": 2, "disturbances": []}]}});
+        note_background(&mut flight, Value::Null);
+        assert_eq!(crate::outcome::of_flight(&flight)["code"], "ok", "nothing was read");
+        note_background(&mut flight, json!({"busy": true, "zones": [{"index": 1, "busy_seconds": 0}, {"index": 2, "busy_seconds": 7}]}));
+        assert_eq!((&flight["measured"]["passes"][0]["disturbances"], &flight["measured"]["passes"][1]["disturbances"]), (&json!([]), &json!(["other programs loaded the PC for 7 s"])));
+        flight["busy_programs"] = json!(["chrome.exe"]);
+        let outcome = crate::outcome::of_flight(&flight);
+        assert_eq!(outcome, json!({"code": "busy", "label": "Completed, PC was busy", "reason": "Other programs loaded the PC for 7 s in zone 2: chrome.exe. Close them and fly again for a clean result."}));
+        flight["complete"] = json!(false);
+        flight["cancelled"] = json!(true);
+        assert_eq!(crate::outcome::of_flight(&flight)["code"], "cancelled");
     }
 
     #[test]

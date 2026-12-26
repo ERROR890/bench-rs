@@ -247,6 +247,10 @@ impl Flight {
         let (cache, ini, settings) = self.console_files(&console, flight)?;
         log(&*self.sink, "stdout", format!("Freecam: {} at {} settings, frame rate cap {}. Results: {}", self.name, label, self.fps_cap, display_path(flight)));
 
+        if let Ok(Some(warning)) = tokio::task::spawn_blocking(background::warning_before_a_flight).await {
+            log(&*self.sink, "stderr", format!("Freecam: {warning}"));
+        }
+
         let mut warmup = None;
         let mut wiped = None;
         if !self.skip_warmup {
@@ -511,6 +515,14 @@ impl Flight {
         summary["rules"] = self.switches["rules"].clone();
         summary["nvidia_heap"] = json!(self.nvidia_heap);
         summary["cancelled"] = json!(self.aborted());
+        if report.is_some() {
+            let round = flight.join("measured");
+            summary["quality"] = crate::quality::of(&round);
+            freecam::note_background(&mut summary, flight_points::background(&round));
+            if summary["background"]["busy"] == true {
+                log(&*self.sink, "stderr", format!("Freecam: other programs loaded the PC during the flight, so the result is marked: {}.", flight_points::busy_programs(&round).join(", ")));
+            }
+        }
         summary["note"] = json!(measured.or(warmup).and_then(|flown| flown.exit_note));
         if let Some(flown) = measured.or(warmup) {
             if !flown.report.as_ref().is_some_and(|r| r.complete()) {
@@ -539,12 +551,11 @@ impl Flight {
                 fps_cap: self.fps_cap,
                 frames: report.map(|r| r.frames).unwrap_or(0),
                 cold_cache_wiped: wiped,
-                frame_generation_off: None,
+                frame_generation_off: crate::quality::frame_generation_off(&summary["quality"]),
                 completed: report.is_some_and(|r| r.complete()),
             });
-            if let Some(reason) = freecam::substitute_reason(&summary) {
-                summary["comparable"] = json!(false);
-                checked.hold(&reason);
+            if let Some(values) = freecam::substitutes(&summary) {
+                checked.hold(&format!("this build does not offer the console's value, so the flight used {values}"));
             }
             let run_status = if report.is_some_and(|r| r.complete()) { "COMPLETED" } else { "FAILED" };
             let run_dir = flight.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -600,6 +611,7 @@ pub(crate) async fn freecam_state() -> Value {
         let mut history = if root.as_os_str().is_empty() { Vec::new() } else { freecam::history(&root) };
         for flight in history.iter_mut() {
             flight["outcome"] = outcome::of_flight(flight);
+            flight["fidelity"] = crate::fidelity::of(flight);
             flight["track_group"] = freecam::track_group(flight);
         }
         let own = runner::find_tool(project, std::env::current_exe().ok().as_deref());
@@ -961,7 +973,7 @@ mod tests {
         let id = begun.run_id().to_string();
         let started = Instant::now();
         let finished = tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let ask = async { tokio::time::sleep(Duration::from_secs(2)).await; runs.request_cancel(&id).unwrap(); };
+            let ask = async { tokio::time::sleep(Duration::from_secs(6)).await; runs.request_cancel(&id).unwrap(); };
             tokio::join!(flight.run(&runs, vec![Console::S, Console::X], Some(begun)), ask).0
         });
         assert!(!finished);

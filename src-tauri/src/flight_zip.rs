@@ -228,7 +228,10 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
     let target = path_for(flight).map(|target| named_like_its_release(target, text(&summary, "slug"), &metadata.build_info))
         .ok_or_else(|| format!("Not a flight folder: {}", flight.display()))?;
     let failed = |err: io::Error| format!("Could not write {}: {}", target.display(), err);
-    let points = crate::flight_points::of(flight, &summary);
+    let mut points = crate::flight_points::of(flight, &summary);
+    if summary.is_object() { points.push(("REVIEW.txt".to_string(), crate::fidelity::review(&summary))); }
+    let measured = flight.join("measured");
+    if let Some(page) = crate::flight_report::page(&summary, &crate::quality::of(&measured), &crate::quality::of_round(&measured)) { points.push(("report.html".to_string(), page)); }
     // freecam.json in the ZIP names the build as build-info.json does.
     let (name, display) = (slug_for_bots(&metadata.build_info, text(&summary, "slug")), text(&metadata.build_info, "display"));
     let renamed = (summary.is_object() && !name.is_empty() && name != text(&summary, "slug")).then(|| {
@@ -243,16 +246,20 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
     let mut unread = Vec::new();
     let written = (|| -> io::Result<()> {
         let mut zip = zip::ZipWriter::new(File::create(&part)?);
+        let mut sums = Vec::new();
+        let mut add = |name: &str, body: &[u8]| -> io::Result<()> {
+            sums.push((name.to_string(), crate::verify::sha256(body)));
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(body)
+        };
         for (name, value) in [("build-info.json", &metadata.build_info), ("pc-info.json", &metadata.pc_info)] {
             let body = serde_json::to_string_pretty(value)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
             let body = crate::issue_report::clean_copy(&body);
-            zip.start_file(name, SimpleFileOptions::default())?;
-            zip.write_all(body.as_bytes())?;
+            add(name, body.as_bytes())?;
         }
         for (name, body) in &points {
-            zip.start_file(name.as_str(), SimpleFileOptions::default())?;
-            if !name.ends_with(".csv") { zip.write_all(crate::issue_report::clean_copy(body).as_bytes())?; } else { zip.write_all(body.as_bytes())?; }
+            if !name.ends_with(".csv") { add(name, crate::issue_report::clean_copy(body).as_bytes())?; } else { add(name, body.as_bytes())?; }
         }
         let mut has_measured_victory_log = false;
         let mut measured_game_stdout: Option<String> = None;
@@ -272,17 +279,17 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
             if name == "measured/run/game-stdout.txt" {
                 measured_game_stdout = Some(crate::issue_report::clean_copy(&String::from_utf8_lossy(&body)));
             }
-            zip.start_file(name, SimpleFileOptions::default())?;
             if has_extension(&file, &CLEANED) {
-                zip.write_all(crate::issue_report::clean_copy(&String::from_utf8_lossy(&body)).as_bytes())?;
+                add(&name, crate::issue_report::clean_copy(&String::from_utf8_lossy(&body)).as_bytes())?;
             } else {
-                zip.write_all(&body)?;
+                add(&name, &body)?;
             }
         }
         if let (false, Some(stdout)) = (has_measured_victory_log, &measured_game_stdout) {
-            zip.start_file("measured/run/victory.log", SimpleFileOptions::default())?;
-            zip.write_all(log_for_bots(stdout, &metadata.pc_info).as_bytes())?;
+            add("measured/run/victory.log", log_for_bots(stdout, &metadata.pc_info).as_bytes())?;
         }
+        zip.start_file(crate::verify::SUMS, SimpleFileOptions::default())?;
+        zip.write_all(crate::verify::sums(&sums).as_bytes())?;
         zip.finish()?.sync_all()?;
         fs::rename(&part, &target)
     })();
@@ -308,6 +315,8 @@ fn files(dir: &Path, unread: &mut Vec<String>) -> Vec<PathBuf> {
         let (path, Ok(kind)) = (entry.path(), entry.file_type()) else { continue };
         if kind.is_dir() && !entry.file_name().eq_ignore_ascii_case(GAME_DATA) {
             found.extend(files(&path, unread));
+        } else if entry.file_name().eq_ignore_ascii_case(crate::background::NAMES_FILE) {
+            // The names of the programs on this PC are nobody else's business.
         } else if kind.is_file() && (has_extension(&path, &CLEANED) || has_extension(&path, &COPIED)) {
             found.push(path);
         }
@@ -362,7 +371,10 @@ mod tests {
             format!("{part}/metrics/virage.jsonl")] {
             assert!(names.contains(&name), "{name} in {names:?}");
         }
-        assert_eq!(names.len(), 7, "{names:?}");
+        assert_eq!(names.len(), 9, "{names:?}");
+        let mut review = String::new();
+        archive.by_name("REVIEW.txt").unwrap().read_to_string(&mut review).unwrap();
+        assert!(review.starts_with("Notes for reviewers\n") && review.contains("Fidelity: not counted"), "{review}");
         for name in ["run.json", "victory.log"] {
             let mut text = String::new();
             archive.by_name(&format!("{part}/{name}")).unwrap().read_to_string(&mut text).unwrap();
