@@ -137,7 +137,7 @@ Without these rights the flight still starts, with the heap that is active. The 
 
 A route is a file that says where the camera flies, how fast, at what time of day and in what weather.
 
-- **Tracks** have several zones, flown one after another in the same start of the game. `meridian-city` is the default. Its six zones are `island-road`, `downtown`, `coast`, `port-road`, `house` and `fast-drive`, on camera paths made for Meridian's Activity Kit. A result has the numbers of every zone and of the whole track.
+- **Tracks** have several zones, flown one after another in the same start of the game. `meridian-city` is the default. Its six zones are `waterfront-towers`, `beach-boulevard`, `stadium-blocks`, `canal-district`, `high-rise-street` and the fast `river-motorway`. The camera flies about 5 m above city streets, with noon, night, changes between them during the flight, and rain in two zones. A result has the numbers of every zone and of the whole track.
 - **Routes** are single flights. `station-pan` comes with Meridian, and you can record your own on the **Freecam** page. Recorded routes are saved in `freecam\routes` in your build destination.
 
 The choice also counts for flights from the queue. Every result records the SHA-256 of its track or route, and results of different ones are never compared with each other.

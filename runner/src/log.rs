@@ -13,6 +13,9 @@
 //! R <ticks>                          camera, clock and weather are given back
 //! U <zone> <samples> <route s> <settle s> <0|1>   start of a zone in a track
 //! T <ticks> <x> <y> <z>              player landed after teleport
+//! G <route s> <x> <y> <ground> <water>    heights below the camera, `-` for none
+//! K <i> <j> <ground> <water> <road>      a cell of the map: `MAP_CELL_M` times i is x, times
+//!                                    j is y; road is 1, 0 or `-`
 //! V <zone> <bits>                    end of a zone in a track
 //! Z RELEASED | NOT-RELEASED <bits>   the last line: is everything given back, and
 //!                                    `shared::fault` bits, 0 if nothing went wrong
@@ -66,6 +69,27 @@ pub struct Sky {
     pub to: u32,
 }
 
+/// What a zone with `probe_ground` finds below the camera on the route.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Probe {
+    pub t: f64,
+    pub x: f32,
+    pub y: f32,
+    pub ground: Option<f32>,
+    pub water: Option<f32>,
+}
+
+/// The grid of `map_ground`.
+pub const MAP_CELL_M: f32 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapCell {
+    pub cell: [i32; 2],
+    pub ground: Option<f32>,
+    pub water: Option<f32>,
+    pub road: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Record {
     /// Before the first phase: what the title reports while we only wait.
@@ -100,6 +124,8 @@ pub enum Record {
         index: u32,
         bits: u32,
     },
+    Probe(Probe),
+    Map(MapCell),
 }
 
 impl Record {
@@ -118,8 +144,19 @@ impl Record {
             }
             Record::Teleport { at, pos } => format!("T {at} {}", three(*pos)),
             Record::ZoneEnd { index, bits } => format!("V {index} {bits}"),
+            Record::Probe(Probe { t, x, y, ground, water }) => {
+                format!("G {t} {x} {y} {} {}", or_none(*ground), or_none(*water))
+            }
+            Record::Map(MapCell { cell: [i, j], ground, water, road }) => {
+                let road = or_none(road.map(u32::from));
+                format!("K {i} {j} {} {} {road}", or_none(*ground), or_none(*water))
+            }
         }
     }
+}
+
+fn or_none(v: Option<impl ToString>) -> String {
+    v.map_or("-".into(), |v| v.to_string())
 }
 
 /// `{}` writes the shortest digits that read back as the same number.
@@ -181,6 +218,8 @@ pub struct Log {
     pub phases: Vec<(Phase, i64)>,
     pub frames: Vec<Frame>,
     pub teleport: Option<(i64, [f32; 3])>,
+    pub probes: Vec<Probe>,
+    pub map: Vec<MapCell>,
     pub release: Option<i64>,
     /// The last line's bits; none if the log just ends.
     pub end: Option<u32>,
@@ -377,6 +416,26 @@ impl Log {
             ("B", 1) if self.fov.is_none() => self.fov = Some(num(&w, 0)?),
             ("P", 2) => self.phases.push((Phase::from_u32(num(&w, 0)?)?, num(&w, 1)?)),
             ("T", 4) if self.teleport.is_none() => self.teleport = Some((num(&w, 0)?, v(1)?)),
+            ("G", 5) => {
+                self.probes.push(Probe {
+                    t: num(&w, 0)?,
+                    x: num(&w, 1)?,
+                    y: num(&w, 2)?,
+                    ground: num_or_none(&w, 3)?,
+                    water: num_or_none(&w, 4)?,
+                });
+            }
+            ("K", 5) => self.map.push(MapCell {
+                cell: [num(&w, 0)?, num(&w, 1)?],
+                ground: num_or_none(&w, 2)?,
+                water: num_or_none(&w, 3)?,
+                road: match w[4] {
+                    "-" => None,
+                    "0" => Some(false),
+                    "1" => Some(true),
+                    _ => return None,
+                },
+            }),
             ("R", 1) if self.release.is_none() => self.release = Some(num(&w, 0)?),
             ("Z", 2) => {
                 let bits = num(&w, 1)?;
@@ -417,6 +476,11 @@ impl Log {
 
 fn num<T: std::str::FromStr>(words: &[&str], at: usize) -> Option<T> {
     words.get(at)?.parse().ok()
+}
+
+/// `-` stands for none.
+fn num_or_none(words: &[&str], at: usize) -> Option<Option<f32>> {
+    if words.get(at) == Some(&"-") { Some(None) } else { num(words, at).map(Some) }
 }
 
 #[cfg(test)]

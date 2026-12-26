@@ -171,6 +171,19 @@ pub const SCENARIO_PED_DENSITY: ScannedCommand =
 pub const TRAFFIC_CMDS: [ScannedCommand; 5] =
     [VEH_DENSITY, RAND_VEH_DENSITY, PARKED_VEH_DENSITY, PED_DENSITY, SCENARIO_PED_DENSITY];
 
+/// Three commands for `probe_ground` (NativeDB + ScriptHookVI
+/// `trainer/extra.h`). The last two write to places that they are handed.
+pub const REQUEST_COLLISION: ScannedCommand =
+    scanned("REQUEST_COLLISION_AT_COORD", 0x9D5FCC36F5C8DF0E, 2);
+pub const GROUND_Z: ScannedCommand =
+    scanned("GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", 0x9CE61954D5D63565, 4);
+pub const WATER_HEIGHT: ScannedCommand =
+    scanned("GET_WATER_HEIGHT_NO_WAVES", 0x5D9D3FC0230C96F5, 3);
+/// A place and an entity that may be none. Only for `map_ground`.
+pub const ON_ROAD: ScannedCommand = scanned("IS_POINT_ON_ROAD", 0x03AC94F6EDA40B54, 4);
+
+pub const PROBE_CMDS: [ScannedCommand; 4] = [REQUEST_COLLISION, GROUND_Z, WATER_HEIGHT, ON_ROAD];
+
 /// Names of weathers of an earlier title, as QFV lists them. Whether this title
 /// has them is only known in the running game; the DLL logs its whole table.
 pub const WEATHER_NAMES: [&str; 15] = [

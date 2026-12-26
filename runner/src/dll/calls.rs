@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The title's commands, called the way QFV calls them (see SOURCES.md).
 
+use std::cell::UnsafeCell;
 use std::mem::{size_of, transmute};
 
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -76,11 +77,39 @@ pub struct TrafficCmds {
     pub rvas: [usize; 5],
 }
 
+/// Resolved RVAs for `probe_ground` and `map_ground`.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeCmds {
+    pub request: usize,
+    pub ground: usize,
+    pub water: usize,
+    /// The heights are worth the flight also without it.
+    pub on_road: Option<usize>,
+}
+
+/// Where the title writes what a probe asks for. As in ScriptHookVI it does
+/// not lie on the stack, and the normal has 16 bytes.
+#[repr(C, align(16))]
+struct ProbeOut {
+    normal: [f32; 4],
+    ground: [f32; 4],
+    water: [f32; 4],
+}
+struct ProbeCell(UnsafeCell<ProbeOut>);
+// SAFETY: used only by `Title::heights`, which one thread at a time calls.
+unsafe impl Sync for ProbeCell {}
+static PROBE_OUT: ProbeCell =
+    ProbeCell(UnsafeCell::new(ProbeOut { normal: [0.0; 4], ground: [0.0; 4], water: [0.0; 4] }));
+
+/// The ground is looked for from this height down, as in ScriptHookVI.
+const PROBE_FROM_Z: f32 = 1000.0;
+
 /// Lazily resolved scene-control native RVAs for the checked title image.
 #[derive(Default)]
 pub struct SceneNatives {
     pub no_wanted: Option<Result<NoWantedCmds, ()>>,
     pub traffic: Option<Result<TrafficCmds, ()>>,
+    pub probe: Option<Result<ProbeCmds, ()>>,
 }
 
 impl SceneNatives {
@@ -118,6 +147,25 @@ impl SceneNatives {
             let found = unsafe { scan::resolve_in_image(base, &want) };
             let rvas: Option<Vec<usize>> = found.into_iter().collect();
             rvas.and_then(|v| v.try_into().ok()).map(|rvas| TrafficCmds { rvas }).ok_or(())
+        });
+        res.ok()
+    }
+
+    /// Resolves the ground commands uniquely in `base`, caching the result.
+    ///
+    /// # Safety
+    /// `base` is the checked PE image of the title.
+    pub unsafe fn probe(&mut self, base: usize) -> Option<ProbeCmds> {
+        let res = *self.probe.get_or_insert_with(|| {
+            let want: Vec<u64> = title::PROBE_CMDS.iter().map(|c| c.number).collect();
+            // SAFETY: checked PE image.
+            let found = unsafe { scan::resolve_in_image(base, &want) };
+            match found.as_slice() {
+                [Some(a), Some(b), Some(c), on_road] => {
+                    Ok(ProbeCmds { request: *a, ground: *b, water: *c, on_road: *on_road })
+                }
+                _ => Err(()),
+            }
         });
         res.ok()
     }
@@ -270,6 +318,40 @@ impl Title {
             // SAFETY: as `call_rva`.
             unsafe { self.call_rva(rva, &[cell]) };
         }
+    }
+
+    /// Asks for the ground around `pos` to be loaded.
+    pub unsafe fn request_ground(self, pr: ProbeCmds, pos: [f32; 3]) {
+        // SAFETY: as `call_rva`.
+        unsafe { self.call_rva(pr.request, &cells(pos)) };
+    }
+
+    /// The height of the highest surface and of the water; none where there
+    /// is none, or where nothing is loaded.
+    pub unsafe fn heights(self, pr: ProbeCmds, x: f32, y: f32) -> (Option<f32>, Option<f32>) {
+        let known = |found: u64, z: f32| (found as u32 != 0 && z.is_finite()).then_some(z);
+        let out = PROBE_OUT.0.get();
+        // SAFETY: as `call_rva`. The title writes a vector and a number each to
+        // its own 16 bytes, which stay where they are.
+        unsafe {
+            out.write(ProbeOut { normal: [0.0; 4], ground: [0.0; 4], water: [0.0; 4] });
+            let from = cells([x, y, PROBE_FROM_Z]);
+            let (z, normal) = (&raw mut (*out).ground, &raw mut (*out).normal);
+            let found = self.call_rva(pr.ground, &[from[0], from[1], z as u64, normal as u64])[0];
+            let ground = known(found, z.cast::<f32>().read_volatile());
+            // Just above the ground, but not below the level of the sea.
+            let at = cells([x, y, ground.unwrap_or(0.0).max(0.0) + 1.0]);
+            let z = &raw mut (*out).water;
+            let found = self.call_rva(pr.water, &[at[0], at[1], z as u64])[0];
+            (ground, known(found, z.cast::<f32>().read_volatile()))
+        }
+    }
+
+    /// Whether `pos` is on a road; none if the title has no such command.
+    pub unsafe fn on_road(self, pr: ProbeCmds, pos: [f32; 3]) -> Option<bool> {
+        let [a, b] = cells(pos);
+        // SAFETY: as `call_rva`. It writes nowhere; the entity is none.
+        pr.on_road.map(|rva| unsafe { self.call_rva(rva, &[a, b, 0, 0])[0] as u32 != 0 })
     }
 
     /// A camera of no script, made under the title's own lock.

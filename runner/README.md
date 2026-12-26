@@ -15,6 +15,19 @@ One flight (`fly --route <file.json>` or `fly --track <file.json>`):
 
 `routes\meridian-city.json` (6 zones) and `routes\meridian-riot.json` (1 zone) fly camera paths that ERROR890 and BZRK made for Meridian's Activity Kit. `meridian-city` runs with no unsupported scene controls; `meridian-riot` is kept as a valid track file and refused before game start, so releases leave it out, because `riot`, `gang_war` and `enemies` have no safe implementation on title build 1.0.2.1.
 
+Meridian moved the zones of `meridian-city` to real streets and renamed them:
+
+| Zone | What it shows | Speed | Light and weather |
+|---|---|---|---|
+| `waterfront-towers` | around the towers at the waterfront | 22 m/s | noon, night from the middle on; clear |
+| `beach-boulevard` | the boulevard behind the beach | 15 m/s | night, rain |
+| `stadium-blocks` | small city blocks beside the stadium | 16 m/s | noon, rain |
+| `canal-district` | a low district beside a canal | 16 m/s | night, noon from the middle on; clear |
+| `high-rise-street` | very slowly along one high-rise | 2 m/s | noon, clear |
+| `river-motorway` | **the fast zone**: over the river on the elevated motorway, down its ramp and along the city avenues | up to 45 m/s, 40 m/s or more for 61 % of the time | noon, night from the middle on; clear |
+
+The camera is about 5 m above the street. The map behind the paths has no trees, lamps or signs.
+
 ## Record a route
 
 `meridian-runner --record-route <name> --routes <folder> ...` starts the game in the same way. Then a small window opens in the lower right corner. While it has the keyboard, its keys fly the camera; the game gets none of them. Click on it if it says that the camera stands still.

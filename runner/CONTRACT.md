@@ -162,9 +162,9 @@ Some builds do not load the title in the program of `--build`. That program star
   "origin": "who made it, how and when",
   "zones": [
     {
-      "name": "island-road",
-      "route": "island-road.json",
-      "place": {"x": -412.1, "y": -2868.8, "z": 9.6},
+      "name": "waterfront-towers",
+      "route": "waterfront-towers.json",
+      "place": {"x": -552.0, "y": 735.0, "z": 2.75},
       "settle_s": 6.0,
       "scene": {
         "invincible": false,
@@ -199,7 +199,7 @@ For each zone, in order, in the same game:
 During a track run, progress lines carry three extra keys:
 
 ```json
-{"phase": "route", "progress": 0.5, "text": "on the route", "zone": 1, "zones": 6, "zone_name": "island-road"}
+{"phase": "route", "progress": 0.5, "text": "on the route", "zone": 1, "zones": 6, "zone_name": "waterfront-towers"}
 ```
 
 `zone` counts from 1 up to `zones`. `progress` runs from 0 to 1 within each zone's `route` phase.
@@ -213,7 +213,7 @@ Keeps every key of a single-route flight and adds `track` and `zones`:
 
 ```json
 {
-  "name": "island-road",
+  "name": "waterfront-towers",
   "route_sha256": "...",
   "seconds": 60.0,
   "status": "ok",
@@ -238,6 +238,8 @@ Keeps every key of a single-route flight and adds `track` and `zones`:
 | `invincible` | `bool` (default `false`) | Supported: keeps the player invincible during the zone and turns it off on give-back |
 | `no_wanted` | `bool` (default `false`) | Supported: clears wanted level, sets max wanted level to 0, disables wanted gain, and makes police ignore the player; restores all on give-back |
 | `traffic` | `"natural"` (default) or number `0.0..=1.0` | Supported: sets vehicle and pedestrian density multipliers each frame; returns to natural on give-back |
+| `probe_ground` | `bool` (default `false`) | Supported, for scouting only: 10 times a second on the route, `camera.log` gets a line `G <route s> <x> <y> <ground> <water>` with the heights below the camera, `-` for none. A zone that fails the camera check still makes the run `failed`, but does not stop the track. Not for measured flights |
+| `map_ground` | `bool` (default `false`) | Supported, for scouting only: all of `probe_ground`, and a line `K <i> <j> <ground> <water> <road>` once for each 3 m cell within 250 m of the camera (x is 3 i, y is 3 j, road is 1, 0 or `-`) |
 | `riot` | `bool` (default `false`) | Unsupported in build 1.0.2.1 (no riot native exists in NativeDB); tracks requesting `true` are refused before the game starts (exit code 2) |
 | `gang_war` | `bool` (default `false`) | Unsupported in build 1.0.2.1 (gang/police relationship group hashes and read-back are not documented); tracks requesting `true` are refused before the game starts (exit code 2) |
 | `enemies` | list of `{"t": f64, "model": "0x...", "east_m": f64, "north_m": f64}` (default `[]`) | Unsupported in build 1.0.2.1 (ped spawning/arming require async GC-pinned tasks inside an active script fiber, and combat task parameters are unverified); tracks with non-empty `enemies` are refused before the game starts (exit code 2) |

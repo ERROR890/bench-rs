@@ -3,6 +3,7 @@
 //! camera, put ours, hold clock and weather, and give all of it back.
 
 use std::cell::UnsafeCell;
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
@@ -11,11 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
-use super::calls::{NoWantedCmds, SceneNatives, Title, TrafficCmds, put_cells, weather_meant};
+use super::calls::{
+    NoWantedCmds, ProbeCmds, SceneNatives, Title, TrafficCmds, put_cells, weather_meant,
+};
 use super::ring::RECORDS;
 use super::{fail, now, shared};
 use crate::flight::{Flight, Phase, Plan, Timing};
-use crate::log::{Frame, Record, Sky, Write};
+use crate::log::{Frame, MAP_CELL_M, MapCell, Probe, Record, Sky, Write};
 use crate::ready::{Gate, Look, Waiting};
 use crate::route::{ClockChangeParam, Path, Pose};
 use crate::shared::fault;
@@ -53,6 +56,14 @@ pub static NEXT_ZONE: Mutex<Option<ZoneRequest>> = Mutex::new(None);
 /// Clock and weather are checked, and set again, this many times a second.
 /// QFV does it every 500 ms.
 const SKY_CHECKS_PER_S: i64 = 4;
+/// A zone with `probe_ground` looks at the ground this many times a second.
+const PROBES_PER_S: i64 = 10;
+/// A zone with `map_ground` looks at all cells within this distance of the
+/// camera, so many in a frame, until each has a height.
+const MAP_RADIUS_M: f32 = 250.0;
+const MAP_CELLS_PER_FRAME: usize = 64;
+/// Cells that are done are passed over, but not without end in one frame.
+const MAP_STEPS_PER_FRAME: usize = 4000;
 
 struct Guarded<T>(UnsafeCell<T>);
 // SAFETY: used only by the thread that holds TURN, or before that is possible.
@@ -73,6 +84,8 @@ pub struct ZoneRequest {
     pub invincible: bool,
     pub no_wanted: bool,
     pub traffic: Option<f32>,
+    pub probe_ground: bool,
+    pub map_ground: bool,
 }
 
 /// Active scene controls for a zone, with what was saved to give back.
@@ -85,6 +98,25 @@ struct SceneHold {
     traffic: Option<(TrafficCmds, f32)>,
     traffic_applied: bool,
     slow_checked: Option<i64>,
+    probe: Option<ProbeCmds>,
+    probed: Option<i64>,
+    map: Option<GroundMap>,
+}
+
+/// The cells around the camera, looked at in turn, and those that are done.
+struct GroundMap {
+    around: Vec<[i32; 2]>,
+    next: usize,
+    done: HashSet<[i32; 2]>,
+}
+
+impl GroundMap {
+    fn new() -> GroundMap {
+        let n = (MAP_RADIUS_M / MAP_CELL_M) as i32;
+        let all = (-n..=n).flat_map(|i| (-n..=n).map(move |j| [i, j]));
+        let around = all.filter(|[i, j]| i * i + j * j <= n * n).collect();
+        GroundMap { around, next: 0, done: HashSet::new() }
+    }
 }
 
 /// Time of day and weather: what the route asks for, and what was there.
@@ -448,6 +480,10 @@ impl Flyer {
             if !zone.over && zone.teleport.is_none() {
                 // SAFETY: as `script_ended`.
                 write = unsafe { put_zone(title, zone) };
+                if let Some(w) = write {
+                    // SAFETY: as `script_ended`.
+                    unsafe { probe_tick(title, ticks_per_s, &mut zone.scene, w, read) };
+                }
             }
         }
 
@@ -564,6 +600,17 @@ unsafe fn start_zone(
     } else {
         None
     };
+    let probe = if !over && (req.probe_ground || req.map_ground) {
+        // SAFETY: `base` is the checked PE image.
+        let found = unsafe { track.natives.probe(base) };
+        if found.is_none() {
+            faults |= fault::NO_SUCH_COMMAND;
+            over = true;
+        }
+        found
+    } else {
+        None
+    };
     if faults != 0 {
         ZONE_FAULTS.store(faults, Release);
         if let Some(s) = shared() {
@@ -598,6 +645,9 @@ unsafe fn start_zone(
             traffic,
             traffic_applied: false,
             slow_checked: None,
+            probe,
+            probed: None,
+            map: req.map_ground.then(GroundMap::new),
         },
         fov,
         teleport,
@@ -649,6 +699,55 @@ unsafe fn scene_tick(title: Title, ticks_per_s: i64, scene: &mut SceneHold, read
         unsafe {
             title.set_max_wanted(nw, 0);
             title.set_police_ignore(nw, p, true);
+        }
+    }
+}
+
+/// Looks at the ground below the camera, and notes it on the route.
+unsafe fn probe_tick(title: Title, ticks_per_s: i64, scene: &mut SceneHold, w: Write, read: i64) {
+    let Some(cmds) = scene.probe else { return };
+    if let Some(map) = &mut scene.map {
+        // SAFETY: as `script_ended`.
+        unsafe { map_tick(title, cmds, map, w.pos) };
+    }
+    if scene.probed.is_some_and(|p| (read - p) * PROBES_PER_S < ticks_per_s) {
+        return;
+    }
+    scene.probed = Some(read);
+    // SAFETY: as `script_ended`.
+    let (ground, water) = unsafe {
+        title.request_ground(cmds, w.pos);
+        title.heights(cmds, w.pos[0], w.pos[1])
+    };
+    if w.phase == Phase::Route {
+        RECORDS.push(Record::Probe(Probe { t: w.t, x: w.pos[0], y: w.pos[1], ground, water }));
+    }
+}
+
+/// Looks at the next cells around the camera. One without any height is not
+/// loaded yet, and its turn comes again.
+unsafe fn map_tick(title: Title, cmds: ProbeCmds, map: &mut GroundMap, pos: [f32; 3]) {
+    let [ci, cj] = [pos[0], pos[1]].map(|v| (v / MAP_CELL_M).round() as i32);
+    let mut looks = 0;
+    for _ in 0..MAP_STEPS_PER_FRAME.min(map.around.len()) {
+        let [i, j] = map.around[map.next];
+        map.next = (map.next + 1) % map.around.len();
+        let cell = [ci + i, cj + j];
+        if map.done.contains(&cell) {
+            continue;
+        }
+        let [x, y] = cell.map(|c| c as f32 * MAP_CELL_M);
+        // SAFETY: as `script_ended`.
+        let (ground, water) = unsafe { title.heights(cmds, x, y) };
+        if ground.is_some() || water.is_some() {
+            // SAFETY: as `script_ended`.
+            let road = ground.and_then(|z| unsafe { title.on_road(cmds, [x, y, z]) });
+            RECORDS.push(Record::Map(MapCell { cell, ground, water, road }));
+            map.done.insert(cell);
+        }
+        looks += 1;
+        if looks == MAP_CELLS_PER_FRAME {
+            return;
         }
     }
 }

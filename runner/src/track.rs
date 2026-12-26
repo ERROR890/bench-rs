@@ -95,6 +95,10 @@ pub struct Scene {
     pub invincible: bool,
     pub no_wanted: bool,
     pub traffic: Traffic,
+    /// Scouting: the DLL logs the height of ground and water along the route.
+    pub probe_ground: bool,
+    /// The same, and heights and roads on a grid around the camera.
+    pub map_ground: bool,
     pub riot: bool,
     pub gang_war: bool,
     pub enemies: Vec<Enemy>,
@@ -131,6 +135,10 @@ struct SceneFile {
     no_wanted: bool,
     #[serde(default)]
     traffic: Traffic,
+    #[serde(default)]
+    probe_ground: bool,
+    #[serde(default)]
+    map_ground: bool,
     #[serde(default)]
     riot: bool,
     #[serde(default)]
@@ -290,6 +298,8 @@ fn parse_scene(s: SceneFile, route_s: f64) -> Result<Scene, String> {
         invincible: s.invincible,
         no_wanted: s.no_wanted,
         traffic: s.traffic,
+        probe_ground: s.probe_ground,
+        map_ground: s.map_ground,
         riot: s.riot,
         gang_war: s.gang_war,
         enemies,
@@ -445,14 +455,34 @@ mod tests {
         let city = Track::load(&routes.join("meridian-city.json")).unwrap();
         assert_eq!(city.name, "meridian-city");
         let names: Vec<&str> = city.zones.iter().map(|z| z.name.as_str()).collect();
-        assert_eq!(names, ["island-road", "downtown", "coast", "port-road", "house", "fast-drive"]);
-        assert!(city.zones.iter().all(|z| z.place.is_some() && z.settle_s == Some(6.0)));
-        assert!(
-            city.zones.iter().all(|z| {
-                z.route.light.time_of_day == "12:00" && z.route.light.weather == "CLEAR"
-            })
+        assert_eq!(
+            names,
+            [
+                "waterfront-towers",
+                "beach-boulevard",
+                "stadium-blocks",
+                "canal-district",
+                "high-rise-street",
+                "river-motorway"
+            ]
         );
-        assert_eq!(city.zones[5].route.clock_changes.len(), 3);
+        assert!(city.zones.iter().all(|z| z.place.is_some() && z.settle_s == Some(6.0)));
+        let light = |z: &Zone| {
+            let l = &z.route.light;
+            format!("{} {} {}", l.time_of_day, l.weather, z.route.clock_changes.len())
+        };
+        let lights: Vec<String> = city.zones.iter().map(light).collect();
+        assert_eq!(
+            lights,
+            [
+                "12:00 CLEAR 1",
+                "22:00 RAIN 0",
+                "12:00 RAIN 0",
+                "22:00 CLEAR 1",
+                "12:00 CLEAR 0",
+                "12:00 CLEAR 1"
+            ]
+        );
         assert!(city.check_supported().is_ok());
 
         let riot = Track::load(&routes.join("meridian-riot.json")).unwrap();

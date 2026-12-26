@@ -279,6 +279,7 @@ unsafe fn begin_zone_inner(params: *const ZoneParams) -> Result<(), u32> {
         && p.invincible <= 1
         && p.no_wanted <= 1
         && p.has_traffic <= 1
+        && p.probe_ground <= 2
         && (p.has_traffic == 0
             || (p.traffic_factor.is_finite() && (0.0..=1.0).contains(&p.traffic_factor)));
     if !good {
@@ -309,6 +310,8 @@ unsafe fn begin_zone_inner(params: *const ZoneParams) -> Result<(), u32> {
         invincible: p.invincible == 1,
         no_wanted: p.no_wanted == 1,
         traffic: (p.has_traffic == 1).then_some(p.traffic_factor as f32),
+        probe_ground: p.probe_ground == 1,
+        map_ground: p.probe_ground == 2,
     };
     let mut slot = NEXT_ZONE.lock().map_err(|_| fault::PANIC)?;
     *slot = Some(req);

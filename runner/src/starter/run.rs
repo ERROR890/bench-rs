@@ -672,7 +672,11 @@ impl Run<'_> {
                         "zone {z_num} ({}) failed camera check: {}",
                         zone.name, v.failed[0]
                     ));
-                    break;
+                    // What the zone found out about the ground stays good, and so
+                    // the next candidates are still looked at.
+                    if !(zone.scene.probe_ground || zone.scene.map_ground) {
+                        break;
+                    }
                 }
             }
         }
@@ -872,7 +876,7 @@ pub fn zone_params(zone_index: u32, zone: &Zone) -> Vec<u8> {
         invincible: u32::from(zone.scene.invincible),
         no_wanted: u32::from(zone.scene.no_wanted),
         has_traffic,
-        scene_pad: 0,
+        probe_ground: if zone.scene.map_ground { 2 } else { u32::from(zone.scene.probe_ground) },
         traffic_factor,
     };
     // SAFETY: plain `#[repr(C)]` numbers without uninitialized gaps.

@@ -71,7 +71,9 @@ pub struct ZoneParams {
     pub no_wanted: u32,
     /// 0: natural, 1: keep `traffic_factor` for the zone.
     pub has_traffic: u32,
-    pub scene_pad: u32,
+    /// 1: note the height of ground and water below the camera on the route.
+    /// 2: also map the ground around the camera.
+    pub probe_ground: u32,
     pub traffic_factor: f64,
 }
 

@@ -1,65 +1,65 @@
 {
   "schema": 1,
   "name": "meridian-city",
-  "origin": "Made by ERROR890 and BZRK for Meridian's Activity Kit (GPL-3.0-only).",
+  "origin": "Made by ERROR890 and BZRK for Meridian's Activity Kit (GPL-3.0-only). Meridian moved the paths to real streets.",
   "zones": [
     {
-      "name": "island-road",
-      "route": "island-road.json",
+      "name": "waterfront-towers",
+      "route": "waterfront-towers.json",
       "place": {
-        "x": -412.1,
-        "y": -2868.8,
-        "z": 9.6
+        "x": -552.0,
+        "y": 735.0,
+        "z": 2.75
       },
       "settle_s": 6.0
     },
     {
-      "name": "downtown",
-      "route": "downtown.json",
+      "name": "beach-boulevard",
+      "route": "beach-boulevard.json",
       "place": {
-        "x": -666.1,
-        "y": -282.0,
-        "z": 2.0
+        "x": 1809.0,
+        "y": 1878.0,
+        "z": 4.16
       },
       "settle_s": 6.0
     },
     {
-      "name": "coast",
-      "route": "coast.json",
+      "name": "stadium-blocks",
+      "route": "stadium-blocks.json",
       "place": {
-        "x": 1930.0,
-        "y": 330.0,
-        "z": 3.0
+        "x": -1350.0,
+        "y": 1155.0,
+        "z": 3.68
       },
       "settle_s": 6.0
     },
     {
-      "name": "port-road",
-      "route": "port-road.json",
+      "name": "canal-district",
+      "route": "canal-district.json",
       "place": {
-        "x": 335.2,
-        "y": -442.0,
-        "z": 5.4
+        "x": -2025.0,
+        "y": -2367.0,
+        "z": 4.7
       },
       "settle_s": 6.0
     },
     {
-      "name": "house",
-      "route": "house.json",
+      "name": "high-rise-street",
+      "route": "high-rise-street.json",
       "place": {
-        "x": -2351.6,
-        "y": -5524.1,
-        "z": 10.0
+        "x": -1737.0,
+        "y": -768.0,
+        "z": 2.81
       },
       "settle_s": 6.0
     },
     {
-      "name": "fast-drive",
-      "route": "fast-drive.json",
+      "name": "river-motorway",
+      "route": "river-motorway.json",
       "place": {
-        "x": 335.2,
-        "y": -442.0,
-        "z": 5.4
+        "x": -2739.0,
+        "y": 882.0,
+        "z": 3.65
       },
       "settle_s": 6.0
     }

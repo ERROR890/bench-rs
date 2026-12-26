@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
 use runner_camera::flight::Phase;
+use runner_camera::log::MAP_CELL_M;
 use runner_camera::starter::result::Status;
 use runner_camera::track::Track;
 
@@ -243,6 +244,58 @@ fn scene_controls_are_applied_and_given_back() {
     assert!(line.contains("invincible_calls=") && !line.contains("invincible_calls=0"), "{line}");
     assert!(line.contains("wanted_cleared=") && !line.contains("wanted_cleared=0"), "{line}");
     assert!(line.contains("traffic_calls=") && !line.contains("traffic_calls=0"), "{line}");
+}
+
+#[test]
+fn a_scouting_track_logs_ground_and_water() {
+    let scout_track = r#"{
+        "schema": 1,
+        "name": "scout-test",
+        "origin": "made up for scouting test",
+        "zones": [
+            {"name": "alpha", "route": "alpha.json", "scene": {"probe_ground": true}},
+            {"name": "beta", "route": "beta.json", "scene": {"probe_ground": true}}
+        ]
+    }"#;
+    let t = Test::new("track-scout", &[]);
+    let track = write_track(&t.out, ZONE1_ROUTE, ZONE2_ROUTE, scout_track);
+    let f = t.fly_track(&track);
+    f.ends(0, Status::Ok, "");
+    f.track_all_given_back();
+    let tlog = f.track_log();
+    for (zone, found) in tlog.zones.iter().zip([(Some(5.0), None), (None, Some(0.5))]) {
+        let probes = &zone.log.probes;
+        // 10 a second for 3 s, less the frames that do not fit.
+        assert!((20..=31).contains(&probes.len()), "{probes:?}");
+        assert!(probes.iter().all(|p| (p.ground, p.water) == found), "{probes:?}");
+    }
+}
+
+#[test]
+fn a_mapping_track_logs_heights_and_roads_once_per_cell() {
+    let map_track = r#"{
+        "schema": 1,
+        "name": "map-test",
+        "origin": "made up for mapping test",
+        "zones": [{"name": "alpha", "route": "alpha.json", "scene": {"map_ground": true}}]
+    }"#;
+    let t = Test::new("track-map", &[]);
+    let track = write_track(&t.out, ZONE1_ROUTE, ZONE2_ROUTE, map_track);
+    let f = t.fly_track(&track);
+    f.ends(0, Status::Ok, "");
+    f.track_all_given_back();
+    let map = &f.track_log().zones[0].log.map;
+    let cells: std::collections::HashSet<_> = map.iter().map(|c| c.cell).collect();
+    assert!(map.len() > 5000 && cells.len() == map.len(), "{} cells", map.len());
+    for c in map {
+        let x = c.cell[0] as f32 * MAP_CELL_M;
+        let is = if x < 0.0 {
+            (None, Some(0.5), None)
+        } else {
+            (Some(5.0), None, Some((90.0..=110.0).contains(&x)))
+        };
+        assert_eq!((c.ground, c.water, c.road), is, "{c:?}");
+    }
 }
 
 #[test]

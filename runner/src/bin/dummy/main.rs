@@ -432,6 +432,48 @@ unsafe extern "system" fn density_3(a: *mut Args) {
 unsafe extern "system" fn density_4(a: *mut Args) {
     unsafe { set_density(a, 4) };
 }
+unsafe extern "system" fn request_collision(a: *mut Args) {
+    unsafe {
+        given_scanned(a, &title::REQUEST_COLLISION);
+    }
+}
+/// Ground at 5 m, but none west of 0.
+unsafe extern "system" fn ground_z(a: *mut Args) {
+    unsafe {
+        let c = given_scanned(a, &title::GROUND_Z);
+        let at = cells_to_vec(c);
+        if at[2] != 1000.0 || c[2] % 4 != 0 || c[3] % 16 != 0 {
+            wrong("GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD cells");
+        }
+        if at[0] >= 0.0 {
+            (c[2] as usize as *mut f32).write(5.0);
+            (c[3] as usize as *mut [f32; 3]).write([0.0, 0.0, 1.0]);
+            *(*a).ret = 1;
+        }
+    }
+}
+/// A road along x from 90 m to 110 m.
+unsafe extern "system" fn on_road(a: *mut Args) {
+    unsafe {
+        let c = given_scanned(a, &title::ON_ROAD);
+        let at = cells_to_vec(c);
+        if at[2] != 5.0 || c[2..4] != [0, 0] {
+            wrong("IS_POINT_ON_ROAD cells");
+        }
+        *(*a).ret = u64::from((90.0..=110.0).contains(&at[0]));
+    }
+}
+/// Water at 0.5 m west of 0 only.
+unsafe extern "system" fn water_height(a: *mut Args) {
+    unsafe {
+        let c = given_scanned(a, &title::WATER_HEIGHT);
+        if cells_to_vec(c)[0] < 0.0 {
+            (c[2] as usize as *mut f32).write(0.5);
+            *(*a).ret = 1;
+        }
+    }
+}
+
 unsafe extern "system" fn put(a: *mut Args) {
     let c = unsafe { given(a, &title::SET_CAM_PARAMS) };
     if loading() {
@@ -621,7 +663,7 @@ unsafe fn lay_out() -> usize {
         word(sec + 36, 0x6000_0020); // IMAGE_SCN_MEM_EXECUTE | READ | CODE
         let text_sec = commit(base, 0x2000, 0x2000);
         std::ptr::write_bytes(text_sec, 0xCC, 0x2000);
-        let scanned_cmds: [(title::ScannedCommand, unsafe extern "system" fn(*mut Args)); 10] = [
+        let scanned_cmds: [(title::ScannedCommand, unsafe extern "system" fn(*mut Args)); 14] = [
             (title::CLEAR_WANTED, clear_wanted),
             (title::GET_MAX_WANTED, get_max_wanted),
             (title::SET_MAX_WANTED, set_max_wanted),
@@ -632,6 +674,10 @@ unsafe fn lay_out() -> usize {
             (title::PARKED_VEH_DENSITY, density_2),
             (title::PED_DENSITY, density_3),
             (title::SCENARIO_PED_DENSITY, density_4),
+            (title::REQUEST_COLLISION, request_collision),
+            (title::GROUND_Z, ground_z),
+            (title::WATER_HEIGHT, water_height),
+            (title::ON_ROAD, on_road),
         ];
         if option("noscene").as_deref() != Some("1") {
             for (i, (c, f)) in scanned_cmds.into_iter().enumerate() {

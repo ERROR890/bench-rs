@@ -40,7 +40,7 @@ In the tables below, `title.rs`, `after_scripts.rs` and so on after "QFV" are QF
 
 NativeDB has names, numbers and types, but **no image offsets**. The offsets rest on QFV alone. Before use, the starter and the DLL check that each number stands at its offset in the running game. For all 24 this passed in every run of the probe, on both builds.
 
-### Called by the DLL (22 fixed-offset + 10 uniquely scanned when requested)
+### Called by the DLL (22 fixed-offset + 14 uniquely scanned when requested)
 
 | Ours | Offset | Number | Cells | QFV `title.rs` | NativeDB line and name |
 |---|---|---|---|---|---|
@@ -71,7 +71,7 @@ The probe called the first eleven in real flights on both builds. The first fift
 
 ### Scanned on demand by 64-bit hash (`src\scan.rs`, `src\title.rs`)
 
-Only scanned when a track zone asks for `no_wanted` or a numeric `traffic` factor. The scanner (`src\scan.rs`) follows ScriptHookVI's `src/scan.h` (`ShviScanNatives`, MIT) and accepts a command only if its 64-bit NativeDB hash matches a single unique handler in the title's executable sections.
+Only scanned when a track zone asks for `no_wanted`, a numeric `traffic` factor, `probe_ground` or `map_ground`. The scanner (`src\scan.rs`) follows ScriptHookVI's `src/scan.h` (`ShviScanNatives`, MIT) and accepts a command only if its 64-bit NativeDB hash matches a single unique handler in the title's executable sections.
 
 | Ours | Number | Cells | NativeDB line and name | ScriptHookVI usage |
 |---|---|---|---|---|
@@ -85,6 +85,13 @@ Only scanned when a track zone asks for `no_wanted` or a numeric `traffic` facto
 | `PARKED_VEH_DENSITY` | `0xC729E2B501205689` | 1 | 7231 `SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME` (`corroborated`) | `trainer/extra.h` line 417 |
 | `PED_DENSITY` | `0x20E10293D13ADD21` | 1 | 3762 `SET_PED_DENSITY_MULTIPLIER_THIS_FRAME` (`inferred-medium`) | `trainer/extra.h` line 418 |
 | `SCENARIO_PED_DENSITY` | `0x5E3FC76785AA9EBC` | 1 | 3844 `SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME` (`corroborated`) | `trainer/extra.h` line 418 |
+| `REQUEST_COLLISION` | `0x9D5FCC36F5C8DF0E` | 2 | 6053 `REQUEST_COLLISION_AT_COORD` (`corroborated`) | `trainer/extra.h` line 134 |
+| `GROUND_Z` | `0x9CE61954D5D63565` | 4 | 2475 `GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD` (`corroborated`) | `trainer/extra.h` lines 74 to 79 |
+| `WATER_HEIGHT` | `0x5D9D3FC0230C96F5` | 3 | 7965 `GET_WATER_HEIGHT_NO_WAVES` (`corroborated`) | `trainer/extra.h` line 152 |
+
+| `ON_ROAD` | `0x03AC94F6EDA40B54` | 4 | 3257 `IS_POINT_ON_ROAD` (`corroborated`) | none: ScriptHookVI never calls it |
+
+The last four were checked at the source on 2026-12-26. They serve only scouting (section 11). `ON_ROAD` takes a place and an entity, here none, answers yes or no, and is handed no memory to write to. `GET_CLOSEST_VEHICLE_NODE_WITH_HEADING` (line 3229) would give a road's place and direction, but NativeDB does not say what its two untyped cells are, and nobody shows a call. It is not used.
 
 ### Only checked, never called (2)
 
@@ -187,7 +194,59 @@ Our own route. The start comes from the probe's camera logs: the player stands a
 | `DrawTextW` gets a text that ends with 0, and never an empty one | our own finding of 2026-12: it reads at the pointer even if the length is 0. An empty `Vec` points to address 2, and the first picture has empty lines. That ended `runs\qfv-qfv-rec1` with 0xC000041D. The test `an_empty_line_can_be_drawn` fails with the old code |
 | The window has its own process and a line of keys every 0.1 s; keys count for 0.5 s; after 5 s of silence it has failed; 120 s to save a recording then | our own |
 
-## 11. Not confirmed
+## 11. Moving the zones of `meridian-city`: `tools\move_zones.py`, `routes\scout\`
+
+The tools and scouting tracks that this section names are not in this repository. It says how the paths were made.
+
+The owner wants each zone moved by 3 to 5 km to the west, east, north or south, at random. `move_zones.py draw` draws with Python's `random.Random(20261226)`: for each zone in the track's order a direction (`choice`) and whole metres (`uniform(3000, 5000)`, rounded), five rounds. Draw 1 counts; if its place is unusable, the next one does. Draw 5 of `island-road` is left out by the owner's order. `track-1.json` has the control and draws 1 and 2, `track-2.json` draws 3 to 5.
+
+| Zone | 1 (first choice) | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| `island-road` | 4301 m east | 3019 m south | 4181 m east | 4588 m west | 3506 m north (not used) |
+| `downtown` | 3861 m west | 4857 m south | 3306 m east | 4260 m north | 4116 m north |
+| `coast` | 3155 m south | 4571 m west | 3440 m north | 4608 m east | 3468 m east |
+| `port-road` | 3757 m west | 4115 m west | 4854 m west | 4008 m east | 4226 m north |
+| `house` | 4200 m west | 4776 m west | 3288 m east | 3070 m south | 3620 m west |
+| `fast-drive` | 4807 m south | 4096 m south | 4429 m east | 4038 m south | 3709 m north |
+
+**State.** Only the first scouting flight was made, and the draws decide nothing now. The zones got their places from the streets, see below. The names in this table are the old ones; `move_zones.py` reads the old paths from git.
+
+| Ours | Source |
+|---|---|
+| Ask for the ground at a place, then read the highest surface below 1000 m; the title writes the height and the normal to memory of ours that is not on the stack | ScriptHookVI `trainer/extra.h` lines 74 to 79 and 134 |
+| The scouting camera is at 150 m, or 50 m above the old path if that is higher | ScriptHookVI `trainer/extra.h` lines 122 to 124: at 150 m the title loads the ground |
+| Water is asked for 1 m above the ground, and never below 1 m | our own |
+| 10 looks a second, on a camera that flies the shifted path at the old speed | our own: one look about every 2 m |
+| The first scouting zone, `control`, is `island-road` where it is now | our own: there is ground there. If the log shows none, the method does not work, and the other zones prove nothing |
+| 15 s at the start of a zone, looking down 60 degrees, a player that cannot be hurt | our own. The player is not moved, because nobody knows whether there is ground to stand on |
+| Usable: a height for 95 % of the path, 60 % of that land; the camera 10 m above ground, roofs and water | our own |
+
+### Streets: `tools\road_paths.py`, `map_ground`
+
+The first scouting flight read ground at `control`, so the calls of `probe_ground` work far from the player. Four of the first six draws are open water. The owner then asked for low paths along real streets, mostly in the city, in any direction, 3 to 5 km from the old zone. So the draws above no longer decide the places.
+
+| Ours | Source |
+|---|---|
+| Six straight passes at 150 m height and 40 m/s; cells of 3 m within 250 m of the camera, 64 in a frame | our own |
+| Where the passes are | our own guess from our own files: the old paths climb to 70 to 150 m near (-550, 0) and (1700 to 1930, 1200 to 2400), so there are tall buildings. The passes lie around them, mostly 3 to 5 km from an old zone. The owner keeps some areas free: `--keep-out` takes a file with circles, and no path goes into one |
+| Rain: `RAIN` (0x54a69840) stands in the title's own table of weathers in the log of the first scouting flight. The last pass asks for it, and the check of the sky says whether it was held | our own flight, section 4 |
+| Camera 5 m above the street, 4 degrees down, towards a place 12 m ahead; the old seconds and about the old length. The camera slows down in bends, so that it turns by 35 degrees a second at most | the owner asked for 3 to 8 m and 0 to 8 degrees; the rest is our own |
+| The camera stays over road cells with nothing higher than 1.9 m above the street in the cells around them; within the areas in `AREAS` the densest streets win, where "dense" is the part of the ground that is 4 m above its surroundings; 85 % of the known ground 50 to 300 m ahead is land | our own. The areas are chosen from the map and the pictures of the mapping flight |
+| `river-motorway`, the fast zone: its way is chosen by hand (`FAST_WAY`), at most 45 m/s, 14 m/s more or less in a second, 62 s | the owner asked for 40 to 50 m/s for most of a route of 60 s or more; the way comes from our own map |
+| Time of day and weather of each zone: `LIGHT` in the tool. Noon, night, three zones that change, one rainy at noon and one at night | the owner's wish. The last pass held its rain, and the check of the sky passed |
+
+**Result.** The distance is from the old start to the new one.
+
+| Zone | Was | Start | Away | Length |
+|---|---|---|---|---|
+| `waterfront-towers` | `island-road` | (-552, 735) | 3607 m | 1325 m |
+| `beach-boulevard` | `downtown` | (1809, 1878) | 3369 m | 899 m |
+| `stadium-blocks` | `coast` | (-1350, 1155) | 3382 m | 952 m |
+| `canal-district` | `port-road` | (-2025, -2367) | 3068 m | 817 m |
+| `high-rise-street` | `house` | (-1737, -768) | 4837 m | 84 m |
+| `river-motorway` | `fast-drive` | (-2739, 882) | 3357 m | 2272 m |
+
+## 12. Not confirmed
 
 | What | Why | What depends on it |
 |---|---|---|
@@ -197,4 +256,5 @@ Our own route. The start comes from the probe's camera logs: the player stands a
 | steenax `ef70b7147` and sandbar `79ae87cc0` themselves | only named in QFV | the credits |
 | `LARP_NO_MODS` | stands only in the probe's brief | whether larp-rtx runs without mods |
 | `invincible`, `no_wanted` and `traffic` in the real game | not flown in the game yet; verified against the stand-in game and against QFV / ScriptHookVI sources | tracks that ask for them. Teleports between zones and clock changes did fly in the game: `meridian-city` on larp-rtx, 2026-12-26, twice |
+| Trees, lamps, signs and cables on the paths of `meridian-city` | the map has only the highest surface of each 3 m cell. One flight on larp-rtx, 2026-12-26, held light and rain in all six zones, and its pictures (one every 6 s) show nothing in the way | whether the camera flies through something between those pictures |
 | `riot`, `gang_war`, `enemies` | no riot native exists in NativeDB; gang/police relationship group hashes and read-back are undocumented; ped spawning/arming require async GC-pinned tasks inside an active script fiber and `TASK_COMBAT_PED` arguments are unverified | left out; tracks asking for them are refused before the game starts |
