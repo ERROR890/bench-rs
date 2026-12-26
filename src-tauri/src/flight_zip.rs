@@ -214,8 +214,10 @@ fn log_for_bots(stdout: &str, pc_info: &Value) -> String {
 
 /// The build's name in freecam.json of the ZIP. Upload bots take a commit at its end for the version, so the mark of
 /// the program (six digits of its SHA-256) makes way for the release's commit, or for nothing when that is unknown.
-fn slug_for_bots(build_info: &Value) -> String {
+/// A build that the user added by hand has no slug in `build_info`: `flown` is the one that its flight has.
+fn slug_for_bots(build_info: &Value, flown: &str) -> String {
     let (slug, commit) = (text(build_info, "slug"), text(build_info, "commit"));
+    let slug = if slug.is_empty() { flown } else { slug };
     let hex = |word: &str| word.chars().all(|c| c.is_ascii_hexdigit());
     let name = slug.rsplit_once('-').filter(|(_, mark)| mark.len() == 6 && hex(mark)).map_or(slug, |(name, _)| name);
     if commit.len() == 40 && hex(commit) { format!("{name}-{}", &commit[..6]) } else { name.to_string() }
@@ -228,11 +230,11 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
     let failed = |err: io::Error| format!("Could not write {}: {}", target.display(), err);
     let points = crate::flight_points::of(flight, &summary);
     // freecam.json in the ZIP names the build as build-info.json does.
-    let (name, display) = (slug_for_bots(&metadata.build_info), text(&metadata.build_info, "display"));
+    let (name, display) = (slug_for_bots(&metadata.build_info, text(&summary, "slug")), text(&metadata.build_info, "display"));
     let renamed = (summary.is_object() && !name.is_empty() && name != text(&summary, "slug")).then(|| {
         let mut copy = summary.clone();
         copy["slug"] = json!(name);
-        copy["build"] = json!(display);
+        if !display.is_empty() { copy["build"] = json!(display); }
         serde_json::to_string_pretty(&copy).unwrap_or_default()
     });
     fs::create_dir_all(target.parent().unwrap_or(flight)).map_err(failed)?;
@@ -424,8 +426,11 @@ mod tests {
         assert!(log_for_bots("nothing\n", &pc).starts_with("adapter=Other GPU adapter_index=0\n"));
         assert_eq!(log_for_bots("nothing\n", &json!({})), "nothing\n");
         assert_eq!(log_for_bots("adapter name=A luid=1\n", &pc), "adapter name=A luid=1\n");
-        assert_eq!(slug_for_bots(&json!({"slug": "revive-1372d7", "commit": "local"})), "revive");
-        assert_eq!(slug_for_bots(&json!({"slug": "clancy-larp", "commit": ""})), "clancy-larp");
+        assert_eq!(slug_for_bots(&json!({"slug": "revive-1372d7", "commit": "local"}), "other-123456"), "revive");
+        assert_eq!(slug_for_bots(&json!({"slug": "clancy-larp", "commit": ""}), ""), "clancy-larp");
+        let by_hand = json!({"name": "ReVIve", "commit": "4283796460331425ed7b4b6444fb616d304b6090"});
+        assert_eq!(slug_for_bots(&by_hand, "revive-503430"), "revive-428379");
+        assert_eq!(slug_for_bots(&json!({}), "revive-503430"), "revive");
     }
 
     #[test]
