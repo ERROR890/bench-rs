@@ -3,5 +3,4 @@
 # The kit ships byte for byte (bundled zip, release zip): git must not rewrite its line endings.
 assets/activity-kit/** -text whitespace=cr-at-eol
 # The SHA-256 of a track is over its bytes, and results are compared by it.
-flight/tracks/** text eol=lf
-flight/testdata/** text eol=lf
+runner/routes/** text eol=lf
